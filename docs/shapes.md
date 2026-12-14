@@ -22,7 +22,7 @@ boxery fork big tiny --shape small        # …unless you pass --shape or size f
 boxery ls                        # SHAPE column
 ```
 
-Agents see them too. `vm_info {action:"shapes"}` lists them, and `vm_manage {action:"new", shape:"large"}` (or `fork` with `shape`) picks one, through both the [pi extension](pi-extension.md) and the [MCP server](mcp.md). `cpus`, `mem` (MiB) and `disk` (GiB) override a shape's values, and `vm_manage {action:"resize", name, cpus, mem, disk}` resizes an existing VM like `boxery resize`.
+Agents use `vm_info {action:"shapes"}` and `vm_manage {action:"new", shape:"large"}`, with the same `cpus`, `mem` (MiB) and `disk` (GiB) overrides.
 
 ## Define your own
 
@@ -45,7 +45,7 @@ Shapes live on the **VM host**, so every laptop and agent using the host sees th
 - `default` picks the shape used when `new` gets no `--shape` or size flags. It must name a defined shape.
 - Names follow the VM name rules: `[a-z][a-z0-9-]*`, at most 31 characters.
 
-The file is read on every command, so changes apply right away to VMs created after the change. Existing VMs keep their size. If the file is invalid, `new`, `fork` and `shapes` fail with the reason rather than falling back to a guess. Built-ins are in [`host/shapes.json`](../host/shapes.json); don't edit that file, since upgrades replace it.
+Changes apply to new VMs right away, and existing VMs keep their size. An invalid file makes `new` fail with the reason. Don't edit the built-in [`host/shapes.json`](../host/shapes.json), because upgrades replace it.
 
 ## Notes
 
@@ -53,4 +53,4 @@ The file is read on every command, so changes apply right away to VMs created af
 - **Disk only grows.** A VM from an image (`--from`, or a fork) never gets a smaller disk than the image it starts from.
 - **Lima** takes memory in whole GiB, so `mem` is rounded down there (use multiples of 1024).
 - **Resize.** `boxery resize NAME --cpus/--mem/--disk` changes a VM's size after creation. The VM is then listed as `custom`, and its forks copy the new size.
-- **Recorded size.** The host records each VM's size with its other records (in `~/.config/boxery/leases.db`), so `ls` can show it and forks can copy it. It is the size the VM got, which the backend may change: exe.dev caps a VM to the largest your account allows, boat picks the smallest of its types that fits, Lima gives whole GiB of memory, and a VM made from an image gets at least that image's disk (cloud-hypervisor, which can't report sizes, records the size asked for). A VM whose CPUs or memory differ from its shape's is listed as `custom`. A VM without a record (created before shapes existed) gets one the first time `ls` lists it: its size as the backend reports it, listed as `custom`. Until then, its forks copy the size the backend reports (or get the default shape on backends that can't report it).
+- **What `ls` shows** is the size the VM actually got. Backends can adjust it: exe.dev caps to your plan, boat rounds up to its types, Lima rounds memory down. A VM whose size differs from its shape is `custom`.

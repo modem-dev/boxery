@@ -15,8 +15,7 @@
 ## Features
 
 - **[Named hosts](hosts.md)**: multiple VM hosts through one controller and MCP server.
-- **[Shapes](shapes.md)**: named VM sizes (cpus, memory, disk), with defaults you can override per host.
-
+- **[Shapes](shapes.md)**: named VM sizes, with defaults you can override per host.
 - **[Grants](grants.md)**: give a VM your ssh-agent, env vars, or files.
 - **[Shared pool & leases](pool.md)**: several agents share a pool of VMs safely.
 - **[GitHub Actions runners](github-runners.md)**: ephemeral self-hosted runners, one job per freshly reset pool VM.
@@ -25,15 +24,16 @@
 
 ## Reference
 
-- **[Security model](security.md)**: the credential proxy, isolation, and threat model.
-- **[Backend support](backends.md)**: queryable platforms, validation, requirements and conditional capabilities.
-- **[Backend implementations](../host/backends/README.md)**: libvirt, Lima, hosted runtimes and the backend contract.
-- **[OpenShell (experimental)](openshell.md)**: policy-enforced headless sandboxes, capabilities and setup.
-- **[Lifecycle recovery](lifecycle.md)**: operation locks, crash recovery, reconciliation and upgrade precautions.
-- **[Host module boundaries](host-modules.md)**: Node lease policy, runtime adapters, state stores and shell backends.
-- **[Architecture](../ARCHITECTURE.md)**: design notes, roadmap, failure modes.
-- **[Brand assets](brand/README.md)**: logo mark, wordmark lockup, favicons and colors.
-- **[Visual style guide](brand/style.md)**: palette, type, the isometric style, motion and words, for diagrams and video.
-- **[Promo video](promo/README.md)**: the 30 s social video, as code, and how to render it.
-- **[Research](research/README.md)**: measured workloads in boxery VMs against macOS and Docker, with the raw data and how to rerun them.
+- **[Security model](security.md)**: what a VM can reach, the credential proxy, known limits.
+- **[Backend support](backends.md)**: platforms, what's tested, and what each backend can do.
+- **[OpenShell (experimental)](openshell.md)**: policy-enforced headless sandboxes.
+
+## For contributors
+
 - **[Contributing](../CONTRIBUTING.md)**: test layers and CI.
+- **[Architecture](../ARCHITECTURE.md)**: design notes, roadmap, failure modes.
+- **[Backend implementations](../host/backends/README.md)**: the backend contract, libvirt, Lima and hosted runtimes.
+- **[Lifecycle recovery](lifecycle.md)**: locks, crash recovery and reconciliation.
+- **[Host module boundaries](host-modules.md)**: which module owns what.
+- **[Research](research/README.md)**: workload measurements against macOS and Docker.
+- **[Brand assets](brand/README.md)**, **[visual style guide](brand/style.md)**, **[promo video](promo/README.md)**.

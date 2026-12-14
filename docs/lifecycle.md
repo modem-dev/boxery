@@ -2,7 +2,11 @@
 
 ← [Docs](README.md)
 
-The host uses `host/boxery-operations.mjs` to supervise VM mutations. Lease workflow policy lives in `host/lease-workflows.mjs`, with CLI/SQLite/backend bindings in `host/boxery-lifecycle.mjs`; see [host module boundaries](host-modules.md). It needs Node with `node:sqlite` (Node ≥ 22.13) and the system `ps` command. There is no new daemon: the `boxery-host` process that receives a command is the operation's supervisor, its worker is `boxery-host.mjs __worker …` in a separate process group, and the existing reaper performs recovery.
+**In short:** if a VM operation (create, fork, snapshot, reset, …) dies halfway, through a crash, a kill or a reboot, the host finishes it or rolls it back. Operations on the same VM wait for each other, and different VMs don't block each other. The reaper runs recovery every minute, or you can run `boxery-host reconcile` yourself.
+
+The rest of this page is for contributors.
+
+There's no daemon. The `boxery-host` process that receives a command supervises it, and the work runs in a separate worker process. Lease policy lives in `host/lease-workflows.mjs` and the coordination in `host/boxery-operations.mjs` ([module boundaries](host-modules.md)).
 
 ## Lock boundary
 
@@ -22,7 +26,18 @@ All preconditions that can race with another VM mutation are checked inside thes
 
 Pool claims exclude resource-locked VMs, including the interval between a reset committing FREE and its worker exiting. Reset candidates are observations only: the reaper rechecks generation, pool incarnation (`epoch`), state and deadline after obtaining the lock. Removing/re-adding a pool member changes its epoch, preventing a stale callback from matching a reused numeric generation. Guest side effects run under the same lock as these checks.
 
-`init`, `build-base`, and direct hypervisor commands are administrative operations outside this protocol. Do not run them concurrently with lifecycle commands. `boxery-host upgrade` runs `init` under a host-wide lock: it records resource `*`. Operations that start from then on wait behind it. A pool claim still commits, but installing the lease key is a locked operation, so it waits. The upgrade itself waits for operations already in flight, and recovers abandoned ones. If the upgrader dies, its row is abandoned like any other and has no intents to replay. Once drained, and before it changes the code, the upgrade copies the store to `pre-upgrade/leases.db` (without its own row). If the upgrade rolls back, it restores that copy in place, in one transaction, while it still holds `*`. Every pool row's generation then moves past any it had, so a claim committed during the upgrade is undone and fenced rather than issued twice. The store records its schema version (`PRAGMA user_version`), and code refuses a store newer than it understands. Stop older boxery-host processes before upgrading; old processes do not participate in the SQLite lock protocol. Journals written by an older boxery-host replay unchanged: intent kinds and their data are a stable format.
+### Upgrades and admin commands
+
+`init`, `build-base` and direct hypervisor commands are outside this protocol, so don't run them alongside lifecycle commands.
+
+`boxery-host upgrade` takes a host-wide lock (resource `*`):
+
+1. New operations wait behind it. A pool claim still commits, but its key install waits.
+2. It waits for operations in flight and recovers abandoned ones.
+3. It copies the store to `pre-upgrade/leases.db`, then changes the code.
+4. On rollback, it restores that copy while still holding `*`, and moves every pool row's generation forward. A claim made during the upgrade is then fenced, never issued twice.
+
+The store records its schema version (`PRAGMA user_version`), and code refuses a store newer than it understands. Old boxery-host processes don't take part in the SQLite locks, so stop them before upgrading. The journal's intent format is stable across versions.
 
 ## Process lifetime
 
