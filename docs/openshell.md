@@ -1,12 +1,16 @@
 # OpenShell backend (experimental)
 
-OpenShell is a **policy-enforced headless** option, not an unrestricted VM with sudo. Boxery supplies its shell, file and job tools; OpenShell supplies isolation, filesystem/network policy, credential providers and gateway authentication. Docker-backed sandboxes share their host kernel; select OpenShell's MicroVM driver when you require a VM boundary.
+← [Docs](README.md)
 
-This is an experimental integration, validated end-to-end with OpenShell 0.1.7 on Linux using its Docker driver and an mTLS gateway. MicroVM, Podman, Kubernetes and macOS were not tested; their image/home-directory behavior can differ. This smoke test is not a security audit. Pin compatible CLI/gateway versions. OpenShell's pre-1.0 APIs can change.
+[OpenShell](https://github.com/NVIDIA/OpenShell) sandboxes are headless workspaces where a policy controls which files and network destinations the agent can reach. boxery provides the shell, file and job tools. OpenShell provides isolation, policy and credentials.
+
+Use it for locked-down work. There's no sudo, desktop, snapshots, forks or pool. Docker-backed sandboxes share the host kernel, so use OpenShell's MicroVM driver if you need a VM boundary.
+
+Experimental: tested with OpenShell 0.1.7 on Linux with Docker. Pin your OpenShell version, since its pre-1.0 APIs change.
 
 ## Setup
 
-Install OpenShell and start a trusted gateway using [OpenShell's instructions](https://github.com/NVIDIA/OpenShell). Boxery leaves gateway binaries, TLS and services under OpenShell's management. Access to gateway operator credentials is effectively administrative access to its sandboxes; never put those credentials inside the workload.
+Install OpenShell and start a gateway ([instructions](https://github.com/NVIDIA/OpenShell)). Anyone with the gateway's operator credentials controls every sandbox, so never put them inside one.
 
 Then run:
 
@@ -16,11 +20,9 @@ boxery --host restricted new demo --headless
 boxery --host restricted run demo node --version
 ```
 
-Guided setup discovers an existing authenticated HTTPS gateway, builds the bundled image for a local Docker gateway, saves an offline starter policy, chooses a unique sandbox prefix, and registers the Boxery host `restricted`. No environment-variable setup or guest SSH key is required. It displays the plan for confirmation; use `--yes` for noninteractive setup. If several gateways exist, choose `--gateway NAME` rather than silently using the active gateway.
+Setup finds your gateway, builds the image, writes a starter policy that allows no network access, and registers the host `restricted`. Add `--yes` to skip the confirmation, or `--gateway NAME` if you have several gateways. If a local gateway isn't registered with OpenShell yet, add `--register-local`.
 
-If the package-managed local gateway is running but not registered yet, add `--register-local`. This registers `https://127.0.0.1:17670` using OpenShell's existing TLS bundle; it does not generate certificates, start services, or disable verification. Missing dependencies and unavailable gateways produce installation/startup guidance.
-
-Settings and the editable policy live in `~/.config/boxery-restricted/`. Repeating setup preserves the prefix, configured image and edited policy. Saved image references are used as existing images, not automatically rebuilt, even when their tag matches the bundled image. It refuses to repoint an initialized profile at another gateway/workspace/namespace; choose a new `--name` instead. `--name` also selects the host-side profile unless `--profile` is explicit.
+Settings and the policy are kept in `~/.config/boxery-restricted/`. Re-running setup keeps your edits.
 
 Explicit choices:
 
@@ -30,7 +32,7 @@ boxery setup local --backend openshell --gateway work --name restricted \
   --policy "$PWD/team-policy.yaml" --provider work-github --yes
 ```
 
-`--provider` is repeatable and selects existing providers only; setup never imports credentials. To clear saved attachments for **future** sandboxes, rerun with `--no-providers` (mutually exclusive with `--provider`). This does not detach providers from existing sandboxes; use OpenShell's provider detach commands for those. Providers can add network permissions, so review their effective policy. Use `--image` for remote/non-Docker gateways or when the gateway uses a different Docker engine/context. Automatic builds use the current local Docker engine and reject remote Docker contexts. Run `boxery setup local --backend openshell --help` for all options.
+`--provider` attaches existing OpenShell providers to new sandboxes. Setup never imports credentials. Use `--image` for a remote gateway. `--help` lists every option.
 
 ### Manual configuration / remote Boxery hosts
 
@@ -52,50 +54,49 @@ boxery --host restricted new demo --headless
 boxery --host restricted run demo bash -c 'id; node --version; git init -q; echo hello >hello.txt'
 ```
 
-Each profile needs its own prefix. OpenShell 0.1.7 limits the **prefix plus VM name** to 19 characters; the adapter rejects longer names before creation. Every create also stamps an exact `boxery.dev/namespace` ownership label derived from the prefix. Inventory, lifecycle, cleanup and SSH verify both that label and the name in the selected gateway/workspace, so overlapping prefixes cannot claim each other's sandboxes. Unlabeled sandboxes from earlier development builds are not automatically adopted; inspect/manage them explicitly through OpenShell. These settings persist in the host profile; image and policy paths/references must be available on that host, not just the controller. Do not change a populated profile's gateway, workspace or prefix.
+Give each profile its own prefix. OpenShell 0.1.7 limits the prefix plus VM name to 19 characters. Don't change a profile's gateway, workspace or prefix once it has sandboxes.
 
-The image must provide UID 1000, `HOME=/home/agent`, writable `~/project`, Bash, Node >=22.18, Python 3, tar, coreutils, procps, `file`, git, tmux, util-linux (`setsid`) and `/etc/boxery/headless`. Our image includes these. Set `WORKDIR /home/agent`: the Docker driver derives `HOME` from `WORKDIR`, so using `/home/agent/project` would break Boxery's paths. The policy explicitly permits sandbox-local `/dev/pts` and `/dev/ptmx` for tmux jobs and interactive shells. Add project-specific system packages at image build time. No cloud-init, sudo, guest SSH server or Boxery provisioning layers are used. The canonical workload is `sleep infinity`; tools run through OpenShell's SSH gateway.
+<details>
+<summary>Custom images</summary>
 
-CPU and memory are requested through OpenShell; enforcement depends on its compute driver. Disk size is driver-managed: `--disk` and resize are unsupported, and Boxery reports unknown sizes rather than the requested shape as actual capacity.
+The image needs UID 1000, `HOME=/home/agent`, a writable `~/project`, Bash, Node ≥ 22.18, Python 3, git, tmux, tar, coreutils, procps, `file`, util-linux and `/etc/boxery/headless`. Set `WORKDIR /home/agent`, because the Docker driver derives `HOME` from it. Bake project packages into the image: there's no sudo or cloud-init. `image/openshell/Dockerfile` is the reference.
+
+CPU and memory are requested from OpenShell. Disk size is up to the driver, so `--disk` and `resize` aren't supported.
+</details>
 
 ## Credentials and policy
 
-The example policy starts offline. Add only the network destinations and binaries your project needs, using [OpenShell policies](https://github.com/NVIDIA/OpenShell/tree/main/docs/how-it-works/policies). For example, a GitHub workflow needs approved git/HTTPS endpoints and an explicitly configured provider with a dev-scoped token. Select existing providers during setup with `--provider NAME`, through `BOXERY_OPENSHELL_PROVIDERS` for manual configuration, or attach them with OpenShell's own commands. Setup settings affect newly created sandboxes; changing them does not update existing sandboxes. Manual configuration can use `BOXERY_OPENSHELL_PROVIDERS='[]'` to persist an explicitly empty selection rather than inherit a saved list. Boxery does not auto-import local credentials.
+The starter policy allows no network access. Add only the destinations and binaries your project needs ([OpenShell policies](https://github.com/NVIDIA/OpenShell/tree/main/docs/how-it-works/policies)). For GitHub, allow the git endpoints and attach a provider with a dev-scoped token.
 
-Boxery `grant`, SSH-agent forwarding, its LLM proxy and pushed env/file grants are not supported. Keep the controlling agent outside the sandbox. Do not copy credentials into the sandbox to work around a policy denial. Provider attachments can add allowed network access; review the **effective** policy, not only the supplied YAML.
+boxery grants, ssh-agent forwarding and the LLM proxy aren't available here. Providers can widen network access, so review the *effective* policy, not just your YAML. Don't copy credentials in to get around a denial.
 
 ## Capabilities and trust
 
-Supported: create (`--headless`), list, shell/files/copy, jobs, stop/start and remove. File persistence across stop/start follows the selected OpenShell driver. Delete is destructive.
+| Supported | Not supported |
+|---|---|
+| `new --headless`, `ls`, `rm`, `stop`, `start` | desktop and browser tools |
+| shell, files, `cp`, `sync`, jobs | snapshots, forks, `--from`, resize |
+| | pools and leases |
 
-Not supported: desktop/browser tools, snapshots, forks, `--from`, restore, resize, pools and leases. OpenShell's gateway authenticates SSH, and the guest's `authorized_keys` does not fence access. Consequently this backend must never participate in Boxery's lease pool.
-
-The adapter bootstraps the sandbox's ed25519 host key **through the authenticated, named gateway relay**, then uses Boxery's existing strict host-key checks for tool traffic. It does not scan a guest-network address or disable checking on subsequent connections. Trust therefore rests on OpenShell's gateway authentication and transport as well as the host. No direct TCP guest endpoint is exposed.
+Whether files survive `stop`/`start` depends on the OpenShell driver. OpenShell's gateway authenticates every connection, and boxery pins each sandbox's host key through it.
 
 ## Live smoke checks
 
-Run the repeatable core smoke test against a configured host using the bundled offline policy (and no default provider attachments). It creates and removes one disposable sandbox:
-
 ```bash
-node test/openshell-smoke.mjs restricted
+node test/openshell-smoke.mjs restricted   # creates and removes one sandbox
 ```
 
-Verified on OpenShell 0.1.7, Linux x86_64, Docker 29.9.2, with mTLS and no TLS-verification bypass:
+On OpenShell 0.1.7 (Linux, Docker, mTLS), the smoke test checks that the workload isn't root, writes to `/etc` and unapproved network requests are denied, the tools and jobs work, unsupported operations are refused, and a provider's token is injected without being readable.
 
-- Non-root identity, protected `/etc` writes denied, unapproved outbound HTTPS denied.
-- Shared Bash, write/read/atomic-edit, bidirectional streaming copy, headless-tool refusal.
-- Background jobs survive the initiating call and complete; files survive stop/start.
-- Snapshots, forks, pools, Boxery grants and resizing refused; deletion confirmed through live inventory.
-- A disposable local provider delivered only a placeholder to the workload, injected the synthetic token at the approved endpoint, returned HTTP 403 for an unapproved path, and revoked environment/access on detachment. No real user credentials were used.
-- A read-only policy allowed git to clone `octocat/Hello-World`; an edit and Node test passed. Curl could not borrow git's permission. No public PR was created.
+<details>
+<summary>Qualifying another OpenShell version or driver</summary>
 
-For other gateway versions/drivers and release qualification, also check:
+1. Create a sandbox. Check that `id -u` isn't 0 and that the shell, files, copy and jobs work.
+2. Check that sudo fails and an unapproved network request is denied.
+3. Add a narrow policy and provider, clone a repo, run tests and open a throwaway PR. Check that the real token isn't readable.
+4. Stop and start, then check files. Delete, then check the sandbox is gone.
+5. Check that `snap`, `fork`, pools, grants and desktop tools fail.
+6. Interrupt a create, then run `reconcile`. Only this profile's namespace should be cleaned up.
 
-1. Create a sandbox; verify `id -u` is nonzero, shell/files/copy and background jobs work through MCP or pi.
-2. Verify `sudo`/root escalation is unavailable and an unapproved network request is denied.
-3. Add a narrow policy/provider, clone a test repo, run tests, and create a disposable PR. Confirm the real token is not readable in the sandbox.
-4. Stop/start and verify expected file persistence; delete and confirm the resource disappears.
-5. Confirm `snap`, `fork`, pool membership, grants and desktop tools fail rather than silently weakening isolation.
-6. Interrupt creation, then `reconcile`; check that only the selected namespace is cleaned up. An unavailable gateway must fail inventory, not report an empty host.
-
-Offline checks: `node --test test/openshell.test.mjs test/openshell-setup.test.mjs`. These mocks alone do not establish kernel enforcement or gateway compatibility. The live runner tests the shared tools used by MCP and pi, not their client-specific UI. Provider rotation, multi-user authorization, MicroVM isolation and real-hypervisor crash recovery need separate qualification.
+Offline tests: `node --test test/openshell.test.mjs test/openshell-setup.test.mjs`.
+</details>
