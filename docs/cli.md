@@ -2,284 +2,233 @@
 
 ← [Docs](README.md)
 
-- [`boxery`](#boxery-your-laptop) runs on your laptop (Node ≥ 22.13 + ssh).
+- [`boxery`](#boxery-your-laptop) runs on your laptop (Node ≥ 22.13 and ssh).
 - [`boxery-host`](#boxery-host-the-vm-host) runs on the VM host. You'll rarely call it directly.
-- [JSON output](#json-output): `--json` on every listing command, for scripts and agents.
+- [JSON output](#json-output): every listing command takes `--json`.
 
 ## `boxery` (your laptop)
 
-`boxery help` lists the everyday commands and the command families; `boxery help --all` lists every command, every family action and every older spelling. `boxery COMMAND --help` (or `boxery help COMMAND`) shows one command's options and examples, `boxery FAMILY --help` a family's actions, and `boxery FAMILY ACTION --help` (or `boxery help FAMILY ACTION`) an action's options. Help works before `setup` and never contacts a host. `boxery --version` (or `-V`) is `boxery version`.
+`boxery help` lists everyday commands, and `boxery help --all` lists everything. `boxery COMMAND --help` shows one command's options. Help works before `setup` and never contacts a host.
 
-Exit status: `0` on success; a command that runs something in the VM (`run`, `ssh`, `attach`, `wait` and the like) exits with its status, so a script can't tell boxery's codes from the command's. boxery's own failures exit `1`, and its usage errors (an unknown command or flag, a missing argument or flag value, arguments that don't fit the command's usage) exit `2`. A value that is refused (an invalid name, a VM that doesn't exist) is a failure, `1`, and so is a usage error that the host reports for a command boxery passes to it (`images`, `pool`, `runners`, …).
+**Exit status:** `0` for success, `1` for a failure, `2` for a usage error. Commands that run something in the VM (`run`, `ssh`, `attach`, `job wait`) exit with that command's status.
 
-- [Command families](#command-families)
-- [All commands](#all-commands), generated from the same help
+See also: [command families](#command-families), [all commands](#all-commands).
 
 ### Command families
 
-The everyday commands stay top level: `new`, `ls`, `start`, `stop`, `rm`, `resize`, `fork`, `patch`, `ssh`, `run`, `cp`, `desktop`, `forward`, `setup`, and the two shortcuts `attach` and `prompt`. Everything else is grouped by what it is for:
+Everyday commands are top level: `new`, `ls`, `start`, `stop`, `rm`, `resize`, `fork`, `patch`, `ssh`, `run`, `cp`, `sync`, `desktop`, `forward`, `setup`, `attach` and `prompt`. Everything else is grouped:
 
 | Family | For | Actions (older spelling) |
 |---|---|---|
-| `host` | named hosts, and maintenance of the selected host | `add`, `ls`, `show`, `use`, `rm` (the host registry); `build-base`, `upgrade` (`upgrade-host`), `proxy-log`, `backend`, `backends`, `capabilities` |
-| `snapshot` | saved VM disk states | `create` (`snap`), `ls` (`snaps`), `restore` (`revert`), `rm` (`snap-rm`), `images` |
-| `agent` | persistent coding-agent sessions | `attach`, `prompt` (both also top level), `ls` (`sessions`) |
-| `job` | background processes | `ls` (`jobs`), `logs`, `wait`, `kill`; a job is started with `run --bg` |
-| `access` | what a VM may use from this machine | `grant`, `revoke`, `ls` (`grants NAME`), `apply` (`grants NAME apply`); `agent-forward NAME on\|off` is `grant\|revoke NAME ssh-agent` |
+| `host` | named hosts and host maintenance | `add`, `ls`, `show`, `use`, `rm`; `build-base`, `upgrade` (`upgrade-host`), `proxy-log`, `backend`, `backends`, `capabilities` |
+| `snapshot` | saved disk states | `create` (`snap`), `ls` (`snaps`), `restore` (`revert`), `rm` (`snap-rm`), `images` |
+| `agent` | coding-agent sessions | `attach`, `prompt`, `ls` (`sessions`) |
+| `job` | background commands | `ls` (`jobs`), `logs`, `wait`, `kill`. Start one with `run --bg` |
+| `access` | what a VM may use from your machine | `grant`, `revoke`, `ls` (`grants NAME`), `apply` |
 | `lease` | borrowing a pool VM | `acquire`, `renew`, `release`, `ls` (`leases`) |
-| `pool` | adding and removing leasable VMs (admin) | `add`, `rm`, `ls` |
-| `runners` | GitHub Actions runners | `once`, `status`, … |
+| `pool` | managing leasable VMs (admin) | `add`, `rm`, `ls` |
+| `runners` | GitHub Actions runners | `once`, `status`, `start`, `stop`, `config`, `token` |
 
-- **The same commands.** A family action runs its older spelling's code: same arguments and flags, output, `--json` fields, exit statuses and signals, and the same host selection. Older spellings keep working, without a warning, so scripts need no change. Only usage errors differ: they show the spelling you typed.
-- **`host` has two kinds of action.** `add`, `ls`, `show`, `use` and `rm` manage this machine's registry of hosts and refuse `--host`. `add NAME DEST` runs setup on its explicit destination; importing `--config-dir` and the other registry actions stay local. Mutating maintenance actions (`build-base`, `upgrade`) and `proxy-log`/`backend` use the selected host, the default or `--host NAME`. Read-only `upgrade --check`, `backends` and `capabilities` list every host unless scoped: `boxery --host lab host upgrade --check`.
-- **`access ls` only lists.** It takes `NAME [--json]` and nothing else, so `access ls demo apply` is a usage error, not a push. Pushing the grants again is `access apply`. Grant approval is unchanged ([Grants](#grants)).
-- **`snapshot images`** lists the snapshots `new NAME --from VM@SNAP` can start from; it is not another kind of saved state. `fork` copies a VM's current disk; `snapshot create` saves one to come back to.
-- **Mistakes.** An unknown action names the family's actions (`unknown snapshot action: restroe (did you mean restore?); actions: …`) and exits 2, before any host, profile or grant is read.
-- **Payload words are not options.** `boxery run` and `boxery ssh` hand every word after the VM name to the VM, `--help` included. Family actions recognise help only immediately after the action (`job logs --help`), so `agent prompt demo --help` sends `--help` as task text. Older top-level spellings retain their help conventions, including `snap demo --help` and `prompt demo --help`.
+The older spellings still work and behave identically. Words after the VM name in `run`, `ssh` and `agent prompt` go to the VM, `--help` included.
 
 ### Named hosts
 
 ```bash
-boxery host add laptop local
 boxery host add hornet you@hornet
-boxery host add exe local --backend exe     # a second backend on that machine: own profile, proxy port, services
-boxery host add exe2 local --profile exe    # an existing profile on that machine
-boxery host add existing --config-dir "$HOME/.boxery-other"
-boxery host ls [--json]                     # where each runs (local / ssh destination), backend, same-profile names
-boxery host show hornet
-boxery host use laptop
-boxery --host hornet ls
-boxery --host hornet lease acquire          # pool lease on that host
-boxery --host hornet host upgrade --check   # --host scopes this read-only check
-boxery host rm hornet                       # forget only; preserves VMs and profile data
+boxery host add exe local --backend exe     # a second backend on this machine
+boxery host ls [--json]
+boxery host use hornet                      # change the default
+boxery --host hornet ls                     # one host
+boxery host rm hornet                       # forget it (VMs stay)
 ```
 
-Without `--host`, `ls` lists every registered host's VMs under one header, a section each (the default host first, each headed by its name, backend and where it runs); names for the same host (`same_as` in `host ls --json`) are listed once, headed `(also NAME)`, with each name's grants. The hosts are asked at once; one that can't be reached shows `(ls failed: see below)`, its error follows the table on stderr, the others are still listed, and `ls` exits 1. `--host NAME ls` lists that host's alone, without a heading, and so does `ls` when only one host is registered. `ls --json` is always one host's VMs (the default's, or `--host NAME`'s). See [Named hosts](hosts.md) for isolation, imports, precedence and safe removal. `--host NAME` precedes the command and also scopes grants and lease keys.
+Without `--host`, `ls` lists every host's VMs in sections, default first. An unreachable host shows an error, and the rest are still listed. Read-only commands work the same way (`lease ls`, `pool ls`, `version`, `shapes`, `host capabilities`, `runners status`). `--json` always means one host. See [named hosts](hosts.md).
 
-To find VMs nobody uses any more, read `CONNECTED` and `CREATED BY` in `ls`: when each VM last got a new ssh connection (`3d ago`; `-` for none since that was recorded) and who made it (`ben@mac`, or `ben@mac via claude-code` when an agent did). `ls --json` has them as `last_connected_at`, `created_by` and `created_at`.
-
-The read-only commands `lease ls`, `pool ls`, `version`, `shapes`, `host capabilities`, `host backends`, `host upgrade --check` and `runners status` also list every host without `--host`, using the same sections, default-first ordering and same-host deduplication as `ls`. `snapshot images` instead adds a `HOST` column to its table. Older spellings (`leases`, `images`, `capabilities`, `backends`, `upgrade-host --check`) behave identically. With only one host, output stays unchanged. `--host NAME` and `--json` always mean one host (the selected default for JSON without `--host`). Unreachable hosts do not hide the others: their errors follow the output on stderr and the command exits 1 once. `lease ls` reads local lease records only and does not contact hosts. `host upgrade --check` prints each host's report under its heading, without host-name prefixes. `version` prints the controller once, then each host's version, warning separately for each host that is behind. Real upgrades, mutating commands and commands taking a VM name remain on the selected host.
+**Finding unused VMs:** `ls` shows when each VM was last connected to (`CONNECTED`) and who made it (`CREATED BY`, e.g. `ben@mac via claude-code`).
 
 ### Backend discovery
 
-`boxery host backends [--json]` lists backend platform support, requirements and capabilities.
-`boxery host capabilities [--json | --check]` assesses each **host**, not the controller; `--host NAME` or `--json` selects one.
-Both are also available as the top-level `backends` and `capabilities`, and directly as `boxery-host` commands. Agents use
-`vm_info {action:"capabilities"}`. See the [metadata contract](backends.md) for
-supported versus tested configurations and conditional features. Setup checks
-locally verifiable requirements before backend initialization; manual account and
-privilege requirements are explained but remain unknown until verified.
+```bash
+boxery host backends [--json]                 # what each backend supports
+boxery host capabilities [--json | --check]   # what works on each host
+```
+
+Agents use `vm_info {action:"capabilities"}`. See [backends](backends.md).
 
 ### Lifecycle
 
 ```bash
 boxery setup you@my-host                     # or: setup local   [--name NAME] [--key ~/.ssh/id_ed25519.pub]
 boxery new demo                              # ~13 s   [--shape large] [--cpus N --mem MiB --disk GiB] [--grant SPEC]…
-boxery new ci-1 --headless                   # no desktop, no build-base needed: ~50 s on Lima (see below)
-boxery host build-base                       # the host's desktop base image (one time, ~3 min); older spelling: build-base
-boxery shapes [--json]                       # VM sizes the host offers (* = default); see Shapes
-boxery ls [--json] [--refresh] [--running]   # VMs on every host, grouped; CONNECTED, CREATED BY; STATUS: lease, outdated guest, grants
-boxery patch demo | --all [--wait S]         # update a VM's guest software to the host's image layers
+boxery new ci-1 --headless                   # no desktop, no build-base needed: ~50 s on Lima
+boxery host build-base                       # the host's desktop base image (once, ~3 min)
+boxery shapes [--json]                       # VM sizes (* = default); see Shapes
+boxery ls [--json] [--refresh] [--running]   # VMs on every host
+boxery patch demo | --all [--wait S]         # update a VM's guest software
 boxery start demo | stop demo
 boxery resize demo --cpus 8 --mem 16384      # [--disk GiB]; restarts a running VM
-boxery rm demo                               # also revokes its LLM proxy token
-boxery pin demo [--from-guest]               # re-pin demo's ssh host key (a VM from before keys were pinned)
+boxery rm demo                               # also revokes its proxy token
+boxery pin demo [--from-guest]               # re-pin demo's ssh host key
 ```
 
-**Headless VMs.** `new --headless` makes a VM without the desktop: shell, git (current, from the git-core PPA), build tools, node 24, pi, opencode and ripgrep, but no XFCE, VNC, browsers or computer use. It boots the backend's stock image (the Ubuntu 24.04 cloud image; exeuntu on exe.dev) and installs boxery's plumbing and dev-tools layers at first boot, so the host needs no `build-base`. That takes longer than cloning the built desktop base: about 50 s on Lima (vz, Apple Silicon), mostly the dev tools. Snapshots, forks and `new --from` of a headless VM are as fast as for desktop VMs and stay headless; a VM made from an image keeps its source's kind, and `--headless` with a desktop image is refused. `boxery desktop`, `vm_screenshot`/`vm_click`/`vm_type`/`vm_key`/`vm_scroll` and `vm_browser` refuse headless VMs with a clear error. `ls` shows the kind (KIND column, `desktop` in `--json`). The layers are in [`image/layers/`](../image/layers/); see [backends](../host/backends/README.md#image-layers-desktop-and-headless-vms). `--layers github-runner` adds an optional layer at first boot, the GitHub Actions runner ([GitHub Actions runners](github-runners.md)); only a headless VM takes `--layers`, since a desktop VM's layers come from its base and a VM made from an image has its source's.
+**Headless VMs** (`new --headless`) have a shell, git, build tools, node 24, pi and opencode, but no desktop, browser or computer use. They boot the stock Ubuntu image and install tools on first boot, so the host needs no `build-base`, but creation takes about 50 s. Snapshots and forks of a headless VM stay headless. Add the GitHub Actions runner with `--layers github-runner` ([runners](github-runners.md)).
 
-**Host keys.** Every ssh to a VM checks its host key, which is pinned on the host when the VM is made ([security](security.md#vm-host-keys)). A VM made before that, or whose record was lost, fails with "Host key verification failed" until you run `boxery pin NAME`. That reads the key through the hypervisor (libvirt's guest agent) or the host's loopback endpoint (Lima, exe, boat). `--from-guest` instead trusts what the VM's ssh endpoint answers, once. `boxery start NAME` pins it automatically where it can.
+**Host keys:** if ssh fails with "Host key verification failed", run `boxery pin NAME` ([security](security.md#vm-host-keys)).
 
-**Outdated guest software.** A VM keeps the kernel and packages it was built with: nothing updates them after it is made. Every VM records what it was built with in `/etc/boxery/build-info` (date, kernel, a hash of boxery's image layers, and on desktops the Chrome/Chromium and `playwright-core` versions), and the host keeps a copy, read whenever it reaches the VM anyway (`new`, `fork`, `start`, `revert`, `patch`). `ls` shows `outdated guest (REASONS)` in its STATUS column when it is (`guest` in `--json`, with `status` `outdated`, `current` or `unknown`): `outdated` when the VM was built from other image layers than the host's current ones (the host was upgraded since), more than 30 days ago (`BOXERY_STALE_DAYS` in the host's `host.env` changes that), or when the guest asks for a reboot (`/var/run/reboot-required`, read when the host last reached it); `current` otherwise; `unknown` for a VM built before build records or never read. `ls` reads only the host's copy, so it stays fast; `ls --refresh` first reads each running VM's record over ssh. After the table, `ls` names the outdated VMs again on stderr with how to update them, and the running VMs not checked yet. `new` warns when a VM is outdated from the start because what it was made from is: an outdated desktop base or snapshot (`fork`: its source, once). `boxery patch NAME` updates the VM; to make new desktop VMs current, rebuild the base (`boxery build-base`, once no VM depends on it). A headless VM whose first-boot package updates ask for a reboot (a new kernel) is restarted once by `new`, so it starts current.
+**Outdated guest software.** Nothing updates a VM's kernel or packages after it's built, apart from unattended-upgrades. `ls` marks a VM `outdated` when:
 
-`boxery patch NAME` updates a running VM in place: it copies the host's current image layers into the VM, runs the layers the VM has again (security updates and kernel with `apt-get full-upgrade`, and what the layers install outside apt: `playwright-core` and, on arm64, its Chromium; the pi and opencode CLIs; node 24), and restarts the VM if the updates ask to (its tmux sessions end; its grants are pushed again). It takes a few minutes, streams the layers' progress and logs everything to `/var/log/boxery-patch.log` in the VM. `--all` patches every running VM in turn, and says which it skipped (stopped VMs, pool VMs with a lease). A pool VM must be free: `patch` refuses one with a lease, or waits up to `--wait S` seconds for it to end; while it is patched no lease can start on it, and its clean image (`NAME@boxery-clean`) is captured again, so later leases start patched. **Snapshots and images are not patched**: `snaps` and `images` show their age and the guest software they hold, and a VM made or reverted from an outdated one is outdated until you patch it. A VM from a desktop base built before build records shows `unknown`; patching gives it a record. To patch the base itself, rebuild it (`boxery build-base`).
+- the host has been upgraded since the VM was built (its image layers changed),
+- it was built more than 30 days ago (change this with `BOXERY_STALE_DAYS` in `host.env`), or
+- it's waiting for a reboot.
 
-`resize` takes any of `--cpus`, `--mem` (MiB) and `--disk` (GiB), the same units as `new`. A running VM is stopped, resized and started again, so its tmux sessions end; its grants are pushed again afterwards. A stopped VM stays stopped. The disk can only grow, and the guest's root filesystem grows on the next boot. Values that are already the VM's current size are ignored, so a resize that changes nothing doesn't restart anything. Like other long-lived VM products (exe.dev, Daytona, EC2), it changes the VM in place; throwaway sandboxes such as E2B are recreated instead.
+`ls` reads the host's cached record, and `ls --refresh` re-reads running VMs. `unknown` means no record yet.
+
+`boxery patch NAME` updates a running VM in place. It runs `apt-get full-upgrade`, reinstalls node, pi, opencode and Playwright, and reboots if needed (which ends tmux sessions). It takes a few minutes and logs to `/var/log/boxery-patch.log` in the VM. `--all` patches every running VM.
+
+- A pool VM must be free: `patch` waits up to `--wait S` for its lease to end. It then re-captures the clean image.
+- Snapshots and images aren't patched. VMs made from them start outdated.
+- To make new desktop VMs current, rebuild the base (`boxery build-base`).
+
+**Resize** takes `--cpus`, `--mem` (MiB) and `--disk` (GiB). A running VM restarts, which ends its tmux sessions. Disks only grow.
 
 ### Snapshots and forks
 
 ```bash
-boxery fork demo try-a try-b                 # copy demo (running or not) into 2 new VMs, ~15–25 s   [--grants] [--shape S]
-boxery snapshot create demo before-refactor  # ~1 s and live on libvirt; Lima restarts a running VM (~10 s)
+boxery fork demo try-a try-b                 # copy demo into 2 new VMs, ~15–25 s   [--grants] [--shape S]
+boxery snapshot create demo before-refactor  # ~1 s on libvirt; Lima restarts a running VM
 boxery snapshot ls demo [--json]
-boxery snapshot restore demo before-refactor # VM keeps its name, address and token
+boxery snapshot restore demo before-refactor # same name, address and token
 boxery new demo2 --from demo@before-refactor # a new VM from a snapshot
 boxery snapshot rm demo before-refactor
-boxery snapshot images [--json]              # snapshots on every host (HOST, AGE and GUEST columns)
+boxery snapshot images [--json]              # snapshots on every host
 ```
 
-`snap`, `snaps`, `revert`, `snap-rm` and `images` are the older spellings of `snapshot create`, `ls`, `restore`, `rm` and `images`, and do the same.
+A **fork** is an independent copy of a VM's disk (files, packages, git state) with its own identity, keys and proxy token. Running processes aren't copied. A fork keeps the source's size unless you pass `--shape`. Grants are copied only with `--grants`, which asks you again for each fork.
 
-A **fork** is a separate VM with the source's disk (files, installed packages, git state) but not its running processes, and with its own hostname, LLM proxy token, ssh keys and network identity. Forks don't depend on the source: removing either one is fine. Forks get the source's size (cpus, memory, disk) unless you pass `--shape` or size flags. Grants are per VM and aren't copied unless you pass `--grants`. That option revalidates the source grants and asks for each destination before creating anything; stale files or newly forbidden legacy grants must be revoked first (or omit `--grants`). A fork of a leased pool VM is an ordinary VM and never accepts the lease key.
+**Snapshots** save the disk only, never memory, so pushed grant secrets aren't captured. `rm` removes a VM's snapshots too.
 
-Snapshots and forks are built on one backend primitive, the image (a copy of a VM's disk named `VM@LABEL`). They hold disk state only, never memory, so secrets pushed by grants (tmpfs) are never captured. `rm` removes a VM's snapshots too. Capturing a running VM (`snap`, `fork`, `pool add`, `patch` of a pool VM) depends on the backend: libvirt does it live in about a second, exe.dev in about 12 s with the VM kept running, but **Lima stops the VM and starts it again** (about 10 s), because Lima clones only stopped instances, so its processes, tmux sessions and background jobs end. `boxery host capabilities` (or `boxery host backends --json`) shows this in the `diskSnapshots` note. How each backend implements images: [backends](../host/backends/README.md#images-one-primitive-for-snapshots-forks-and-pool-resets).
+Capturing a running VM is live on libvirt (~1 s) and exe.dev (~12 s). **Lima stops and restarts the VM** (~10 s), which ends its processes, tmux sessions and jobs. See [backends](../host/backends/README.md#images-one-primitive-for-snapshots-forks-and-pool-resets).
 
 ### Shell and in-VM agents
 
 ```bash
 boxery ssh demo [cmd…]                       # interactive shell (or: ssh demo.boxery)
-boxery ssh demo@lab                         # a VM on registered host lab (no default change)
+boxery ssh demo@lab                          # a VM on host "lab"
 boxery run demo git log --oneline -5         # exact argv, like docker exec; runs in ~/project
 boxery run demo --cwd app pnpm test          # in ~/project/app
-boxery run demo bash -c 'make test 2>&1 | tail'   # a shell line: bash -c
-boxery attach demo                           # pi in tmux. Ctrl-b d detaches; it keeps running.
+boxery run demo bash -c 'make test 2>&1 | tail'   # shell syntax needs bash -c
+boxery attach demo                           # pi in tmux. Ctrl-b d detaches; it keeps running
 boxery attach demo opencode                  # or: shell
-boxery prompt demo "fix the failing tests and commit"   # headless pi task, as a background job (job wait/logs)
-boxery agent ls demo [--json]                # list tmux sessions
+boxery prompt demo "fix the failing tests and commit"   # headless pi task, as a background job
+boxery agent ls demo [--json]                # tmux sessions
 ```
 
-`attach` and `prompt` are everyday shortcuts for `agent attach` and `agent prompt` (same arguments, same behaviour). `agent ls` lists a VM's tmux sessions (older spelling: `sessions`).
+**`run` passes arguments exactly**, like `docker exec`. Nothing is re-parsed in the VM, so pipes, `&&`, `~` and `$VAR` need `bash -c '…'`. `run` warns when it spots a `~` or `$VAR` that won't expand. Commands start in `~/project`, and the exit code is the command's.
 
-`run` works like `docker exec` / `kubectl exec`: the command gets exactly the arguments you pass, and nothing in them (quotes, `$`, `~`, globs, `;`) is re-parsed in the VM. For pipes, `&&`, `~` or `$VAR`, run a shell explicitly with `bash -c '…'` (how `run` used to treat every command). A whole command line passed as one argument (`boxery run demo 'make test'`) is looked up as a single command name and fails with a hint. An argument that is `~`, starts with `~/` or contains `$VAR`/`${…}` reaches the command literally and exits 0, so `run` adds a note on stderr pointing at `bash -c` (not when the command is a shell or an interpreter such as awk, perl or jq, whose code uses `$`). Like the `vm_bash` tool, `run` starts in `~/project` (home if there is none), and a relative `--cwd DIR` is under `~/project`; `~/` expands in the VM and absolute paths are used as is. `--` ends `run`'s own options. The exit code is the command's. `ssh NAME cmd…` keeps plain ssh semantics.
+**`prompt`** runs `pi -p TASK` as a [background job](#background-command-jobs) and prints its id. pi needs an `llm:` grant. If the VM has none, `prompt` prints the `boxery grant` command instead. **`attach`** needs a terminal.
 
-`ssh NAME@HOST [CMD...]` is shorthand for `--host HOST ssh NAME [CMD...]`.
-`HOST` is a registered Boxery host, not an SSH destination or username. A matching
-`--host` is allowed; conflicting selectors are rejected before connecting. The
-shorthand does not change the default host and works even when none is selected.
-
-When ssh can't connect (exit 255), `ssh`, `run`, `attach`, `prompt`, `agent ls`, `job ls`, `job logs`, `job wait`, `job kill` and `desktop` (and `cp`, which exits 1; see [Copying files](copy.md)) say why: `no such vm: NAME`, a VM that isn't running, or a pool VM this machine holds no lease on (or whose lease has expired); otherwise what ssh said. The exit code stays 255. (The generated `ssh_config` keeps connections open with `ControlPersist`, and OpenSSH then discards the host's own message, so boxery checks with one fresh connection and the host's VM list, only after a failure. A command that exits 255 itself, or ssh ended by Ctrl-C, gets no such message.) The agent tools that reach a VM (`vm_bash`, `vm_jobs`, `vm_copy`, the file and desktop tools) report the same. `access ls NAME` (also `grants NAME`) says `no such vm` too.
+When ssh can't connect, boxery says why: `no such vm`, the VM isn't running, or you don't hold its lease.
 
 ### Files
 
 ```bash
-boxery cp ./repo.bundle demo:                # this machine → VM (~/project/repo.bundle)
-boxery cp demo:dist ./dist                   # VM → here; directories copy recursively
-boxery cp demo:out.zip hornet/worker:in.zip  # VM → VM, here across named hosts
-boxery --host hornet cp local:notes.md ci-1:~/notes.md
+boxery cp ./repo.bundle demo:                # here → VM (~/project/repo.bundle)
+boxery cp demo:dist ./dist                   # VM → here
+boxery cp demo:out.zip hornet/worker:in.zip  # VM → VM, across hosts
+boxery sync demo [--from DIR] [--to PATH]    # push a git checkout so the VM's tree matches
 ```
 
-`cp` is the `vm_copy` tool's own code, so it takes the same locations, `local:PATH`, `NAME:PATH` (a VM on the selected host) and `HOST/NAME:PATH`, and behaves the same way: streaming tar, staging, destination and cancellation rules are in [file transfers](copy.md). The one difference: the CLI has no current VM, so a bare path is on this machine, like `cp`/`scp` (`vm_copy` reads it as the current VM). A bare path that looks like a location with an invalid VM name (`Demo:x`) is refused instead of being written locally. Ctrl-C cancels and cleans up staging. `cp` runs on Node (≥ 20), which the npm package already needs.
-
-`boxery sync demo [--from DIR] [--to PATH] [--json]` pushes a local git checkout into a VM so its tree matches exactly (commits by `git push` over the VM's ssh connection, plus uncommitted and untracked changes); it is the `vm_sync` tool's own code ([sync](sync.md)).
-
-`attach` starts pi, opencode or a shell (nothing else) and needs a terminal; without one it says to use `prompt` or `run --bg`, which work headless. `prompt` starts `pi -p TASK` in `~/project` as a background job and prints its id, so `job ls`, `job logs -f`, `job wait` (exits with pi's status) and `job kill` work on it; `pi -p` prints its answer when it finishes, so the log can stay empty until then. pi needs the `llm:` grant for its provider (`llm:chatgpt` unless you changed pi's settings in the VM), and a new VM has none: `prompt` checks first and, if it's missing, starts nothing and prints the `boxery grant` command to run (the older spelling of `boxery access grant`).
+`cp` runs the same code as `vm_copy` ([file transfers](copy.md)). The one difference is that a bare path is local, as with `scp`. `sync` runs the same code as `vm_sync` ([sync](sync.md)).
 
 ### Background command jobs
 
-For commands that take a while (a test suite, a build). The job runs in the VM, detached from your ssh connection, so a dropped connection or a sleeping laptop doesn't stop it, and its real exit code is kept.
+For long commands like test suites and builds. A job keeps running if your connection drops or your laptop sleeps, and its exit code is kept.
 
 ```bash
-job=$(boxery run --bg demo --cwd app pnpm test)   # prints just the job ID
-boxery job ls demo [--json]                      # state, exit code, start time, command
+job=$(boxery run --bg demo --cwd app pnpm test)   # prints the job ID
+boxery job ls demo [--json]                       # state, exit code, start time, command
 boxery job logs demo "$job" [-f] [--strip-ansi] [--lines 200] [--bytes N]
-boxery job wait demo "$job" [--timeout S] [--json]   # exits with the command's real status
-boxery job kill demo "$job" [--grace S] [--json]     # SIGTERM its process group, SIGKILL after S s (default 5)
-boxery job ls demo --prune [--older-than 7d]     # delete finished jobs and their logs (default: all)
+boxery job wait demo "$job" [--timeout S] [--json]   # exits with the command's status
+boxery job kill demo "$job" [--grace S] [--json]     # SIGTERM the process group, SIGKILL after S s (default 5)
+boxery job ls demo --prune [--older-than 7d]      # delete finished jobs and logs
 ```
 
-`run demo --bg …` is the only way to start a job; the `job` family lists, reads, waits for and stops them. `jobs`, `logs`, `wait` and `kill` are the older spellings and do the same. The notes below call the actions `wait`, `logs`, `kill` and `ls` by those short names.
+| State | Means |
+|---|---|
+| `running` | Still going |
+| `exited` | Finished, with any exit code. `exited+` means it left processes running, which `kill` stops |
+| `lost` | Stopped without an exit code (the VM restarted, or it was killed outside boxery) |
 
-- **The command** follows the same rules as foreground `run`: exact arguments, `--cwd`, and `bash -c '…'` for shell syntax. It runs in a login shell (profile and grants loaded) with no stdin, and stdout and stderr go to `~/.boxery/jobs/ID.log` in the VM.
-- **States** are `running`, `exited` (any exit code, including failures) or `lost`. `lost` means the job stopped without recording an exit code: the VM restarted, or it was killed outside boxery. Closing or killing the job's tmux session doesn't stop it; use `kill`.
-- **Left-over processes:** a job can exit while something it started keeps running (`server & tests`). It then shows as `exited+` in `boxery jobs` (`"leftover": true` in JSON); `kill` stops those processes, and `--prune` keeps the job until they're gone.
-- **`wait`** exits with the job's exit code, `124` if `--timeout` passes first (the job keeps running) and `125` if the job is `lost`. Without `--timeout` it waits as long as the job runs. If the connection drops while waiting, it reconnects (within `--timeout`); a VM that can't be reached at all fails at once. boxery's own errors exit `1`, `2` (usage) or `3` (unknown job). A job can exit with any of these codes too, so scripts that need to tell them apart should use `--json` and read `state`, `exit_code` and `timed_out`.
-- **`logs`** shows the last 200 lines by default; `-f` follows until the job ends. `--strip-ansi` removes colours and other terminal escapes as they stream, including in newline-free progress output. `--bytes N` clips each read to its last N bytes before lines are selected, with a notice on stderr when it does. A cut can start partway through a line or UTF-8 character.
-- **`kill`** signals the job's process group, including whatever it left running after it exited. Processes that start their own group (`setsid`, daemons) aren't part of it.
-- **No ssh agent in jobs:** a forwarded agent ([`ssh-agent` grant](grants.md)) only lasts as long as the ssh session that started the job, so `git push` over ssh fails in a job. Use an [`http:`/`github` grant](grants.md) (HTTPS) instead.
-- **Storage:** logs and records stay in `~/.boxery/jobs/` until pruned or the VM is reset, and a fork gets a copy. They may contain secrets the command printed.
+- **`wait`** exits with the job's code, `124` on timeout (the job keeps going), or `125` if the job is lost. Because a job can use those codes too, scripts should use `--json`.
+- **Jobs don't get your ssh agent,** because it ends with your connection. Use a `github` [grant](grants.md) for git.
+- **Logs** live in `~/.boxery/jobs/` in the VM until pruned, and are copied by forks. They may contain secrets the command printed.
 
-How it works: the job logic lives in `core/boxery-jobs.ts`, which the controller pipes over ssh on every call and the VM's Node runs with built-in type stripping (Node ≥ 22.18; every boxery image has it). Each job is kept alive by a small bash runner, `core/boxery-job-runner.sh`, sent along with `start`. Nothing is installed in the VM, so it always runs your controller's version. Agents get the same through the `vm_jobs` tool ([MCP](mcp.md#background-jobs), [pi](pi-extension.md)).
+Agents use the same jobs through `vm_jobs` ([MCP](mcp.md#background-jobs)).
 
 ### Desktop and ports
 
 ```bash
 boxery desktop demo                          # XFCE desktop in your browser (noVNC over ssh)
-boxery forward demo 3000                     # localhost:3000 → the VM's dev server   [LOCAL_PORT]
+boxery forward demo 3000                     # localhost:3000 → the VM's port 3000   [LOCAL_PORT]
 ```
 
-`desktop` forwards a free local port (from 16080) to the VM's noVNC and opens it in your browser (`--no-open` only prints the URL). The VM's VNC server asks for a password. Each `desktop` session sets a new random one over ssh and puts it in the URL's fragment (`vnc.html?…#password=…`), which the browser never sends to the server, so it stays out of logs. It does land in the browser's history. A new session replaces the previous session's password for new logins; a tab that is already connected stays connected. If that tab is disconnected later, it fails to log back in and you run `boxery desktop` again. With the tunnel open, other processes on your machine, and web pages, can reach the noVNC port, but without the password they can't use the desktop.
+`desktop` opens a tunnel and a browser tab (`--no-open` prints the URL instead). Each run sets a new VNC password and passes it in the URL fragment, so it never reaches a server log. It does stay in your browser history until the next `desktop`.
 
-VMs made from a desktop base built before this change have **no** VNC password. Neither do snapshots or images of those VMs. `boxery desktop` warns when it opens one of them. To fix it, rebuild the base with `boxery build-base` (or `boxery-host build-base` on the host) and create the VMs again. Backends refuse to rebuild the base while VMs or snapshots still depend on it, so remove those first. An older controller can't log in to a VM from a new base: noVNC asks for a password it doesn't have. Update the controller too.
+VMs from a base built before VNC passwords have none, and `desktop` warns you about them. Rebuild the base and recreate them ([security](security.md#known-limits)).
 
-Editors: once the `Include` line `setup` prints is in your `~/.ssh/config` ([Install](install.md#laptop--controller)), connect VS Code, Cursor or Zed via Remote-SSH to `demo.boxery`.
+**Editors:** with the `Include` line from `setup` in `~/.ssh/config` ([install](install.md#laptop--controller)), connect VS Code, Cursor or Zed over Remote-SSH to `demo.boxery`.
 
 ### Moving code in and out of a VM
 
-Agents are expected to work inside the VM, so code usually gets there with `git clone` in the VM (add a [`github` grant](grants.md) for private repos). To hand off a local checkout, including unpushed commits and uncommitted work, use plain git and rsync over the `demo.boxery` ssh alias (needs the `Include` line above). No GitHub round trip or VM credentials are involved:
-
-```bash
-# once, if the VM has no copy yet
-ssh demo.boxery git init -q project/modem
-
-# commits (pushed to a new branch: git refuses to update the VM's checked-out branch)
-git push demo.boxery:project/modem HEAD:refs/heads/handoff
-ssh demo.boxery git -C project/modem switch handoff
-
-# uncommitted changes, plus untracked files that .gitignore doesn't exclude
-git diff --binary HEAD | ssh demo.boxery git -C project/modem apply
-git ls-files --others --exclude-standard -z | rsync -a --from0 --files-from=- ./ demo.boxery:project/modem/
-```
-
-The other way, fetch the VM agent's commits without touching your working tree:
+Usually the agent clones inside the VM (with a [`github` grant](grants.md) for private repos). To push your local checkout, uncommitted work included, use `boxery sync` ([sync](sync.md)). To fetch the VM agent's commits back without touching your working tree:
 
 ```bash
 git fetch demo.boxery:project/modem 'refs/heads/*:refs/remotes/demo/*'
-git log demo/handoff
+git log demo/main
 ```
-
-For files that aren't in a repo, use `boxery cp` (above), `vm_copy` (pi/MCP), or `scp`/`rsync` to `demo.boxery`.
 
 ### Grants
 
 ```bash
 boxery access grant demo llm:PROVIDER | http:HOST --cmd CMD | github | ssh-agent | env:VAR [--cmd CMD] | file:LOCAL[=REMOTE]
 boxery access revoke demo SPEC… | all
-boxery access ls demo [--json]               # saved grant kinds and settings, without fetching values
-boxery access apply demo [--quiet]           # push its grants to the VM again
+boxery access ls demo [--json]               # what's granted, without fetching values
+boxery access apply demo [--quiet]           # push grants to the VM again
 ```
 
-`grant`, `revoke` and `grants NAME [apply | --json]` are the older spellings (`grants NAME` is `access ls`, `grants NAME apply` is `access apply`), and `agent-forward NAME on|off` is `access grant|revoke NAME ssh-agent`. `access ls` is read-only and takes only `NAME [--json]`: it never grants, revokes or applies, and it lists this machine's grant records for the selected host, not every controller's.
-
-Adding access prompts on `/dev/tty`, defaults to No, and fails without a controlling terminal; stdin (including `yes | …`) cannot approve. This includes `agent-forward NAME on`, `new --grant` / `--agent-forward`, and `fork --grants`. Creation-time grants are validated and approved before creating VMs. Listing, applying existing grants, revoking, and `agent-forward NAME off` never prompt. Both CLI and agent tools enforce the same deny directories. Grant commands and grant-enriched inventory (`ls`) require Node on the controller. A grant lookup failure makes `ls --json` fail without emitting partial/malformed JSON.
-
-Headless automation can put the literal line `GRANT_CONFIRM=off` in the selected host profile's `config`. **It disables CLI grant confirmation protection for that profile.** It is not an environment variable or flag and does not auto-approve MCP/pi dialogs. Confirmation is not a boundary against a local agent that can fake a terminal or call internals. See [Grants](grants.md#confirmation).
+Adding access asks you on the terminal and defaults to No. Piping `yes` doesn't work. See [grants](grants.md), including [headless automation](grants.md#headless-automation).
 
 ### Shared pool
 
 ```bash
 boxery lease acquire [--ttl S] [--wait S]    # prints "NAME LEASE_ID"
 boxery lease renew NAME [--ttl S]
-boxery lease release NAME                    # VM is reset to its clean snapshot
+boxery lease release NAME                    # the VM is reset to its clean snapshot
 boxery lease ls [--json]                     # your leases
 boxery pool add|rm|ls                        # admin: which VMs can be leased
-boxery runners once [--repo O/R | --org ORG] [--vms NAME,…] [--labels L,…] [--group ID]
-                                             # local runner: one GitHub Actions job on a fresh pool VM, with your gh login
-boxery runners status|start|stop|config|token   # admin: host runners, the always-on runner service
+boxery runners once [--repo O/R | --org ORG] # one GitHub Actions job on a fresh pool VM
+boxery runners status|start|stop|config|token   # admin: the always-on runner service
 ```
 
-`acquire`, `renew`, `release` and `leases` are the older spellings of the `lease` actions. See [Shared pool & leases](pool.md) and [GitHub Actions runners](github-runners.md).
+See [shared pool](pool.md) and [GitHub Actions runners](github-runners.md).
 
 ### Misc
 
 ```bash
 boxery host proxy-log [N]                    # which VM called which LLM provider
-boxery version [--json]                      # controller + host versions; warns when the host is behind
-boxery host backend                          # the host's VM backend; recorded for host ls / vm_info hosts
+boxery version [--json]                      # controller and host versions
+boxery host backend                          # the host's VM backend
 boxery host upgrade [--check] [--ref REF]    # update boxery on the host (see Install → Upgrading)
 ```
 
-`proxy-log`, `backend` and real upgrades act on the selected host (`--host NAME`, else the default); `upgrade --check` lists every host unless scoped. `version` also lists every host unless `--host NAME` or `--json` is given; `proxy-log`, `backend` and `upgrade-host` are the older spellings. `shapes` and `pin` stay top level.
-
 ### Terminal status
 
-Long commands tell the terminal what they're doing, with the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501). A terminal that speaks it, such as Rex, shows a spinner while the command runs and marks it done or failed, so you can start `boxery build-base` and look at another tab. Terminals that don't know the sequence ignore it.
+Long commands report progress to terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501), such as Rex. The terminal shows a spinner, then done or failed, so you can start `build-base` and switch tabs. Other terminals ignore it.
 
-| Reports | When |
-|---|---|
-| `run`, `wait`, `new`, `fork`, `start`, `stop`, `resize`, `patch`, `snap`, `revert`, `build-base`, `cp`, `upgrade-host` | always (`run --bg` and `upgrade-host --check` return at once, so they don't) |
-| `pool add` | always (the other `pool` actions are quick) |
-| `logs` | with `-f` |
-| `acquire` | with `--wait N`, N above 0 |
-| `runners once` | always, including the time it waits for a GitHub job to pick up the runner (the other `runners` actions are host calls) |
-
-A family action (`job wait`, `lease acquire`, `snapshot create`, …) reports through the command it runs. Quick commands (`ls`, `jobs`, `grants`, …) don't report, and neither do `ssh`, `attach`, `forward` and `desktop`, which are interactive or a tunnel with nothing to finish.
-
-- **Outcome:** `working` while it runs, then `done` (exit 0), `error` (anything else, with the exit code), or `idle` when you stop it with Ctrl-C. `wait` reports `done` with "timed out (the job is still running)" when `--timeout` passes (exit 124) and `error` for a lost job (125). A mistake in the command line (a usage error, exit 2 with a usage message) reports `idle`, not a failure. The message is only the VM name, the command and the outcome (`demo: run failed (exit 2)`), never the command's output.
-- **Waiting for you:** the grant approval prompt of `new --grant` and `fork --grants` reports `blocked` (a permission), not `working`. Ctrl-C at the prompt ends the command as usual, and the terminal drops the blocked record when the process exits.
-- **Only on a terminal:** it's written to stderr, and only when stderr is a terminal and `TERM` isn't `dumb`. Pipes, logs and CI never see it, and neither does stdout. Agents using the `vm_*` tools capture output, so they get none of it.
-- **`BOXERY_STATUS=0`** turns it off, and so does any value that isn't `auto` or a yes. `BOXERY_STATUS=1` forces it on even when stderr isn't a terminal (used by the tests; don't set it in a profile, or output that agents capture gets the sequences).
-- Inside `boxery attach` it doesn't reach your terminal: tmux drops sequences it doesn't know.
-- A command declares it with a `status` on its entry in `controller/cli.mjs`'s `COMMANDS` (`controller/status.mjs`); `test/parity.test.mjs` fails for a command that neither declares one nor says why not.
+- **Commands that report:** `run`, `job wait`, `new`, `fork`, `start`, `stop`, `resize`, `patch`, `snapshot create/restore`, `build-base`, `cp`, `host upgrade`, `pool add`, `runners once`, `job logs -f` and `lease acquire --wait`.
+- **Grant prompts** report as `blocked`, waiting on you.
+- **Only on a real terminal,** written to stderr. Pipes and agents never see it.
+- **`BOXERY_STATUS=0`** turns it off.
 
 ### All commands
 
@@ -507,30 +456,27 @@ When `boxery` runs a host command, it passes the unchanged `BOXERY_CLI` prefix (
 
 <!-- END generated -->
 
-`runners` is described in [GitHub Actions runners](github-runners.md); `boxery runners …` on your machine passes the same arguments (and stdin, for `token`) to the host, except `runners once`, which runs on your machine with its `gh` login and drives the host's internal `runners __once`.
+`runners` is described in [GitHub Actions runners](github-runners.md). `boxery runners …` on your machine passes through to the host, except `runners once`, which runs locally.
 
-`acquire` prints `NAME LEASE_ID EXPIRES` and `renew` prints `NAME EXPIRES`; with `--json`, both print `{"name","lease_id","expires_at"}` (expiry in unix seconds). The controller asks for `--json` when the host's `help` shows it (and falls back to the line for a host that predates it); the runner manager, part of the same install, always does.
+`acquire` prints `NAME LEASE_ID EXPIRES` and `renew` prints `NAME EXPIRES` (see [JSON](#boxery-host-acquire----json-boxery-host-renew-lease----json) for `--json`).
 
-`reconcile` (also performed by `reap`) recovers abandoned lifecycle operations and checks inventory drift. Conflicting VM mutations are serialized through readiness/key installation, not just disk operations. See [Lifecycle coordination and recovery](lifecycle.md) for crash behavior, backend responsibilities and upgrade precautions.
+`reconcile` (also run by `reap`) finishes or rolls back operations interrupted by a crash ([lifecycle](lifecycle.md)).
 
 ## JSON output
 
-Every listing command takes `--json` and prints one JSON value on stdout. Errors go to stderr with a non-zero exit status; nothing else is printed on stdout. Field names below are stable: new fields may be added, existing ones are not renamed or removed without a major version bump.
+Every listing command takes `--json` and prints one JSON value on stdout. Errors go to stderr. Fields may be added, but they aren't renamed or removed without a major version bump.
 
 Conventions:
 
 - Timestamps are Unix epoch seconds (numbers). Durations are seconds.
 - A field that is unknown or does not apply is `null`, never `""` or `"-"`.
-- Arrays are printed one element per line. That is still ordinary JSON; parse it as a whole.
 - Empty lists print `[]`.
-
-Both `boxery` and `boxery-host` build JSON in Node; neither needs `jq`.
 
 ### Controller (`boxery`, on your laptop)
 
 #### `boxery ls --json`
 
-VMs on one host (the default, or `--host NAME`; text `ls` lists every host), plus the grants this machine has given each one. `--running` keeps only running VMs.
+VMs on one host (the default, or `--host NAME`), with this machine's grants for each. `--running` keeps only running VMs.
 
 ```json
 [
@@ -542,21 +488,21 @@ VMs on one host (the default, or `--host NAME`; text `ls` lists every host), plu
 | Field | Type | |
 |---|---|---|
 | `name` | string | VM name |
-| `state` | string \| null | backend state: `running`, `shut off`, … (as reported by libvirt/Lima; `paused` on exe.dev; `starting`/`stopping` on boat.dev) |
-| `ssh_addr` | string \| null | the VM's ssh endpoint as the host reaches it, always `HOST:PORT` (`192.168.122.50:22` on libvirt and cloud-hypervisor, `127.0.0.1:PORT` on Lima and the tunnelled backends). `null` while the VM isn't running (or its tunnel isn't `up`). Agents don't connect to it directly; `boxery` reaches VMs through the host |
-| `disk_size` | number \| null | the disk's configured size in GiB (what `--disk` set, or the size it was grown to) |
-| `disk_used` | number \| null | GiB the VM's own disk takes on the host (allocated blocks, two decimals; a shared base image is not counted). `null` where the backend can't know (exe.dev, boat.dev) |
-| `tunnel` | string \| null | exe.dev and boat.dev only: the host's ssh tunnel to the VM, which carries its ssh endpoint and LLM proxy: `up`, `connecting` (retrying; is the host online?) or `down` (`boxery-host start NAME`). `null` on other backends. A running VM shows `ssh_addr: null` while its tunnel isn't `up` |
-| `lease` | object \| null | `null` for ordinary VMs; for pool VMs: `{state, holder, expires_at}`, `state` lowercase as in `pool ls` |
-| `shape` | string \| null | shape the VM was created with; `custom` if size flags or `resize` changed it, if the backend gave it other CPUs or memory than the shape's (exe.dev's account limit, boat's types; [shapes](shapes.md)), or if it has no recorded size (made before shapes, or outside boxery: its size is read from the backend once and recorded); `null` only if the size can't be read |
+| `state` | string \| null | as the backend reports it: `running`, `shut off`, `paused` (exe.dev), … |
+| `ssh_addr` | string \| null | `HOST:PORT` as the host reaches the VM. `null` unless it's running and reachable |
+| `disk_size` | number \| null | configured disk size, GiB |
+| `disk_used` | number \| null | GiB used on the host, not counting the shared base. `null` on exe.dev and boat.dev |
+| `tunnel` | string \| null | exe.dev and boat.dev: `up`, `connecting` or `down`. `null` elsewhere |
+| `lease` | object \| null | pool VMs: `{state, holder, expires_at}` |
+| `shape` | string \| null | its [shape](shapes.md), or `custom` if its size differs from the shape |
 | `cpus` | number \| null | vCPUs (`null` if unknown) |
 | `mem` | number \| null | memory in MiB (`null` if unknown) |
-| `desktop` | boolean | `false` for headless VMs (`new --headless`, or made from a headless VM's image); `true` otherwise, including VMs created before headless VMs existed |
-| `os` | string | the guest OS: `linux` (the only one so far; VMs made before it was recorded are `linux` too). A VM made from an image or a fork has its source's |
-| `created_at` | number \| null | when the VM was made (`new` or `fork`). `null` for VMs made before boxery recorded it, or outside boxery |
-| `created_by` | string \| null | who made it: `user@machine` of the controller that ran `new`/`fork`, then ` via CLIENT` when an agent did (the MCP client's name, such as `claude-code`, or `pi`). A label for people to read, not an identity: it is what the controller said. `null` when unknown |
-| `last_connected_at` | number \| null | when the VM last got a new ssh connection through the host: `ssh`, `run`, `cp`, `sync`, `desktop`, `forward`, and every agent `vm_*` tool. Host-side work (`start`, `patch`, `snapshot`, `ls --refresh`) doesn't count. Connections are shared for 10 minutes after their last use, so a session kept busy for hours counts from when its connection opened. `null` if it has had none since the host's boxery started recording it |
-| `guest` | object | the VM's guest software, from the host's build record (see [Outdated guest software](#lifecycle)): `status` (`current`, `outdated` or `unknown`), `reasons` (why: `layers changed`, `built N days ago`, `reboot required`, `no build record`, `not checked`), `built_at` (epoch seconds), `age_days`, `kernel` (the newest installed), `chrome` and `playwright_core` (desktops; `null` otherwise), `reboot_required`, `checked_at` (when the host last read it; `null` if never). Unknown fields are `null` |
+| `desktop` | boolean | `false` for headless VMs |
+| `os` | string | guest OS, currently always `linux` |
+| `created_at` | number \| null | when `new` or `fork` made it |
+| `created_by` | string \| null | `user@machine`, plus ` via CLIENT` when an agent made it. A label, not a verified identity |
+| `last_connected_at` | number \| null | last new ssh connection from a user or agent. Reused connections (up to 10 min idle) don't count again |
+| `guest` | object | [guest software](#lifecycle): `status` (`current`, `outdated`, `unknown`), `reasons`, `built_at`, `age_days`, `kernel`, `chrome`, `playwright_core`, `reboot_required`, `checked_at` |
 | `grants` | array | this machine's grants for the VM, same objects as `grants --json` |
 
 #### `boxery shapes --json`
@@ -574,7 +520,7 @@ VM sizes the host offers, after merging its `shapes.json` over the built-ins ([S
 
 #### `boxery grants NAME --json`
 
-(Also `boxery access ls NAME --json`.) Local grant specifications, including stored command text, without fetching values. With none recorded, the host is asked whether NAME exists: `[]` for a VM without grants, `no such vm: NAME` (exit 1) for one the host doesn't list. A host that can't be reached doesn't fail the listing.
+(Also `boxery access ls NAME --json`.) Saved grants, without fetching values. An unknown VM is an error.
 
 ```json
 [
@@ -649,7 +595,7 @@ VM sizes the host offers, after merging its `shapes.json` over the built-ins ([S
 
 #### `boxery host ls --json`
 
-Registered hosts, by name. Read from local profile files only: no host is contacted. The same fields as MCP `vm_info {action:"hosts"}` (which adds `current`).
+Registered hosts. Read locally, without contacting any host. MCP's `vm_info {action:"hosts"}` returns the same plus `current`.
 
 ```json
 [
@@ -663,14 +609,14 @@ Registered hosts, by name. Read from local profile files only: no host is contac
 |---|---|---|
 | `name` | string | host name for `--host` |
 | `dir` | string | profile directory (`config`, `ssh_config`, grants, leases) |
-| `default` | boolean | selected by `host use` (`default-host`; the first host registered starts as the default) |
-| `destination` | string \| null | where its VM host runs: `local` (this machine) or the ssh destination (`user@host` or an ssh-config alias). `null` when not set up |
-| `backend` | string \| null | `lima`, `libvirt`, `cloud-hypervisor`, `exe`, `boat`, … as recorded by `setup` or `boxery backend`; `null` if never recorded (an older profile: run `boxery --host NAME host backend`; or a host that predates `boxery-host backend`) |
-| `same_as` | string[] | other names for the same host and VMs: the same profile directory (e.g. a second name imported with `--config-dir`), or the same destination and host-side profile (e.g. a second name added with `host add NAME DEST --profile P`); see [Named hosts](hosts.md) |
+| `default` | boolean | the default host |
+| `destination` | string \| null | `local` or the ssh destination |
+| `backend` | string \| null | as recorded by `setup`. `null` if never recorded (`boxery --host NAME host backend` refreshes it) |
+| `same_as` | string[] | other names for the same host profile ([named hosts](hosts.md)) |
 
 #### `boxery snaps NAME --json`
 
-(Also `boxery snapshot ls NAME --json`.) Snapshots of a VM, passed through from `boxery-host snaps NAME --json`. `size` is `null` when the backend does not report it. `age_days` is days since it was taken; `guest` is the guest software it holds (its VM's build record when it was taken), the same object as in `ls --json` except that `reboot_required` is `null` (a VM made from an image boots fresh).
+(Also `boxery snapshot ls NAME --json`.) `guest` is the same object as in `ls --json`, describing the software the snapshot holds.
 
 ```json
 [
@@ -684,15 +630,15 @@ The text form is tab-separated: `NAME CREATED SIZE AGE GUEST` (`AGE` like `2d`).
 
 #### `boxery-host ls --json`
 
-Same objects as `boxery ls --json` without `grants` (grants live on the controller): `name`, `state`, `ssh_addr`, `disk_size`, `disk_used`, `tunnel`, `lease`, `shape`, `cpus`, `mem`, `desktop`, `os`, `guest`, `created_at`, `created_by`, `last_connected_at`. Built in one place from the backend's `backend_list` lines, the VM records (sizes, and who made each VM and when: `new` and `fork` record `BOXERY_BY` from the controller's environment), the lease store, the build records (`--refresh`: read from running VMs first) and `$BOXERY_CONF/last-connected/NAME`, whose mtime `connect` updates on every new connection (a file older than the VM, from an earlier VM of that name, doesn't count).
+Same objects as `boxery ls --json`, without `grants` (those live on the controller).
 
 #### `boxery-host snaps NAME --json`
 
-`[{"name", "created", "size", "age_days", "guest"}]`, from the backend's `backend_images` and the build records.
+`[{"name", "created", "size", "age_days", "guest"}]`.
 
 #### `boxery-host images --json`
 
-`[{"image", "created", "size", "age_days", "guest"}]`: every image on the host (`VM@SNAP`), from the backend's `backend_images` and the build records; empty fields are `null`.
+`[{"image", "created", "size", "age_days", "guest"}]` for every image (`VM@SNAP`) on the host.
 
 #### `boxery-host pool ls --json`
 
@@ -724,7 +670,6 @@ The lease just taken or extended: `{"name":"pool-1","lease_id":"l-0123456789abcd
 | `lease_id` | string | `l-` + 32 hex |
 | `expires_at` | number | expiry (unix seconds) |
 
-The controller (`boxery acquire`, `vm_lease`) asks for it when the host's `help` shows `renew … [--json]`; without `--json` the host prints `NAME LEASE_ID EXPIRES` / `NAME EXPIRES`.
 
 ## Configuration
 
