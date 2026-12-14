@@ -2,9 +2,9 @@
 
 ← [Docs](README.md)
 
-boxery's native front-end for [pi](https://pi.dev): pi runs on your laptop with your model login and your extensions, and gets explicit `vm_*` tools for the VMs. The tools are the same ones the [MCP server](mcp.md) offers, from one shared table, so pi can also use boxery over MCP. The extension adds what MCP can't: `--vm` flags, `/vm` commands, pi's own tool rendering, and throwaway VMs and leases that live exactly as long as the pi session.
+The boxery extension for [pi](https://pi.dev). pi runs on your laptop with your own login and extensions, and gets `vm_*` tools for working in VMs. These are the same tools as the [MCP server](mcp.md), plus `--vm` flags, `/vm` commands, and throwaway VMs that last as long as the session.
 
-pi's built-in `bash`/`read`/`write`/`edit` are **left alone** and keep working on your laptop. The agent can work on both sides, and other extensions that wrap the built-ins keep working.
+pi's own `bash`, `read`, `write` and `edit` still work on your laptop, so the agent can work on both sides.
 
 ## Install
 
@@ -28,37 +28,35 @@ pi                               # no current VM; the agent can still create one
 
 ### Hosts
 
-With more than one [host](hosts.md) registered, pi starts on the controller's default host, or on `--vm-host NAME`. It keeps that host for the session (a changed default doesn't redirect a running pi) until you switch:
+pi starts on your default [host](hosts.md), or `--vm-host NAME`, and stays there for the session:
 
 ```bash
-pi --vm-host hornet --vm demo    # start on hornet
+pi --vm-host hornet --vm demo
 ```
 
-- `/vm host` lists the registered hosts; `/vm host NAME` switches to one and clears the current VM.
-- The agent can do the same with `vm_info {action:"hosts"}` and `vm_manage {action:"host", host:"NAME"}`, and every `vm_*` tool takes an optional `host` for a single call on another host.
-- A VM name belongs to its host: `demo` on two hosts is two VMs. The status line shows `HOST/NAME` once you have more than one host.
-- The current VM and host are saved in the session, so `pi --continue` resumes on the same host. If that name has since been registered for a different profile, pi warns and doesn't follow it.
-- Pool leases (`--vm pool`, `/vm pool`, `vm_lease`) come from the session's host and are renewed and released there.
+- `/vm host` lists hosts, and `/vm host NAME` switches (this clears the current VM).
+- Every `vm_*` tool takes an optional `host`. The status line shows `HOST/NAME` once you have several.
+- `pi --continue` resumes on the same host and VM.
 
-The current VM is saved in the session, so `pi --continue` picks it back up. Throwaway VMs and leases belong to their pi process. They're given back as soon as they stop being current: when you quit, `/new`, `/resume`, fork, or switch VMs.
+Throwaway VMs and leases are given back as soon as they stop being current: when you quit, run `/new`, `/resume` or fork, or switch VMs.
 
 ## Tools
 
 | Tool | |
 |---|---|
-| `vm_bash`, `vm_read`, `vm_write`, `vm_edit` | Shell and files in the VM. Same engines as the built-ins, with the same truncation, edit semantics and image handling. Relative paths resolve to `/home/agent/project`. |
+| `vm_bash`, `vm_read`, `vm_write`, `vm_edit` | Shell and files in the VM, with the same behaviour as pi's built-ins. Relative paths start in `/home/agent/project` |
 | `vm_copy` | Streaming [file transfers](copy.md) between `local:path`, `NAME:path`, or a bare path (= current VM). Works VM to VM too. |
 | `vm_sync` | Push the local git checkout into the VM so its tree matches exactly ([sync](sync.md)) |
 | `vm_jobs` | Background jobs (`start` · `list` · `logs` · `wait` · `kill`) for long commands like test suites. Same as `boxery run --bg` ([CLI](cli.md#background-command-jobs)); details in [MCP](mcp.md#background-jobs). |
 | `vm_screenshot` | Screenshot of the XFCE desktop, downscaled to 1280 px (clicks are scaled back) |
 | `vm_click`, `vm_type`, `vm_key`, `vm_scroll` | Computer use via xdotool on `:1` |
 | `vm_browser` | Playwright code against Chrome on the desktop over CDP. Watch it live with `/vm desktop`. |
-| `vm_grant` | Ask the user for a [grant](grants.md#agents-can-ask) (`github`, `ssh-agent`, `env:VAR`, `file:LOCAL[=REMOTE]`) in a confirm dialog; without a UI, returns the `boxery grant` command |
+| `vm_grant` | Ask you for a [grant](grants.md#agents-can-ask) in a confirm dialog |
 | `vm_lease` | Pool leases: `acquire` · `renew` · `release` · `list`. Renewed while pi runs, released when the session ends. See [Pool leases](mcp.md#pool-leases). |
-| `vm_manage` | `new` · `fork` · `rm` · `start` · `stop` · `resize` · `snap` · `snap-rm` · `revert` · `use` · `none` · `build-base` on VM `vm` (for `fork`, the source; `new`/`fork` take `shape` or `cpus`/`mem`/`disk`, see [Shapes](shapes.md); `new` takes `from:"VM@SNAP"`, see `vm_info images`; `build-base` builds the host's desktop base image). `host` · `host_add` · `host_rm` select, register and forget [hosts](hosts.md), as in [MCP](mcp.md#multiple-hosts-one-server) |
-| `vm_info` | Read-only `list` · `shapes` · `grants` · `snaps` · `images` · `version` · `hosts` (`vm` defaults to the current VM; `version` flags a host older than the controller) |
+| `vm_manage` | Create and change VMs: `new` · `fork` · `rm` · `start` · `stop` · `resize` · `snap` · `revert` · `use` · `build-base`, plus [host](hosts.md#mcp-tools) actions. `new` and `fork` take a [shape](shapes.md) |
+| `vm_info` | Read-only lookups: `list` · `shapes` · `grants` · `snaps` · `images` · `version` · `hosts` |
 
-Every tool takes an optional `vm` argument (default: the current VM), so one agent can **fan out** across several VMs at once, and an optional `host` (default: the session's host). The system prompt tells the model that project work happens in the VM through `vm_*` tools, and that built-ins act locally.
+Every tool takes an optional `vm` (default: the current one), so one agent can work across several VMs at once.
 
 ## Commands
 
