@@ -48,7 +48,7 @@ VM: pi/opencode ──► 127.0.0.1:8088 ──vsock──► host: boxery-proxy
                     (per-VM token)                 checks token + llm: grant, swaps in real credential
 ```
 
-1. pi and opencode in the VM are configured to send requests to `127.0.0.1:8088` with a per-VM token.
+1. pi and opencode in the VM send requests to `127.0.0.1:8088` with a per-VM token.
 2. A service in the VM forwards that port to the host over vsock (libvirt) or the user-net gateway (Lima). The host opens no port on the VM network.
 3. The host's proxy checks the token and the VM's `llm:` grant. With no grant, it answers 403. Otherwise it swaps in the real credential (your host pi login, or keys from `proxy.env`) and forwards the request to an allowlisted route.
 4. `boxery revoke VM llm:X` takes effect on the next request. `rm` and lease resets revoke everything. `boxery proxy-log` shows which VM called what.

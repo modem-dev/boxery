@@ -56,7 +56,7 @@ Docs under `docs/` are for people. Agents read them too, but write for a person 
 - Start each page and section with what the reader is trying to do, then the command. Explain how it works after that, if at all.
 - Paragraphs of four sentences or fewer. Table cells of one line, about 25 words. If a cell needs more, it belongs in a section.
 - When a change adds a fact, rewrite the section it lands in. Don't append another sentence to the end of a paragraph.
-- Edge cases, failure modes and internals go in a `## Details` section or a `<details>` block at the end, or in `docs/internals/` for contributors. Leave out what a user can't act on.
+- Edge cases and failure modes go in a `## Details` section or a `<details>` block at the end. Internals go in the contributor docs (ARCHITECTURE.md, `docs/lifecycle.md`, `host/backends/README.md`). Leave out what a user can't act on.
 - Notes about older versions ("VMs made before X…") go in the changelog or install.md's Upgrading section, not in reference tables.
 - Say each thing in one place and link to it from the others.
 - Don't name test files, internal modules or functions in user docs.
