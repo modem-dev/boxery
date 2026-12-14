@@ -74,29 +74,43 @@ VM: pi/opencode ──► 127.0.0.1:8088 ──vsock──► host: boxery-proxy
 
 ## Known limits
 
-- **Guest network isolation on libvirt.** VMs share libvirt's `default` NAT network (one bridge), and every guest's interface carries the nwfilter `boxery-guest-isolation`. libvirt applies it on the host whenever the domain starts, so root in the guest can't lift it, and it is part of the domain's configuration, so forks, reverts, lease resets and host reboots keep it. The guest's address is the one the host's DHCP server leased it (`CTRL_IP_LEARNING=dhcp`, answers only from the bridge address count); traffic from any other MAC or IP, and ARP claiming one, is dropped. To the host it may send DHCP and DNS only, and from outside it accepts replies and ssh from the host. The private ranges listed above are dropped, which is also what keeps guests apart (they share `192.168.122.0/24`). The policy is the [cloud-hypervisor backend's](../host/backends/README.md#cloud-hypervisor-experimental) (one routed TAP per VM and nftables), expressed as libvirt nwfilter rules, so it needs no root and no host firewall of boxery's own. What it doesn't cover:
-  - **VMs made before this release** stay on the open network until their next cold start; `init` (and `upgrade`) adds the filter to their configuration, `boxery stop NAME && boxery start NAME` applies it.
-  - **`BOXERY_NET_ISOLATION=off`** in `host.env` turns it off for VMs that must reach LAN services ([install](install.md#linux-host-libvirtkvm)). Their guests then reach the host's sshd and services on the bridge address, each other and every network the host routes to.
-  - **Public addresses of the host itself** (a cloud VM's public IP) aren't in a blocked range, so a guest reaches services the host exposes there, as anyone on the internet can.
-  - **DNS answers** come from the host's resolver. A guest can resolve internal names; it just can't connect to private addresses.
-- **exe.dev: the account key and integrations.** Anyone with the exe.dev account's ssh key has root in every VM through exe.dev's edge, so treat it like host root (`BOXERY_EXE_KEY` gives boxery a key of its own). exe.dev integrations give a VM credentials exe.dev holds, outside boxery's proxy and grants. boxery allows them (they're the account owner's choice) and warns at `init`, `new`, `start` and reimages about each one that reaches a VM, except `reflection` and `notify`, which hold none. A guest in a VM an integration reaches can use its credentials with no grant, confirmation or per-VM revoke; detach it to rule that out ([exe backend](../host/backends/README.md#exe)). New accounts attach `llm` to every VM.
-- **Lima guests and the host's loopback.** Lima NATs the guest's gateway, `192.168.5.2`, to the host's `127.0.0.1`. Left alone, that hands every guest each loopback service on the Mac: Ollama's admin API (`/api/pull`, `/api/delete`, bypassing the proxy's allowlist), the HTTP MCP server, dev databases ([#67](https://github.com/modem-dev/boxery/issues/67)). On macOS, boxery therefore starts every Lima instance under `sandbox-exec` with a Seatbelt profile. Lima's host agent, which carries the guest's network, and the qemu it spawns may then open loopback connections only to the proxy port and to the instance's own ssh port, which leads back to the guest's own sshd. Everything else on `127.0.0.1` (any 127/8 address, TCP and UDP) is refused. The Mac's kernel enforces it, so root in the guest can't lift it. What it doesn't cover:
-  - **Services listening on the Mac's other addresses** (`0.0.0.0`, the LAN or Tailscale IP) stay reachable from guests, as from your LAN. Guest traffic leaves through the Mac's own routing, so guests also reach your LAN and tailnet.
-  - **Instances started outside boxery** (a plain `limactl start boxery-NAME`) and VMs that were already running when you upgraded aren't confined. Restart them with `boxery stop NAME && boxery start NAME`.
-  - **Lima on Linux** has no Seatbelt. Its guests still reach the host's loopback; use libvirt or Cloud Hypervisor there.
-  - A host-side HTTP proxy or DNS resolver on `127.0.0.1` is out of reach for Lima guests too. Confined qemu instances use slirp's DNS forwarder (`192.168.5.3`) instead of Lima's host resolver, which listens on loopback.
-- **Proxy spend.** A guest with root can read its own token and spend through every provider it's been granted. That's the same blast radius as handing it an API key, except the token is revocable per VM and logged. Per-VM budgets are planned.
-- **Grant front-ends require confirmation by default.** `vm_grant` adds a grant only after you approve a boxery-generated client elicitation or pi dialog. The CLI asks on `/dev/tty` (not stdin), defaults to No, and refuses without a controlling terminal. This covers `grant`, `agent-forward on`, creation-time grants and `fork --grants`; re-applying existing grants and revocation never prompt. Both front-ends call shared operations; tool approval does not invoke the CLI or use a prompt-bypass flag. It can't ask for `http:` grants with a `--cmd`, files in `~/.ssh`, `~/.gnupg`, `~/.pi` or boxery's own config (the same set `vm_copy --copy-root` refuses), or `env:BOXERY_*` variables such as the HTTP MCP token ([Agents can ask](grants.md#agents-can-ask)). A requested file is stored by its real path, and an apply skips any granted file that has since been re-pointed through a symlink into one of those directories. The CLI enforces the same deny-directory and `BOXERY_*` rules. A client hook or setting that auto-accepts MCP elicitations would also auto-accept these. Headless automation may explicitly put `GRANT_CONFIRM=off` in a host profile's `config`: **this turns off CLI grant confirmation protection for that profile**, not MCP/pi dialogs or validation. No flag or environment variable skips CLI confirmation. **This is friction, not a security boundary:** an agent running as the user can fake a terminal (`script`, `expect`, tmux), change the profile or call internal operations directly.
-- **HTTP MCP runs on the control plane.** `boxery-mcp --http` runs next to the credentials it protects, so its `vm_copy` refuses `local:` endpoints unless you start it with `--copy-root DIR`, which confines them to `DIR` and still refuses boxery's config, `~/.ssh`, `~/.gnupg` and `~/.pi` ([details](mcp.md#b-streamable-http-on-the-host-over-tailscale)). Anyone with the bearer token can drive every VM on that host; keep it on the tailnet behind `--allow-user`.
-- **Pushed grants are readable.** `env:`/`file:` values (and the ssh-agent while connected) can be used or read by whatever runs in the VM. Grant dev-scoped credentials only, and prefer `http:` grants, whose values stay on the host.
-- **Desktops from older bases have no VNC password.** The password is part of the desktop base image. VMs made from a base built before it have an open VNC server, and so do their snapshots and images: while a `boxery desktop` tunnel is open, any local process or web page can drive that desktop, including its logged-in browser. `boxery desktop` warns when it opens one. Rebuild the base (`boxery build-base`) and create those VMs again ([details](cli.md#desktop-and-ports)).
-- **Desktop password limits.** VncAuth is old (a DES challenge-response, 8 characters at most). It stops processes and pages on your machine that would guess, but not anything that can read your browser's history: the URL is saved there, and its password works until the next `boxery desktop` or a reboot of the VM replaces it. TigerVNC blocks an address for a while after 5 failed logins. Every login through the tunnel comes from `127.0.0.1`, so a local process that keeps guessing can also lock you out for a while.
-- **Guest patches are as fresh as the VM.** Every VM gets the security updates available when its disk was made: the base build (desktop) or its first boot (headless) runs `apt-get full-upgrade`. After that, only Ubuntu's unattended-upgrades patches it, and a new kernel runs from the next restart. Snapshots, images and pool clean states keep what they were captured with. `boxery ls` marks a VM `outdated` when it was built from other image layers than the host's, more than 30 days ago, or when it waits for a reboot, and `unknown` when it predates build records ([details](cli.md#lifecycle)); `snaps` and `images` show the same for images. `boxery patch NAME` (or `--all`) runs the VM's layers again with the host's current files: the updates, a restart if they ask for one, and the software the layers install outside apt (`playwright-core` and its Chromium on arm64, node 24, the pi and opencode CLIs npm installed). For a pool VM it also captures the clean state again. What it doesn't cover:
-  - **Snapshots and images** aren't patched. A VM made or reverted from one starts with its old software; patch it afterwards, or take the snapshot again.
-  - **The desktop base** isn't patched: VMs cloned from it start with its software until patched. Rebuild it (`boxery build-base`) to make new desktops current.
-  - **Staleness is a record, not a scan.** It says what boxery installed and when, read when the host last reached the VM (`ls --refresh` reads it again). Packages someone updated by hand aren't counted, and a VM that unattended-upgrades kept patched still shows its build's age.
-  - **Kept software.** devtools keeps what the starting image ships: on exeuntu (exe.dev), `patch` leaves the image's own node, and an agent CLI that isn't npm's global install of its package, as they are (apt packages still update).
-  - **The arm64 browser** is Playwright's Chromium build, which only changes when `playwright-core` releases a new one, and can lag Chrome's security fixes by weeks.
-- **One host.** No multi-host scheduling yet.
+### Network isolation
 
-Found a security issue? Please report it privately through [GitHub security advisories](https://github.com/modem-dev/boxery/security/advisories/new) rather than a public issue.
+| Backend | Guests are kept from | Gaps |
+|---|---|---|
+| libvirt, Cloud Hypervisor | the host, other VMs, private ranges, metadata ([table above](#what-a-vm-can-and-cant-reach)). Enforced on the host, so guest root can't lift it | the host's *public* IP, and DNS still resolves internal names |
+| Lima on macOS | the Mac's loopback, except the proxy port (a Seatbelt sandbox) | services on the Mac's other addresses, and your LAN and tailnet |
+| Lima on Linux | nothing | it reaches the host's loopback. Use libvirt instead |
+
+- VMs made before isolation shipped, and Lima instances started outside boxery, aren't covered until `boxery stop NAME && boxery start NAME`.
+- `BOXERY_NET_ISOLATION=off` in `host.env` turns libvirt isolation off for guests that need the LAN ([install](install.md#linux-host-libvirtkvm)).
+
+### Credentials
+
+- **Proxy spend.** Guest root can read its proxy token and spend on every granted provider. That's the same as handing it an API key, but revocable per VM and logged.
+- **Pushed grants are readable.** `env:` and `file:` values, and the ssh-agent while connected, are usable by anything in the VM. Prefer `http:` grants, whose secrets stay on the host.
+- **exe.dev.** The account's ssh key is root on every VM. exe.dev integrations hand VMs credentials outside boxery's grants, and boxery warns about each one. New accounts attach `llm` to every VM ([exe backend](../host/backends/README.md#exe)).
+- **HTTP MCP.** Anyone with the bearer token drives every VM on that host. Keep it on the tailnet behind `--allow-user`. `local:` copies are refused unless you pass `--copy-root` ([MCP](mcp.md#b-streamable-http-on-the-host-over-tailscale)).
+
+### Grant confirmation is friction, not a boundary
+
+Grants need your approval in a prompt. The CLI asks on `/dev/tty` and defaults to No. Agents can't request `http:` grants with `--cmd`, files under `~/.ssh`, `~/.gnupg`, `~/.pi` or boxery's config, or `env:BOXERY_*` ([Agents can ask](grants.md#agents-can-ask)).
+
+An agent running as you can still get around this: it can fake a terminal, edit the profile, or use an MCP client that auto-accepts. `GRANT_CONFIRM=off` in a profile's `config` turns off CLI prompts for headless use.
+
+### Desktops
+
+- **Bases built before VNC passwords** serve an open VNC server, and so do their snapshots. `boxery desktop` warns you. Rebuild the base and recreate those VMs.
+- **VncAuth is weak:** 8 characters at most, and the URL with the password stays in your browser history until the next `boxery desktop`.
+
+### Guest patches
+
+Each VM has the updates from when its disk was built. After that only unattended-upgrades patches it. `boxery ls` marks VMs `outdated` (different layers, older than 30 days, or waiting for a reboot). `boxery patch NAME` (or `--all`) brings one current.
+
+- Snapshots, images and the desktop base aren't patched. Rebuild them, or patch VMs made from them.
+- "Outdated" is a record of what boxery installed, not a scan of the VM.
+- On arm64 the browser is Playwright's Chromium, which can lag Chrome's security fixes by weeks.
+
+### One host
+
+There's no scheduling across hosts yet.

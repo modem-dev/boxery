@@ -2,20 +2,9 @@
 
 ← [Docs](README.md)
 
-`boxery cp FROM TO` is the same code from the CLI, with the same locations, except that a bare path is local there (the CLI has no current VM). See the [CLI reference](cli.md#files).
+`vm_copy` copies a file or directory between your machine and a VM, or between two VMs. It runs once per call: there's no background sync. `boxery cp FROM TO` is the same code from the CLI ([reference](cli.md#files)).
 
-For a git checkout, use [`vm_sync`](sync.md): it sends only what changed, keeps the VM's ignored files and checks that the trees match.
-
-`vm_copy` transfers a file or directory **when explicitly called**. It does not continuously synchronize workspaces, and ordinary shell/file/browser tools do not copy the project back and forth. VM forks use a separate disk-image mechanism.
-
-## Locations
-
-- `local:/path`: the machine running the tools/MCP server, not necessarily your laptop. An HTTP MCP server refuses `local:` unless started with `--copy-root DIR`, which confines it to `DIR` ([MCP server](mcp.md#b-streamable-http-on-the-host-over-tailscale)).
-- `VM:/path`: a VM on the selected host.
-- `HOST/VM:/path`: an explicit named host and VM.
-- A bare path: the current VM.
-
-VM-relative paths are under `/home/agent/project`; `~` is `/home/agent`. Local-relative paths use the tool's local working directory. See [named hosts](hosts.md#copy-locations-and-local) for routing.
+For a git checkout, use [`vm_sync`](sync.md) instead. It sends only what changed and checks that the trees match.
 
 ```json
 {"from":"local:./my-repo","to":"demo:project-copy"}
@@ -23,26 +12,30 @@ VM-relative paths are under `/home/agent/project`; `~` is `/home/agent`. Local-r
 {"from":"demo:screenshot.png","to":"local:./screenshot.png"}
 ```
 
-If the destination is an existing directory, the source is placed inside it under its original basename, merging existing contents. Otherwise the destination is the new name of the file/directory. Unrelated destination entries and existing directory permissions are preserved. Symlinks and file modes are carried by tar/cp; local macOS uploads omit AppleDouble metadata.
+## Locations
 
-## Streaming and publication
+| Location | Means |
+|---|---|
+| `local:/path` | The machine running the tools or MCP server (not always your laptop) |
+| `VM:/path` | A VM on the selected host |
+| `HOST/VM:/path` | A VM on a named [host](hosts.md#copy-locations-and-local) |
+| bare path | The current VM (in the CLI, a local path) |
 
-Archives stream through the machine running the tools, including VM-to-VM transfers. This is not a direct host-to-host connection:
+Relative VM paths start in `/home/agent/project`, and `~` is `/home/agent`. An HTTP MCP server refuses `local:` unless it was started with `--copy-root DIR` ([MCP](mcp.md#b-streamable-http-on-the-host-over-tailscale)).
 
-```text
-source tar → SSH/pipe → bounded agent stream → SSH/pipe → destination staging
-```
+## Where things land
 
-Backpressure prevents a fast source from filling agent memory while the destination is slow. `vm_copy` no longer buffers a complete archive or applies the old 64 MiB VM-output / 1 GiB local-archive capture limits. Other tools' output limits are unchanged.
+- **Destination is an existing directory:** the source goes inside it under its own name, merged with what's there.
+- **Anything else:** the destination becomes the new name.
 
-The destination extracts into a private staging directory inside an existing destination directory, or beside a new target. Copying into a writable directory does not require write access to its parent (for example, `VM:~`). No complete archive file is stored. After the stream finishes, **both producer and extractor must exit successfully** before staged contents are published. A valid tar followed by a producer error is still a failed copy and is not committed. Temporary directories created inside a source tree are excluded from its archive to avoid recursive self-copying.
+Symlinks and file modes are kept. macOS AppleDouble files are left out.
 
-Staging requires disk space for the extracted contents. Publishing a new path can use a same-filesystem rename; merging into an existing directory uses `cp -a` and is **not transactional**. Failure or cancellation after publication begins may leave a partially updated existing directory; there is no rollback of destination changes already made.
+## How it works
 
-## Cancellation and failure
+The archive streams through the machine running the tools, even VM to VM. Nothing is buffered in full, so there's no size limit beyond disk space.
 
-Cancellation or endpoint failure stops the local process groups and fences the VM-side tar/commit groups before removing staging directories. Process-group ownership is tracked independently of parent/stdio closure, so descendants cannot escape KILL escalation merely by closing their descriptors. Read-only staged directories are made owner-writable for cleanup, without following archive symlinks or changing source/published permissions. Cleanup uses the same resolved SSH profiles as the original call, even if host selection or registry pointers change during the transfer.
+The destination unpacks into a hidden staging directory and only publishes once both ends finish cleanly. A brand-new path is published with a rename. Merging into an existing directory uses `cp -a` and isn't atomic: a failure partway can leave that directory half-updated.
 
-Preparation and cleanup SSH calls have completion deadlines independent of inherited pipe closure and may briefly delay cancellation. When preparing an endpoint fails to connect, the host is asked why. For a VM it doesn't have, the copy fails with just `no such vm: NAME`: whatever might have been staged there went with the VM. A VM that isn't running or a pool VM this machine holds no valid lease on is named first, but may have stopped or cut the connection after its staging was made, so the cleanup report below still applies. Any unreachable VM or a lost/timed-out preparation response can prevent verified cleanup; the tool reports **Cleanup incomplete** rather than silently claiming success. Absence of staging during cleanup does not prove that queued remote preparation cannot create it later. In those cases private `.boxery-copy-*` directories may remain inside/beside the destination (or under the source VM's `/tmp`), and data may already have been published. A hard crash/SIGKILL of the tool process can also leave staging; there is no durable copy journal or background reaper. Inspect the error before retrying.
+## If a copy fails
 
-Paths are shell-quoted, and archive input names are NUL-delimited for GNU/BSD tar compatibility, including leading dashes, quotes, backslashes and newlines. Copying the filesystem root itself is rejected.
+Cancelling stops both ends and removes the staging directories. If boxery can't confirm cleanup (a VM went away, ssh timed out, the tool was killed), it reports **Cleanup incomplete**. Look for leftover `.boxery-copy-*` directories in or beside the destination, or in the source VM's `/tmp`, and remove them before retrying. Some files may already be in place.

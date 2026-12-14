@@ -49,6 +49,18 @@ Output formats, the backend contract and the operation journal are read by other
 - Before calling a test flaky, check whether the machine is short of CPU, memory or disk.
 - Match the code around you: short comments that say why, the same naming, tabs.
 
+## Writing docs
+
+Docs under `docs/` are for people. Agents read them too, but write for a person skimming.
+
+- Start each page and section with what the reader is trying to do, then the command. Explain how it works after that, if at all.
+- Paragraphs of four sentences or fewer. Table cells of one line, about 25 words. If a cell needs more, it belongs in a section.
+- When a change adds a fact, rewrite the section it lands in. Don't append another sentence to the end of a paragraph.
+- Edge cases, failure modes and internals go in a `## Details` section or a `<details>` block at the end, or in `docs/internals/` for contributors. Leave out what a user can't act on.
+- Notes about older versions ("VMs made before X…") go in the changelog or install.md's Upgrading section, not in reference tables.
+- Say each thing in one place and link to it from the others.
+- Don't name test files, internal modules or functions in user docs.
+
 ## Tests stay offline
 
 - Offline tests use only their own temporary directories. Never point one at a real `BOXERY_HOME`, `~/.config/boxery` or a real host.
