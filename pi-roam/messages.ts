@@ -9,6 +9,8 @@ export const messages = boxeryPlugin.messages({
 		using: (vm: string) => `Using ${vm}`,
 		running: (count: number) => (count === 1 ? "1 VM running" : `${count} VMs running`),
 		off: "VMs off",
+		noHosts: "No VM hosts",
+		noHostsHint: "Set one up with boxery setup.",
 		offUnknown: (host: string) => `VMs off, ${host} not checked`,
 		hostAside: (host: string) => `${host} not checked`,
 		missing: "Boxery isn't installed on this device.",

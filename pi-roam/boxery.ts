@@ -17,7 +17,7 @@ const SSH_LIMIT = 8_000;
 const SSH = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"];
 
 export type Ran = { readonly ok: boolean; readonly out: string; readonly err: string };
-export type Run = (args: readonly string[], limit: number) => Promise<Ran>;
+export type Run = (args: readonly string[], limit: number, signal?: AbortSignal) => Promise<Ran>;
 
 /** Where Boxery is: an app has the system's short PATH, so npm's folders are looked in too, nvm's newest first. */
 export function findBoxery(home = homedir(), path = process.env.PATH ?? ""): string | undefined {
@@ -45,12 +45,12 @@ function runs(file: string): boolean {
 	}
 }
 
-/** Runs `command` with arguments, its whole process group ended at the limit. */
+/** Runs `command` with arguments, its whole process group ended at the limit or once `signal` aborts. */
 export function runner(command: string): Run {
 	const PATH = [dirname(command), "/opt/homebrew/bin", "/usr/local/bin", process.env.PATH ?? "/usr/bin:/bin"].join(
 		":",
 	);
-	return (args, limit) =>
+	return (args, limit, signal) =>
 		new Promise((done) => {
 			const child = spawn(command, args, {
 				detached: true,
@@ -64,14 +64,20 @@ export function runner(command: string): Run {
 				if (over) return;
 				over = true;
 				clearTimeout(timer);
+				signal?.removeEventListener("abort", kill);
 				done({ ok, out, err });
 			};
-			const timer = setTimeout(() => {
+			const kill = () => {
 				try {
 					if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
 				} catch {}
 				end(false);
-			}, limit);
+			};
+			const timer = setTimeout(kill, limit);
+			if (signal?.aborted) kill();
+			else signal?.addEventListener("abort", kill);
+			child.stdout.setEncoding("utf8");
+			child.stderr.setEncoding("utf8");
 			child.stdout.on("data", (data) => {
 				out += data;
 			});
@@ -83,7 +89,9 @@ export function runner(command: string): Run {
 		});
 }
 
-type ListedHost = { name: string; destination: string | null; same_as: string[] };
+type ListedHost = { name: string; destination: string | null; default?: boolean; same_as?: string[] };
+/** A host to check: `destination` is where ssh goes, null for this machine. */
+export type HostAt = Pick<Host, "name" | "aliases" | "default"> & { readonly destination: string | null };
 type ListedVm = {
 	name: string;
 	state: string | null;
@@ -93,12 +101,21 @@ type ListedVm = {
 	lease?: { state: string; holder?: string | null; expires_at?: number | null } | null;
 };
 
-/** The hosts `host ls --json` lists, one name for each. */
-export function hostsOf(out: string): { name: string; destination: string | null }[] {
-	const shown: ListedHost[] = [];
-	for (const host of JSON.parse(out) as ListedHost[])
-		if (!shown.some(({ name }) => host.same_as?.includes(name))) shown.push(host);
-	return shown.map(({ name, destination }) => ({ name, destination: destination === "local" ? null : destination }));
+/** The hosts `host ls --json` lists, the default first as `boxery ls` has it, one name for each and its others beside it. */
+export function hostsOf(out: string): HostAt[] {
+	const listed = JSON.parse(out) as ListedHost[];
+	const shown: HostAt[] = [];
+	for (const host of [...listed.filter((each) => each.default), ...listed.filter((each) => !each.default)]) {
+		const aliases = host.same_as ?? [];
+		if (shown.some(({ name }) => aliases.includes(name))) continue;
+		shown.push({
+			name: host.name,
+			aliases,
+			default: host.default ?? false,
+			destination: host.destination === "local" ? null : host.destination,
+		});
+	}
+	return shown;
 }
 
 /** The VMs `ls --json` lists, the free ones first. Some backends call a running VM "idle". */
@@ -133,22 +150,28 @@ export function signInOf(text: string): string | null {
 	return /https:\/\/login\.tailscale\.com\/a\/[A-Za-z0-9]+/.exec(text)?.[0] ?? null;
 }
 
+/** What was last found on a host, and when to look again. */
+type Known = { readonly destination: string | null; readonly found: Host["found"]; readonly due: number };
+/** What outlives one watcher: a page left and opened again must not ask a failed host at once. */
+export type Memory = Map<string, Known>;
+
 /** Follows every host, telling `show` as each answers. */
 export class Watcher {
-	#hosts: Host[] = [];
-	readonly #due = new Map<string, number>();
+	#hosts: readonly HostAt[] = [];
 	readonly #run: Run;
 	readonly #ssh: Run;
 	readonly #show: (status: Status) => void;
+	readonly #known: Memory;
+	readonly #closing = new AbortController();
 	#timer: ReturnType<typeof setInterval> | undefined;
 	#checking: Promise<void> | undefined;
-	#closed = false;
 
 	/** `ssh` asks a host Boxery couldn't reach why: Boxery keeps what ssh says to itself. */
-	constructor(run: Run, ssh: Run, show: (status: Status) => void) {
+	constructor(run: Run, ssh: Run, show: (status: Status) => void, memory: Memory = new Map()) {
 		this.#run = run;
 		this.#ssh = ssh;
 		this.#show = show;
+		this.#known = memory;
 	}
 
 	start(): void {
@@ -156,9 +179,10 @@ export class Watcher {
 		this.#timer = setInterval(() => void this.check(false), LOCAL_EVERY);
 	}
 
+	/** Ends it, and the commands it is running. */
 	close(): void {
-		this.#closed = true;
 		clearInterval(this.#timer);
+		this.#closing.abort();
 	}
 
 	/** Checks the hosts due, or `all`; one check at a time. */
@@ -167,6 +191,7 @@ export class Watcher {
 			await this.#checking;
 			if (!all) return;
 		}
+		if (this.#closing.signal.aborted) return;
 		this.#checking = this.#check(all).finally(() => {
 			this.#checking = undefined;
 		});
@@ -174,51 +199,52 @@ export class Watcher {
 	}
 
 	async #check(all: boolean): Promise<void> {
-		const listed = await this.#run(["host", "ls", "--json"], LOCAL_LIMIT);
-		let hosts: ReturnType<typeof hostsOf>;
+		const { signal } = this.#closing;
+		const listed = await this.#run(["host", "ls", "--json"], LOCAL_LIMIT, signal);
+		if (signal.aborted) return;
 		try {
 			if (!listed.ok) throw new Error("not listed");
-			hosts = hostsOf(listed.out);
+			this.#hosts = hostsOf(listed.out);
 		} catch {
-			this.#tell({ kind: "failed" });
+			this.#show({ kind: "failed" });
 			return;
 		}
-		this.#hosts = hosts.map(
-			({ name, destination }) =>
-				this.#hosts.find((host) => host.name === name) ?? {
-					name,
-					remote: destination !== null,
-					found: { kind: "checking" },
-				},
-		);
-		this.#tellHosts();
+		// A host gone, or somewhere else under the same name, starts afresh.
+		for (const [name, { destination }] of this.#known)
+			if (!this.#hosts.some((host) => host.name === name && host.destination === destination))
+				this.#known.delete(name);
+		this.#tell();
 		const now = Date.now();
 		await Promise.all(
-			hosts
-				.filter(({ name }) => all || (this.#due.get(name) ?? 0) <= now)
+			this.#hosts
+				.filter(({ name }) => all || (this.#known.get(name)?.due ?? 0) <= now)
 				.map(async ({ name, destination }) => {
-					const remote = destination !== null;
-					const ran = await this.#run(["--host", name, "ls", "--json"], remote ? REMOTE_LIMIT : LOCAL_LIMIT);
-					let found = foundOf(ran);
-					if (found.kind === "unknown" && destination !== null) {
-						const asked = await this.#ssh([...SSH, "--", destination, "true"], SSH_LIMIT);
-						found = { kind: "unknown", signIn: signInOf(asked.out + asked.err) };
-					}
-					const every = !remote ? LOCAL_EVERY : found.kind === "vms" ? REMOTE_EVERY : FAILED_EVERY;
+					const found = await this.#look(name, destination);
+					if (signal.aborted) return;
+					const every = destination === null ? LOCAL_EVERY : found.kind === "vms" ? REMOTE_EVERY : FAILED_EVERY;
 					// A little early, so the timer's next turn finds it due.
-					this.#due.set(name, Date.now() + every - 5_000);
-					this.#hosts = this.#hosts.map((host) => (host.name === name ? { ...host, found } : host));
-					this.#tellHosts();
+					this.#known.set(name, { destination, found, due: Date.now() + every - 5_000 });
+					this.#tell();
 				}),
 		);
 	}
 
-	#tellHosts(): void {
-		this.#tell({ kind: "hosts", hosts: this.#hosts });
+	async #look(name: string, destination: string | null): Promise<Host["found"]> {
+		const { signal } = this.#closing;
+		const limit = destination === null ? LOCAL_LIMIT : REMOTE_LIMIT;
+		const found = foundOf(await this.#run(["--host", name, "ls", "--json"], limit, signal));
+		if (found.kind !== "unknown" || destination === null || signal.aborted) return found;
+		const asked = await this.#ssh([...SSH, "--", destination, "true"], SSH_LIMIT, signal);
+		return { kind: "unknown", signIn: signInOf(asked.out + asked.err) };
 	}
 
-	#tell(status: Status): void {
-		if (!this.#closed) this.#show(status);
+	#tell(): void {
+		const hosts = this.#hosts.map(({ destination, ...host }) => ({
+			...host,
+			remote: destination !== null,
+			found: this.#known.get(host.name)?.found ?? ({ kind: "checking" } as const),
+		}));
+		this.#show({ kind: "hosts", hosts });
 	}
 }
 

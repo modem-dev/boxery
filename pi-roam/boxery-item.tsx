@@ -18,7 +18,7 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { useMainConversation } from "@earendil-works/pi-roam/v1/web/sessions";
 import type { ComposerButtonProps } from "@earendil-works/pi-roam/v1/web/transcript";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import styles from "./boxery.module.css";
 import { BoxeryStatus, type Host, type Status, type Vm } from "./contract.ts";
 import { lastUse, type Use } from "./last-use.ts";
@@ -29,6 +29,7 @@ type Conversation = NonNullable<ComposerButtonProps["where"]["conversation"]>;
 const STATUS = ["status"] as const;
 const NO_READ = [] as const;
 const NO_HOSTS: readonly Host[] = [];
+const NO_ENTRIES: readonly unknown[] = [];
 
 export function BoxeryPart({ where }: ComposerButtonProps) {
 	const me = useMe();
@@ -48,25 +49,24 @@ function InMain({ session, conversation }: InSession) {
 	) : null;
 }
 
-/** The item with what this session's agent last used, read again whenever the hosts were checked. */
+/** The item with what this session's agent last used, its transcript read twice a minute. */
 function SessionItem({ session, conversation }: InSession) {
 	const hosts = useHosts();
 	const feed = useHeld(AgentConversation, { session, conversation }, NO_READ);
 	const read = feed.kind === "ready" ? feed.held.can.read : undefined;
-	const reading = useAction(feed.kind === "ready" ? feed.held : undefined);
-	const { run } = reading;
-	const [use, setUse] = useState<Use>();
+	const { run } = useAction(feed.kind === "ready" ? feed.held : undefined);
+	const [entries, setEntries] = useState<readonly unknown[]>(NO_ENTRIES);
 	useEffect(() => {
 		if (read === undefined) return;
 		const look = () =>
 			run(async (ctx) => {
-				const { items } = await read.entries({ limit: 100, order: "descending" }, ctx);
-				setUse(lastUse(items, hosts));
+				setEntries((await read.entries({ limit: 100, order: "descending" }, ctx)).items);
 			});
 		look();
 		const timer = setInterval(look, 30_000);
 		return () => clearInterval(timer);
-	}, [read, hosts, run]);
+	}, [read, run]);
+	const use = useMemo(() => lastUse(entries, hosts), [entries, hosts]);
 	return <Item inSession use={use} />;
 }
 
@@ -254,7 +254,7 @@ type Tone = "here" | "free" | "busy" | "on" | "off";
 
 /** Whether this session's agent last worked in `vm`, still running. */
 function isHere(vm: Vm, host: string, use: Use | undefined): boolean {
-	return vm.running && use?.vm === vm.name && (use.host ?? host) === host;
+	return vm.running && use?.vm === vm.name && use.host === host;
 }
 
 /** What a VM is up to, as far as Boxery knows: only a pool VM can be said to be free. */
@@ -285,6 +285,7 @@ export function summary(
 ): { tone: Tone; label: string; unknown?: string | undefined } {
 	if (status.kind === "checking") return { tone: "off", label: t("checking") };
 	if (status.kind !== "hosts") return { tone: "off", label: t("problem") };
+	if (status.hosts.length === 0) return { tone: "off", label: t("noHosts") };
 	const running = status.hosts.flatMap(({ name: host, found }) =>
 		found.kind === "vms" ? found.vms.filter((vm) => vm.running).map((vm) => ({ host, vm })) : [],
 	);
@@ -309,6 +310,7 @@ function sizeOf({ cpus, memMiB }: Vm, t: Say): string {
 /** The line under the title: what is wrong, else this session's last use. */
 function line(status: Status, inSession: boolean, use: Use | undefined, t: Say): string {
 	if (status.kind !== "hosts") return t(status.kind);
+	if (status.hosts.length === 0) return t("noHostsHint");
 	return inSession ? usedLine(use, t) : t("start");
 }
 

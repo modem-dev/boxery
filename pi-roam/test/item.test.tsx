@@ -91,8 +91,14 @@ const vm = (name: string, running: boolean, lease: Lease | null = null) => ({
 const hosts = (running: boolean): Status => ({
 	kind: "hosts",
 	hosts: [
-		{ name: "tower", remote: true, found: { kind: "unknown", signIn: "https://login.tailscale.com/a/x1" } },
-		{ name: "local", remote: false, found: { kind: "vms", vms: [vm("shot", running)] } },
+		{
+			name: "tower",
+			aliases: [],
+			default: false,
+			remote: true,
+			found: { kind: "unknown", signIn: "https://login.tailscale.com/a/x1" },
+		},
+		{ name: "local", aliases: [], default: true, remote: false, found: { kind: "vms", vms: [vm("shot", running)] } },
 	],
 });
 
@@ -146,7 +152,10 @@ it("says which are free, leased and off, the off ones folded", async () => {
 	const lease = { state: "leased", holder: "ann@mac", until: null };
 	const free = { state: "free", holder: null, until: null };
 	const vms = [vm("pool1", true, free), vm("pool2", true, lease), vm("old", false)];
-	status = { kind: "hosts", hosts: [{ name: "tower", remote: true, found: { kind: "vms", vms } }] };
+	status = {
+		kind: "hosts",
+		hosts: [{ name: "tower", aliases: [], default: false, remote: true, found: { kind: "vms", vms } }],
+	};
 	await open();
 	await page.user.click(await button("1 VM free"));
 	await page.screen.findByText("2 on · 16 GB RAM");
@@ -158,4 +167,11 @@ it("says which are free, leased and off, the off ones folded", async () => {
 	await page.user.click(await button("1 off"));
 	await page.screen.findByText("old");
 	assert.deepEqual(page.errors, []);
+});
+
+it("says when no host is set up", async () => {
+	status = { kind: "hosts", hosts: [] };
+	await open();
+	await page.user.click(await button("No VM hosts"));
+	await page.screen.findByText("Set one up with boxery setup.");
 });

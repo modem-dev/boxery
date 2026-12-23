@@ -25,6 +25,10 @@ export type Vm = Static<typeof Vm>;
  */
 export const Host = obj({
 	name: str(),
+	/** Other names registered for the same host. */
+	aliases: arr(str()),
+	/** Where a command without `--host` goes. */
+	default: bool(),
 	remote: bool(),
 	found: union([
 		obj({ kind: lit("checking") }),
@@ -44,7 +48,7 @@ export type Status = Static<typeof Status>;
 
 /** Live while a page shows it; `refresh` checks every host now. */
 export const BoxeryStatus = boxeryPlugin.remote("status", {
-	version: 2,
+	version: 1,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),

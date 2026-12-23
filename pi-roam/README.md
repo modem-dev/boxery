@@ -28,9 +28,10 @@ The (i) in the list explains each word.
 ## Details
 
 - It only reads: `boxery host ls --json`, and `boxery --host NAME ls --json` for each host. It never starts, stops or leases a VM.
-- It checks only while a page shows the button: this machine every 30 seconds, other hosts every 2 minutes, and a host that failed every 15 minutes. Refresh checks them all now.
+- It checks only while a page shows the button: this machine every 30 seconds, other hosts every 2 minutes, and another host that failed every 15 minutes. Refresh checks them all now.
 - When Tailscale SSH wants you to sign in again, the list links to its sign-in page.
-- "Using" comes from the agent's last 100 transcript entries: `boxery run demo …`, `ssh demo.boxery`, or a `vm_*` tool given a `vm`. It misses subagents and scripts that hide the VM's name.
+- "Using" is a best guess from the agent's last 100 transcript entries: `boxery run demo …`, `ssh demo.boxery`, or a `vm_*` tool given a `vm`. It misses subagents, `vm_*` calls that rely on the current VM, and scripts that hide the VM's name.
+- The npm package `boxery-vm` doesn't hold the plugin, so add the git address, not `npm:boxery-vm`.
 
 ## Develop
 

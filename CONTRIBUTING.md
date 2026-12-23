@@ -19,7 +19,7 @@ npm run lint && npm test && npm run test:shell
 | Pi Roam plugin: types, lint, its CLI reader and its page parts | `cd pi-roam && npm ci --ignore-scripts && npm run check && npm test && npm run test:page` | node ≥ 26.15.1 |
 | Agent behaviour evals: when an agent reaches for the `vm_*` tools, which ones, and whether it follows instructions ([evals/](evals/README.md)) | `cd evals && node run.mjs` | `claude` CLI signed in, a host with two VMs; spends tokens |
 
-CI (`.github/workflows/ci.yml`) runs on PRs and pushes to `master`: lint and the type check, unit tests on Node 22/24/26, shell tests, the shell tests under bash 3.2 (docker), and on a macOS runner what macOS can break: the shell tests in `test/shell/common/` under its `/bin/bash`, and the unit tests except `jobs.test.mjs` (VM-side code). It skips changes that touch only `*.md`, `docs/` or `LICENSE`; after a docs-only change, run `node --test test/help-drift.test.mjs test/backend-capabilities.test.mjs` yourself, since they check docs. `e2e.sh` and the other live checks need a real host, so they run by hand.
+CI (`.github/workflows/ci.yml`) runs on PRs and pushes to `master`: lint and the type check, unit tests on Node 22/24/26, the Pi Roam plugin's checks, shell tests, the shell tests under bash 3.2 (docker), and on a macOS runner what macOS can break: the shell tests in `test/shell/common/` under its `/bin/bash`, and the unit tests except `jobs.test.mjs` (VM-side code). It skips changes that touch only `*.md`, `docs/` or `LICENSE`; after a docs-only change, run `node --test test/help-drift.test.mjs test/backend-capabilities.test.mjs` yourself, since they check docs. `e2e.sh` and the other live checks need a real host, so they run by hand.
 
 ## When you add or change something
 
