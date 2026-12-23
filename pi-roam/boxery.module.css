@@ -1,0 +1,191 @@
+/* Quiet at rest: a status is read, not asked for. Colour is kept for the dot. */
+.chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.5rem;
+	block-size: 2rem;
+	padding: 0 0.75rem;
+	border: 1px solid var(--semantic-color-border-secondary);
+	border-radius: var(--semantic-dimension-radius-full);
+	background: transparent;
+	color: var(--semantic-color-text-primary);
+	font: inherit;
+	font-size: 0.875rem;
+	white-space: nowrap;
+	cursor: pointer;
+}
+.chip:hover,
+.chip[data-popup-open] {
+	background: var(--semantic-color-background-fill-ghost-hover);
+}
+.chip:focus-visible {
+	outline: 2px solid var(--semantic-color-border-information);
+	outline-offset: 2px;
+}
+.aside,
+.quiet {
+	color: var(--semantic-color-text-secondary);
+}
+.dot {
+	flex: none;
+	box-sizing: border-box;
+	inline-size: 0.5rem;
+	block-size: 0.5rem;
+	border: 1.5px solid var(--semantic-color-text-secondary);
+	border-radius: 50%;
+}
+.dot[data-tone="here"] {
+	border-color: var(--semantic-color-icon-information);
+	background: var(--semantic-color-icon-information);
+}
+.dot[data-tone="free"] {
+	border-color: var(--semantic-color-icon-positive);
+	background: var(--semantic-color-icon-positive);
+}
+.dot[data-tone="busy"] {
+	border-color: var(--semantic-color-icon-warning);
+	background: var(--semantic-color-icon-warning);
+}
+.dot[data-tone="on"] {
+	background: var(--semantic-color-text-secondary);
+}
+.popup {
+	display: flex;
+	flex-direction: column;
+	inline-size: min(24rem, calc(100vw - 2rem));
+	max-block-size: min(32rem, 75vh);
+	padding: 0;
+	overflow-y: auto;
+	font-size: 0.875rem;
+	line-height: 1.25rem;
+}
+.popup p,
+.popup h2,
+.popup h3 {
+	margin: 0;
+}
+.head {
+	display: flex;
+	align-items: start;
+	gap: 0.5rem;
+	padding: 0.75rem 0.75rem 0.75rem 1rem;
+}
+.words {
+	flex: 1;
+	min-inline-size: 0;
+}
+.title {
+	font-size: 1rem;
+	font-weight: 600;
+	line-height: 1.5rem;
+}
+.host {
+	padding: 0.5rem 0.75rem 0.5rem 1rem;
+	border-block-start: 1px solid var(--semantic-color-border-secondary);
+}
+.hostHead {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1rem;
+	min-block-size: 1.75rem;
+	padding-inline-end: 0.25rem;
+	color: var(--semantic-color-text-secondary);
+}
+.hostName {
+	font-size: inherit;
+	font-weight: 600;
+}
+.link {
+	margin-inline-start: 0.75rem;
+	color: var(--semantic-color-text-link, var(--semantic-color-text-information));
+}
+.vm {
+	display: flex;
+	align-items: center;
+	gap: 0.625rem;
+	min-block-size: 2rem;
+	padding-inline-end: 0.25rem;
+}
+.vmText {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	min-inline-size: 0;
+}
+.vmName {
+	overflow: hidden;
+	color: var(--semantic-color-text-primary);
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.vm:not([data-running]) .vmName,
+.kind {
+	color: var(--semantic-color-text-secondary);
+}
+.kind {
+	margin-inline-start: 0.375rem;
+}
+.state {
+	flex: none;
+	color: var(--semantic-color-text-primary);
+}
+.state[data-tone="free"] {
+	color: var(--semantic-color-text-positive);
+}
+.state[data-tone="busy"] {
+	color: var(--semantic-color-text-warning);
+}
+.more svg {
+	inline-size: 1rem;
+	block-size: 1rem;
+}
+.meanings {
+	display: flex;
+	flex-direction: column;
+	gap: 0.375rem;
+	margin: 0;
+	padding: 0.75rem 1rem;
+	border-block-start: 1px solid var(--semantic-color-border-secondary);
+}
+.meanings > div {
+	display: grid;
+	grid-template-columns: 5rem 1fr;
+	gap: 0.5rem;
+}
+.meanings dt {
+	font-weight: 600;
+}
+.meanings dd {
+	margin: 0;
+	color: var(--semantic-color-text-secondary);
+}
+.size {
+	flex: none;
+	min-inline-size: 5.75rem;
+	color: var(--semantic-color-text-secondary);
+	text-align: end;
+	white-space: nowrap;
+}
+.more {
+	display: flex;
+	align-items: center;
+	gap: 0.375rem;
+	inline-size: 100%;
+	min-block-size: 2rem;
+	margin-inline-start: -0.25rem;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	color: var(--semantic-color-text-secondary);
+	font: inherit;
+	cursor: pointer;
+}
+.more:hover {
+	color: var(--semantic-color-text-primary);
+}
+@media (max-width: 47.99rem) {
+	.chip {
+		block-size: 2.75rem;
+	}
+}

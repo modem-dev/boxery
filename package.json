@@ -68,6 +68,11 @@
       "optional": true
     }
   },
+  "chord": {
+    "plugins": [
+      "pi-roam"
+    ]
+  },
   "pi": {
     "extensions": [
       "./extension/index.ts"

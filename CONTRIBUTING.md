@@ -16,6 +16,7 @@ npm run lint && npm test && npm run test:shell
 | OpenShell live smoke (opt-in) | `node test/openshell-smoke.mjs HOST` | a configured OpenShell host with the bundled offline policy; creates/removes one disposable sandbox |
 | MCP protocol against a live VM | `mcp/test-mcp.sh VM` | a VM |
 | End-to-end (create VM → agents → proxy → extension → MCP → grants → snapshots → rm) | `./e2e.sh` | a configured host (any backend, after `boxery setup`); a terminal to approve 3 grant prompts, or `GRANT_CONFIRM=off` in the profile for unattended runs (use a throwaway `BOXERY_HOME`, see [grants](docs/grants.md#headless-automation)) |
+| Pi Roam plugin: types, lint, its CLI reader and its page parts | `cd pi-roam && npm ci --ignore-scripts && npm run check && npm test && npm run test:page` | node ≥ 26.15.1 |
 | Agent behaviour evals: when an agent reaches for the `vm_*` tools, which ones, and whether it follows instructions ([evals/](evals/README.md)) | `cd evals && node run.mjs` | `claude` CLI signed in, a host with two VMs; spends tokens |
 
 CI (`.github/workflows/ci.yml`) runs on PRs and pushes to `master`: lint and the type check, unit tests on Node 22/24/26, shell tests, the shell tests under bash 3.2 (docker), and on a macOS runner what macOS can break: the shell tests in `test/shell/common/` under its `/bin/bash`, and the unit tests except `jobs.test.mjs` (VM-side code). It skips changes that touch only `*.md`, `docs/` or `LICENSE`; after a docs-only change, run `node --test test/help-drift.test.mjs test/backend-capabilities.test.mjs` yourself, since they check docs. `e2e.sh` and the other live checks need a real host, so they run by hand.
@@ -31,6 +32,7 @@ CI (`.github/workflows/ci.yml`) runs on PRs and pushes to `master`: lint and the
 | a backend | `host/backends/NAME.sh` ([contract](host/backends/README.md)); a declaration in `backends/index.mjs` ([support contract](docs/backends.md), `test/backend-capabilities.test.mjs`); its `BOXERY_NAME_*` settings in `host/host-env.list`; tests like `test/shell/common/host-lima-backend.sh`; the README's platform lists |
 | a shell test | put it in the `test/shell/` directory for where it has to run: `common/` (code that runs on macOS and Linux, so CI runs it on both), `linux/` (Linux-only code) or `logic/` (the same on any OS; Linux CI only); when unsure, `common/`. `run.sh` picks it up and refuses to run while a test sits in `test/shell/` itself; keep its state in its own `mktemp -d` |
 | a source directory or file glob | `test/lint.sh`, the `include` of `tsconfig.json`, and `files` in `package.json` if it ships |
+| a field of `boxery ls --json` or `host ls --json` that the Pi Roam plugin reads | `pi-roam/boxery.ts` and its tests |
 | anything a user sees | the docs that describe it (`docs/`, README, ARCHITECTURE.md), in the same change |
 
 ## Pull requests

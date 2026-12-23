@@ -136,6 +136,8 @@ npx add-mcp boxery-vm      # Claude Code, Codex, Cursor, VS Code, opencode, Zed,
 pi install npm:boxery-vm   # or the native pi extension
 ```
 
+Using Pi Roam? The [plugin](pi-roam/README.md) shows which VMs are on and free in every session.
+
 And ask: *"Clone my repo in a VM, start the dev server, and screenshot the homepage in Chrome."*
 
 ## What your agent gets
@@ -162,6 +164,7 @@ You can also drive VMs yourself with the [CLI](docs/cli.md): `boxery attach demo
 | [Install](docs/install.md) | Hosts on every backend, laptop setup, LLM providers |
 | [MCP server](docs/mcp.md) | stdio on your laptop, or Streamable HTTP over Tailscale |
 | [pi extension](docs/pi-extension.md) | `--vm`, `/vm` commands, tools, fan-out |
+| [Pi Roam plugin](pi-roam/README.md) | VM status below the message box |
 | [CLI reference](docs/cli.md) | Every `boxery` and `boxery-host` command, and their `--json` output |
 | [Backends](host/backends/README.md) | libvirt, Lima, Cloud Hypervisor, exe.dev, boat.dev, OpenShell, and the backend contract |
 | [Grants](docs/grants.md) | Give a VM LLM providers, GitHub/HTTPS APIs (secret stays on the host), your ssh-agent, env vars, or files |

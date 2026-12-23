@@ -29,6 +29,19 @@ jobs:
         with: { node-version: "${{ matrix.node }}" }
       - run: npm test
 
+  # The Pi Roam plugin has dev dependencies and a Node version of its own.
+  pi-roam:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: pi-roam } }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 26 }
+      - run: npm ci --ignore-scripts
+      - run: npm run check
+      - run: npm test
+      - run: npm run test:page
+
   shell:
     runs-on: ubuntu-latest
     steps:
