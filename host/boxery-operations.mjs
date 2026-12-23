@@ -33,7 +33,7 @@ export function resources(command, args) {
 	if (["new", "fork"].includes(command)) {
 		for (let i = 0; i < args.length; i++) {
 			if (["--cpus", "--mem", "--disk", "--shape"].includes(args[i]) || (command === "new" && args[i] === "--layers")) { i++; continue; }
-			if (command === "new" && args[i] === "--headless") continue;
+			if (command === "new" && ["--headless", "--auto-delete"].includes(args[i])) continue;
 			if (args[i] === "--from") {
 				const image = args[++i];
 				if (!/^[a-z][a-z0-9-]{0,30}@[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(image ?? "")) throw new Error("invalid image name");
@@ -45,7 +45,7 @@ export function resources(command, args) {
 		if (["add", "rm"].includes(args[0])) names = [assertName(args[1])];
 	} else if (command === "pin") names = [assertName(args.find((a) => !a.startsWith("-")) ?? "")];
 	else if (command === "patch") names = [assertName(args.find((a, i) => !a.startsWith("-") && args[i - 1] !== "--wait") ?? "")];
-	else if (["start", "stop", "resize", "rm", "delete", "snap", "snap-rm", "revert", "edge-set"].includes(command)) names = [assertName(args[0])];
+	else if (["start", "stop", "resize", "rm", "delete", "snap", "snap-rm", "revert", "edge-set", "auto-delete"].includes(command)) names = [assertName(args[0])];
 	return [...new Set(names)].sort();
 }
 

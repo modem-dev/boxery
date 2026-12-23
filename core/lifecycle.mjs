@@ -53,16 +53,26 @@ function sizeArgs({ shape, cpus, mem, disk }) {
 	return out;
 }
 
+/** Drop this machine's grants for NAME. Also when NAME has just been made: the host can delete a VM without
+ *  this machine (auto-delete, another controller's rm), and a new VM must not get what was approved for an
+ *  earlier one of its name. @param {string} name */
+function forgetGrants(name) {
+	const grants = path.join(currentHost().dir, "grants");
+	rmSync(path.join(grants, name), { force: true });
+	rmSync(path.join(grants, `.${name}.edge`), { force: true });
+}
+
 /**
  * Create VM NAME. grants: approved specs, saved and applied once it exists.
  * @param {string} name @param {{ shape?: string | null, cpus?: number | string | null, mem?: number | string | null, disk?: number | string | null,
- *   from?: string | null, headless?: boolean, layers?: string | null, grants?: GrantSpec[] }} [spec] @param {LifecycleOpts} [opts]
+ *   from?: string | null, headless?: boolean, layers?: string | null, autoDelete?: boolean, grants?: GrantSpec[] }} [spec] @param {LifecycleOpts} [opts]
  */
-export async function newVm(name, { from, headless, layers, grants = [], ...size } = {}, opts = {}) {
+export async function newVm(name, { from, headless, layers, autoDelete, grants = [], ...size } = {}, opts = {}) {
 	assertName(name);
 	if (from != null) assertImage(from);
 	if (layers != null && !/^[a-z0-9,-]+$/.test(layers)) throw new Error(`invalid layer list: ${layers}`);
-	const out = await host(["new", name, ...(headless ? ["--headless"] : []), ...(layers != null ? ["--layers", layers] : []), ...sizeArgs(size), ...(from ? ["--from", from] : [])], opts);
+	const out = await host(["new", name, ...(headless ? ["--headless"] : []), ...(layers != null ? ["--layers", layers] : []), ...sizeArgs(size), ...(from ? ["--from", from] : []), ...(autoDelete ? ["--auto-delete"] : [])], opts);
+	forgetGrants(name);
 	if (grants.length) sayer(opts)?.(await addGrants(name, grants, { interactiveCommands: opts.stdin === "inherit" }));
 	return out;
 }
@@ -79,7 +89,7 @@ export async function forkVm(src, dsts, { grants = [], ...size } = {}, opts = {}
 	dsts.forEach(assertName);
 	/** @type {unknown} */
 	let failure, out = "";
-	try { out = await host(["fork", src, ...dsts, ...sizeArgs(size)], opts); } catch (e) { failure = e; }
+	try { out = await host(["fork", src, ...dsts, ...sizeArgs(size)], opts); dsts.forEach(forgetGrants); } catch (e) { failure = e; }
 	if (grants.length) for (const d of dsts) {
 		try { sayer(opts)?.(await addGrants(d, grants, { interactiveCommands: opts.stdin === "inherit" })); }
 		catch { opts.log?.(`boxery: could not apply grants to ${d}`); }
@@ -92,9 +102,7 @@ export async function forkVm(src, dsts, { grants = [], ...size } = {}, opts = {}
 export async function rmVm(name, opts = {}) {
 	assertName(name);
 	const out = await around(name, ["rm", name], opts);
-	const grants = path.join(currentHost().dir, "grants");
-	rmSync(path.join(grants, name), { force: true });
-	rmSync(path.join(grants, `.${name}.edge`), { force: true });
+	forgetGrants(name);
 	await writeSshConfig();
 	return out;
 }
@@ -109,6 +117,10 @@ export async function startVm(name, opts = {}) {
 
 /** @param {string} name @param {LifecycleOpts} [opts] */
 export const stopVm = (name, opts = {}) => around(assertName(name), ["stop", name], opts);
+
+/** Delete NAME once it has been stopped for DAYS (default: the host's, 7); 0 turns that off.
+ *  @param {string} name @param {number | null} [days] @param {LifecycleOpts} [opts] */
+export const autoDeleteVm = (name, days, opts = {}) => host(["auto-delete", assertName(name), ...(days == null ? [] : [days === 0 ? "off" : String(days)])], opts);
 
 /** Change a VM's size (it restarts if running; disk only grows).
  *  @param {string} name @param {{ cpus?: number | string | null, mem?: number | string | null, disk?: number | string | null }} size @param {LifecycleOpts} [opts] */

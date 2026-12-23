@@ -19,7 +19,7 @@ beforeEach(() => {
 });
 const NONE = { kind: "desktop", os: "linux", size: null };
 // A record without when and by whom it was made (most cases here are about kind, OS and size).
-const plain = ({ created_at: _a, created_by: _b, ...r }) => r;
+const plain = ({ created_at: _a, created_by: _b, auto_delete_days: _c, stopped_since: _d, ...r }) => r;
 const plainAll = (records) => Object.fromEntries(Object.entries(records).map(([n, r]) => [n, plain(r)]));
 
 it("round trip: a new VM's record reads back with numbers; no row reads as desktop, linux, no size", () => {
@@ -89,8 +89,8 @@ it("a new VM's record says when and by whom it was made; a row from before that 
 	R.createVmRecord(db, "b", { kind: "headless", os: "linux", size: null, created_at: 1000 });
 	assert.deepEqual([R.vmRecord(db, "b").created_at, R.vmRecord(db, "b").created_by], [1000, null]);
 	db.prepare("INSERT INTO vm_records (name, kind, os) VALUES ('old', 'desktop', 'linux')").run(); // made before v3
-	assert.deepEqual(R.vmRecord(db, "old"), { ...NONE, created_at: null, created_by: null });
-	assert.deepEqual(R.vmRecord(db, "never"), { ...NONE, created_at: null, created_by: null });
+	assert.deepEqual(R.vmRecord(db, "old"), { ...NONE, created_at: null, created_by: null, auto_delete_days: null, stopped_since: null });
+	assert.deepEqual(R.vmRecord(db, "never"), { ...NONE, created_at: null, created_by: null, auto_delete_days: null, stopped_since: null });
 });
 
 it("creator: BOXERY_BY without control characters, at most 100 characters; empty or unset is null", () => {

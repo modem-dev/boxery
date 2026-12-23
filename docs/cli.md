@@ -68,6 +68,7 @@ boxery patch demo | --all [--wait S]         # update a VM's guest software
 boxery start demo | stop demo
 boxery resize demo --cpus 8 --mem 16384      # [--disk GiB]; restarts a running VM
 boxery rm demo                               # also revokes its proxy token
+boxery auto-delete demo [DAYS|off]           # delete it once it has been stopped this long (default 7)
 boxery pin demo [--from-guest]               # re-pin demo's ssh host key
 ```
 
@@ -90,6 +91,20 @@ boxery pin demo [--from-guest]               # re-pin demo's ssh host key
 - To make new desktop VMs current, rebuild the base (`boxery build-base`).
 
 **Resize** takes `--cpus`, `--mem` (MiB) and `--disk` (GiB). A running VM restarts, which ends its tmux sessions. Disks only grow.
+
+### Auto-delete
+
+VMs are kept until you remove them. For a throwaway one, turn on auto-delete:
+
+```bash
+boxery new try-1 --auto-delete               # deleted once it has been stopped for 7 days
+boxery auto-delete demo 2                    # an existing VM, after 2 days
+boxery auto-delete demo off                  # keep it after all
+```
+
+Only time spent stopped counts, so a running VM is never deleted. Starting it starts the time over. `boxery ls` shows when each VM is due.
+
+Deleting a VM removes its whole disk, including git work you haven't pushed. A VM with snapshots is kept until you remove them. Forks and pool VMs don't get auto-delete.
 
 ### Snapshots and forks
 
@@ -248,10 +263,11 @@ Generated from the help `boxery help --all` shows (`controller/cli.mjs`); edit i
 | Command | What it does |
 |---|---|
 | `boxery ls [--json] [--refresh] [--running]` | List VMs: every host's, a section each (--host NAME: one) (also: `list`) [→](#lifecycle) |
-| `boxery new NAME [--shape S] [--cpus N --mem MiB --disk GiB] [--headless [--layers L,...]] [--grant SPEC]... [--agent-forward]`<br>`boxery new NAME --from VM@SNAP` | Create a VM [→](#lifecycle) |
+| `boxery new NAME [--shape S] [--cpus N --mem MiB --disk GiB] [--headless [--layers L,...]] [--auto-delete] [--grant SPEC]... [--agent-forward]`<br>`boxery new NAME --from VM@SNAP` | Create a VM [→](#lifecycle) |
 | `boxery start NAME` | Start a stopped VM (pins its ssh host key where it can) |
 | `boxery stop NAME` | Stop a VM |
 | `boxery rm NAME` | Destroy a VM and its snapshots (revokes its LLM token) |
+| `boxery auto-delete NAME [DAYS\|off]` | Delete a VM once it has been stopped for DAYS (default 7) [→](#auto-delete) |
 | `boxery resize NAME [--cpus N] [--mem MiB] [--disk GiB]` | Change a VM's size (restarts it if running; disk only grows) [→](#lifecycle) |
 | `boxery fork SRC DST... [--grants] [--shape S] [--cpus N --mem MiB --disk GiB]` | Copy a VM (running or not) into new VMs, ~10 s [→](#snapshots-and-forks) |
 | `boxery patch NAME\|--all [--wait S]` | Update a VM's guest software to the host's image layers [→](#lifecycle) |
@@ -409,7 +425,7 @@ Error messages from the host suggest commands as you'd type them on your laptop 
 
 | Command | What it does |
 |---|---|
-| `boxery-host new NAME [--shape S] [--cpus N] [--mem MiB] [--disk GiB] [--from IMAGE] [--headless [--layers L,…]]` | Create a VM; prints NAME HOST:PORT [→](#lifecycle) |
+| `boxery-host new NAME [--shape S] [--cpus N] [--mem MiB] [--disk GiB] [--from IMAGE] [--headless [--layers L,…]] [--auto-delete]` | Create a VM; prints NAME HOST:PORT [→](#lifecycle) |
 | `boxery-host fork SRC DST... [--shape S] [--cpus N --mem MiB --disk GiB]` | Copy a VM (running or not) into new VMs with their own identity [→](#snapshots-and-forks) |
 | `boxery-host ls [--json] [--refresh]` | VMs; --refresh first reads running VMs' guest build records (also: `list`) |
 | `boxery-host shapes [--json]` | VM sizes (built-ins + shapes.json in the profile; * = default) [→](shapes.md) |
@@ -417,6 +433,7 @@ Error messages from the host suggest commands as you'd type them on your laptop 
 | `boxery-host start NAME` | Start a VM |
 | `boxery-host stop NAME` | Stop a VM |
 | `boxery-host rm NAME` | Destroy a VM, its snapshots and its proxy token (also: `delete`) |
+| `boxery-host auto-delete NAME [DAYS\|off]` | Delete a VM once it has been stopped for DAYS (default 7); off keeps it [→](#auto-delete) |
 | `boxery-host resize NAME [--cpus N] [--mem MiB] [--disk GiB]` | Change a VM's size; a running VM is restarted. Disk only grows [→](#lifecycle) |
 | `boxery-host patch NAME\|--all [--wait S]` | Update a VM's guest software to this host's image layers [→](#lifecycle) |
 | `boxery-host pin NAME [--from-guest]` | Re-pin running NAME's ssh host key; prints its fingerprint [→](security.md#vm-host-keys) |
@@ -448,7 +465,7 @@ Error messages from the host suggest commands as you'd type them on your laptop 
 | `boxery-host acquire --holder H [--ttl S] [--wait S] [--only NAME,…] [--json]` | Lease a free pool VM (lease ssh pubkey on stdin) [→](pool.md) |
 | `boxery-host renew LEASE [--ttl S] [--json]` | Extend a lease [→](pool.md) |
 | `boxery-host release LEASE` | End a lease (the VM is reset to its clean image) [→](pool.md) |
-| `boxery-host reap` | Release expired leases, recover abandoned operations [→](lifecycle.md) |
+| `boxery-host reap` | End expired leases, recover operations, auto-delete VMs that are due [→](lifecycle.md) |
 | `boxery-host reconcile` | Recover abandoned operations and check inventory drift [→](lifecycle.md) |
 | `boxery-host runners status [--json] \| start \| stop \| token < FILE \| run`<br>`boxery-host runners config [--repo OWNER/REPO \| --org ORG] [--vms NAME,…] [--count N] [--labels L,…] [--group ID] [--ttl S] [--api URL] [--prefix P]` | GitHub Actions runners, one job per freshly reset pool VM [→](github-runners.md) |
 
@@ -500,6 +517,7 @@ VMs on one host (the default, or `--host NAME`), with this machine's grants for 
 | `created_at` | number \| null | when `new` or `fork` made it |
 | `created_by` | string \| null | `user@machine`, plus ` via CLIENT` when an agent made it. A label, not a verified identity |
 | `last_connected_at` | number \| null | last new ssh connection from a user or agent. Reused connections (up to 10 min idle) don't count again |
+| `auto_delete` | object \| null | [auto-delete](#auto-delete): `{days, stopped_since, deletes_at}`, the times `null` until it is seen stopped. `null` for a VM that is kept |
 | `guest` | object | [guest software](#lifecycle): `status` (`current`, `outdated`, `unknown`), `reasons`, `built_at`, `age_days`, `kernel`, `chrome`, `playwright_core`, `reboot_required`, `checked_at` |
 | `grants` | array | this machine's grants for the VM, same objects as `grants --json` |
 

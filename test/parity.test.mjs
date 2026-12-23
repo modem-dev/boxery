@@ -27,7 +27,7 @@ const CLI_FOR_TOOL = {
 	vm_scroll: DESKTOP,
 	vm_browser: DESKTOP,
 	vm_manage: {
-		new: "new", fork: "fork", rm: "rm", start: "start", stop: "stop", resize: "resize",
+		new: "new", fork: "fork", rm: "rm", start: "start", stop: "stop", "auto-delete": "auto-delete", resize: "resize",
 		snap: "snapshot create", "snap-rm": "snapshot rm", revert: "snapshot restore", use: NO_CURRENT, none: NO_CURRENT, "build-base": "host build-base",
 		host: none("the CLI has no session host; every command takes --host, and the default is the user's (boxery host use)"),
 		host_add: "host add", host_rm: "host rm",
@@ -133,7 +133,7 @@ const FAMILY = "a family: its actions run other commands, which declare their ow
 const INTERACTIVE = "interactive or a tunnel that runs until Ctrl-C: the program in it reports for itself (pi does), and there is nothing to finish";
 const BEFORE_HOST = "handled before a host is selected, outside the seam";
 const NO_STATUS = {
-	rm: QUICK, pin: QUICK, shapes: QUICK, ls: QUICK, snaps: QUICK, "snap-rm": QUICK, images: QUICK, sessions: QUICK, jobs: QUICK, kill: QUICK,
+	rm: QUICK, "auto-delete": QUICK, pin: QUICK, shapes: QUICK, ls: QUICK, snaps: QUICK, "snap-rm": QUICK, images: QUICK, sessions: QUICK, jobs: QUICK, kill: QUICK,
 	grant: QUICK, revoke: QUICK, grants: QUICK, "agent-forward": QUICK, renew: QUICK, release: QUICK, leases: QUICK, version: QUICK,
 	backends: QUICK, capabilities: QUICK, backend: QUICK, "proxy-log": QUICK,
 	prompt: "starts a background job and returns; the job isn't this process",

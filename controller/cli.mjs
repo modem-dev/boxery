@@ -37,7 +37,7 @@ const grants = () => import("./grants.mjs");
 
 /** new NAME [--shape S] [--cpus N --mem MiB --disk GiB] [--from IMAGE] [--headless [--layers L,...]] [--grant SPEC]... [--agent-forward] @param {Selected} s @param {string[]} args @returns {Promise<void>} */
 async function cmdNew(s, args) {
-	let name = "", from = null, headless = false, layers = null;
+	let name = "", from = null, headless = false, layers = null, autoDelete = false;
 	/** @type {Record<string, string>} */
 	const size = {};
 	/** @type {string[]} */
@@ -48,6 +48,7 @@ async function cmdNew(s, args) {
 		else if (a === "--grant") { if (v == null) die("--grant needs a value", USAGE); specs.push(v); i++; }
 		else if (a === "--agent-forward") specs.push("ssh-agent");
 		else if (a === "--headless") headless = true;
+		else if (a === "--auto-delete") autoDelete = true;
 		else if (a === "--layers") { if (v == null) die("--layers needs a value", USAGE); if (!/^[a-z0-9,-]+$/.test(v)) die(`invalid layer list: ${v}`); layers = v; i++; }
 		else if (a === "--shape") { if (v == null) die("--shape needs a value", USAGE); if (!VALID_VM.test(v)) die(`invalid shape name: ${v}`); size.shape = v; i++; }
 		else if (["--cpus", "--mem", "--disk"].includes(a)) { if (v == null) die(`${a} needs a value`, USAGE); if (!/^[0-9]+$/.test(v)) die(`${a} must be a number`); size[a.slice(2)] = v; i++; }
@@ -57,7 +58,7 @@ async function cmdNew(s, args) {
 	needVm(name);
 	// Validate and approve the whole batch before creating anything.
 	const approved = specs.length ? await (await grants()).confirm(s, name, specs) : [];
-	await lc(() => lifecycle.newVm(name, { ...size, from, headless, layers, grants: approved }, passthrough()));
+	await lc(() => lifecycle.newVm(name, { ...size, from, headless, layers, autoDelete, grants: approved }, passthrough()));
 }
 
 /** fork SRC DST... [--shape S] [--cpus N --mem MiB --disk GiB] [--grants] @param {Selected} s @param {string[]} args @returns {Promise<void>} */
@@ -401,7 +402,7 @@ export const COMMANDS = {
 	ls: {
 		help: {
 			group: "vms", summary: "list VMs: every host's, a section each (--host NAME: one)", usage: ["ls [--json] [--refresh] [--running]"],
-			details: ["One header for every host's rows. CONNECTED is when a VM last got a new ssh connection and CREATED BY who made it (user@machine, or user@machine via CLIENT for an agent): together they show VMs nobody uses any more. STATUS says what is worth knowing about a VM: its pool lease, outdated guest software (see boxery patch) and grants. Notes come after the table, on stderr; a host that can't be reached fails ls once the others are listed. --json lists one host."],
+			details: ["One header for every host's rows. CONNECTED is when a VM last got a new ssh connection and CREATED BY who made it (user@machine, or user@machine via CLIENT for an agent): together they show VMs nobody uses any more. STATUS says what is worth knowing about a VM: its pool lease, when it will be auto-deleted, outdated guest software (see boxery patch) and grants. Notes come after the table, on stderr; a host that can't be reached fails ls once the others are listed. --json lists one host."],
 			flags: [JSON_FLAG, ["--refresh", "Read the guest software record from each running VM first"], ["--running", "Only running VMs"]],
 			examples: [["Every host's VMs", "boxery ls"], ["One host's running VMs", "boxery --host hornet ls --running"]],
 			seeAlso: ["patch", "host"], docs: "cli.md#lifecycle",
@@ -412,10 +413,10 @@ export const COMMANDS = {
 	list: { alias: "ls" },
 	new: {
 		help: {
-			group: "vms", summary: "create a VM", usage: ["new NAME [--shape S] [--cpus N --mem MiB --disk GiB] [--headless [--layers L,...]] [--grant SPEC]... [--agent-forward]", "new NAME --from VM@SNAP"],
-			flags: [...SIZE_FLAGS, ["--headless", "No desktop (shell and agents only); needs no build-base"], ["--layers L,...", "Extra image layers for a headless VM (github-runner)"], ["--from VM@SNAP", "Start from a snapshot (boxery snapshot images lists them)"], ["--grant SPEC", "Grant access at creation (asks first; see boxery access grant)"], ["--agent-forward", "Same as --grant ssh-agent"]],
-			examples: [["A desktop VM", "boxery new demo"], ["A larger, headless one", "boxery new ci-1 --headless --shape large"], ["A GitHub Actions runner VM", "boxery new runner-1 --headless --layers github-runner"]],
-			seeAlso: ["shapes", "fork", "rm"], docs: "cli.md#lifecycle",
+			group: "vms", summary: "create a VM", usage: ["new NAME [--shape S] [--cpus N --mem MiB --disk GiB] [--headless [--layers L,...]] [--auto-delete] [--grant SPEC]... [--agent-forward]", "new NAME --from VM@SNAP"],
+			flags: [...SIZE_FLAGS, ["--headless", "No desktop (shell and agents only); needs no build-base"], ["--layers L,...", "Extra image layers for a headless VM (github-runner)"], ["--from VM@SNAP", "Start from a snapshot (boxery snapshot images lists them)"], ["--auto-delete", "Delete it once it has been stopped for 7 days (default: keep it)"], ["--grant SPEC", "Grant access at creation (asks first; see boxery access grant)"], ["--agent-forward", "Same as --grant ssh-agent"]],
+			examples: [["A desktop VM", "boxery new demo"], ["A larger, headless one", "boxery new ci-1 --headless --shape large"], ["A GitHub Actions runner VM", "boxery new runner-1 --headless --layers github-runner"], ["A throwaway one", "boxery new try-1 --headless --auto-delete"]],
+			seeAlso: ["shapes", "fork", "auto-delete", "rm"], docs: "cli.md#lifecycle",
 		},
 		status: { vm: true },
 		run: async (s, args) => { needHost(s); await cmdNew(s, args); },
@@ -434,6 +435,19 @@ export const COMMANDS = {
 	rm: {
 		help: { group: "vms", summary: "destroy a VM and its snapshots (revokes its LLM token)", usage: ["rm NAME"] },
 		run: async (s, [n]) => { needHost(s); await lc(() => lifecycle.rmVm(needVm(n), passthrough())); },
+	},
+	"auto-delete": {
+		help: {
+			group: "vms", summary: "delete a VM once it has been stopped for DAYS (default 7)", usage: ["auto-delete NAME [DAYS|off]"],
+			details: ["VMs are kept unless you turn this on, here or with new --auto-delete. Starting the VM starts the time over, and off keeps it. A VM with snapshots is kept until they are removed. boxery ls shows when a VM is due."],
+			examples: [["Delete demo after a week stopped", "boxery auto-delete demo"], ["After two days", "boxery auto-delete demo 2"], ["Keep it after all", "boxery auto-delete demo off"]],
+			seeAlso: ["stop", "rm", "new"], docs: "cli.md#auto-delete",
+		},
+		run: async (s, [n, days, ...rest]) => {
+			needHost(s); needVm(n);
+			if (rest.length || (days != null && days !== "off" && !/^[1-9][0-9]{0,2}$/.test(days))) usage("auto-delete");
+			await lc(() => lifecycle.autoDeleteVm(n, days == null ? null : days === "off" ? 0 : Number(days), passthrough()));
+		},
 	},
 	resize: {
 		help: {

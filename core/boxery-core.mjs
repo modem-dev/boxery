@@ -49,7 +49,8 @@ export { q } from "./shell.mjs";
 /** vm_grant arguments. @typedef {{ spec?: unknown, readonly?: boolean, reason?: unknown }} GrantRequestArgs */
 /** @typedef {"accept" | "decline" | "cancel"} ApprovalAnswer */
 /** @typedef {(message: string) => Promise<ApprovalAnswer | string>} Approve */
-/** A VM as `boxery ls --json` lists it (docs/cli.md); `addr` is from hosts before ssh_addr. @typedef {{ name: string, state?: string | null, ssh_addr?: string | null, addr?: string | null, disk_size?: number | null, disk_used?: number | null, tunnel?: string | null, lease?: { state?: string, [k: string]: any } | null, shape?: string | null, cpus?: number | null, mem?: number | null, desktop?: boolean, os?: string, grants?: Grant[], guest?: GuestInfo, created_at?: number | null, created_by?: string | null, last_connected_at?: number | null }} VmInfo */
+/** A VM as `boxery ls --json` lists it (docs/cli.md); `addr` is from hosts before ssh_addr. @typedef {{ name: string, state?: string | null, ssh_addr?: string | null, addr?: string | null, disk_size?: number | null, disk_used?: number | null, tunnel?: string | null, lease?: { state?: string, [k: string]: any } | null, shape?: string | null, cpus?: number | null, mem?: number | null, desktop?: boolean, os?: string, grants?: Grant[], guest?: GuestInfo, created_at?: number | null, created_by?: string | null, last_connected_at?: number | null, auto_delete?: AutoDelete | null }} VmInfo */
+/** ls --json's auto_delete: the VM is deleted at deletes_at, null while it isn't stopped. @typedef {{ days: number, stopped_since: number | null, deletes_at: number | null }} AutoDelete */
 /** Guest software status from the host's build records (docs/cli.md, `guest`). @typedef {{ status: string, reasons?: string[], built_at?: string | null, age_days?: number | null, [k: string]: any }} GuestInfo */
 /** @typedef {{ cpus: number, mem: number, disk: number }} Shape */
 /** @typedef {{ default?: string, shapes: Record<string, Shape> }} Shapes */
@@ -57,7 +58,7 @@ export { q } from "./shell.mjs";
 /** @typedef {{ image: string, created?: string | null, size?: string | number | null, age_days?: number | null, guest?: GuestInfo }} ImageInfo */
 /** @typedef {{ version: string, describe?: string }} VersionInfo */
 /** @typedef {{ controller: VersionInfo, host: (VersionInfo & { name: string, install: string }) | null, behind?: boolean }} Versions */
-/** vm_manage arguments. @typedef {{ action?: string, vm?: string | null, snapshot?: string, to?: string | string[], shape?: string | null, from?: string, cpus?: number, mem?: number, disk?: number, headless?: boolean, [k: string]: unknown }} ManageArgs */
+/** vm_manage arguments. @typedef {{ action?: string, vm?: string | null, snapshot?: string, to?: string | string[], shape?: string | null, from?: string, cpus?: number, mem?: number, disk?: number, headless?: boolean, autoDelete?: boolean, days?: number, [k: string]: unknown }} ManageArgs */
 /** A pool lease held by a LeaseKeeper. @typedef {{ name: string, id: string, ttl: number, host: HostProfile, expiresAt: number, timer: NodeJS.Timeout | null }} Lease */
 /** @typedef {{ alive?: (lease: Lease) => boolean, onLost?: (lease: Lease, error: unknown) => void, everyMs?: (ttl: number) => number }} LeaseKeeperOpts */
 
@@ -1188,6 +1189,16 @@ export function ago(at, now = Date.now() / 1000) {
 	return s < 60 ? "just now" : `${s < 3600 ? `${Math.floor(s / 60)}m` : s < 172_800 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86_400)}d`} ago`;
 }
 
+/** What ls says about a VM's auto-delete, "" for a VM that is kept. A VM past its time is one the host keeps
+ *  because it has snapshots (or is about to delete). @param {AutoDelete | null | undefined} a @param {number} [now] */
+export function autoDeleteText(a, now = Date.now() / 1000) {
+	if (!a) return "";
+	if (a.deletes_at == null) return `auto-delete after ${a.days}d stopped`;
+	const s = a.deletes_at - now;
+	if (s <= 0) return "auto-delete due (waits while it has snapshots)";
+	return `auto-delete in ${s < 3600 ? `${Math.ceil(s / 60)}m` : s < 172_800 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86_400)}d`}`;
+}
+
 /** Human-readable table for tools and /vm ls. @param {VmInfo[]} vms */
 export function formatVms(vms) {
 	if (!vms.length) return "(no VMs)";
@@ -1200,10 +1211,11 @@ export function formatVms(vms) {
 		...vms.map((v) => [v.name, v.state ?? "-", fmtAddr(v), fmtDisk(v), v.shape ?? "-", kind(v), lease(v), ...guest(v), ...usage(v), (v.grants ?? []).map(fmtGrant).join(",") || "-"])];
 	const w = rows[0].map((_, i) => Math.max(...rows.map((r) => String(r[i]).length)));
 	const table = rows.map((r) => r.map((c, i) => (i === r.length - 1 ? c : String(c).padEnd(w[i]))).join("  ")).join("\n");
+	const temporary = vms.filter((v) => v.auto_delete).map((v) => `\n${v.name}: ${autoDeleteText(v.auto_delete)}`).join("");
 	const outdated = vms.filter((v) => v.guest?.status === "outdated");
-	if (!outdated.length) return table;
+	if (!outdated.length) return table + temporary;
 	// Patching restarts VMs and is the user's call: agents only point it out.
-	return `${table}\noutdated guest software: ${outdated.map((v) => `${v.name} (${(v.guest?.reasons ?? []).join(", ")})`).join("; ")}. Tell the user; they can update it with: ${cliHint("patch NAME")}`;
+	return `${table}${temporary}\noutdated guest software: ${outdated.map((v) => `${v.name} (${(v.guest?.reasons ?? []).join(", ")})`).join("; ")}. Tell the user; they can update it with: ${cliHint("patch NAME")}`;
 }
 
 /** VM's grants (listGrants: this machine's records). With none recorded, the host is asked whether VM exists, so
@@ -1323,7 +1335,7 @@ export function needVm(a) {
 
 /** vm_manage actions that don't touch "current VM" state (callers handle use/none). opts.progress: each line of output as it arrives. @param {ManageArgs} a @param {ProgressOpts} [opts] @returns {Promise<string>} */
 export async function manage(a, opts = {}) {
-	const { action, vm, snapshot, to, shape, from, cpus, mem, disk, headless } = a;
+	const { action, vm, snapshot, to, shape, from, cpus, mem, disk, headless, autoDelete, days } = a;
 	const need = () => needVm(a);
 	const size = () => {
 		for (const [k, v] of Object.entries({ cpus, mem, disk })) if (v != null && (!Number.isSafeInteger(v) || v < 1)) throw new Error(`${k} must be a positive integer`);
@@ -1340,7 +1352,7 @@ export async function manage(a, opts = {}) {
 		case "new":
 			{
 			const name = vm ? need() : newName();
-			return run((o) => lifecycle.newVm(name, { ...size(), from: from ? assertImage(from) : null, headless: !!headless }, o), 300_000, `new ${name}`);
+			return run((o) => lifecycle.newVm(name, { ...size(), from: from ? assertImage(from) : null, headless: !!headless, autoDelete: !!autoDelete }, o), 300_000, `new ${name}`);
 		}
 		case "rm":
 			return run((o) => lifecycle.rmVm(need(), o), 120_000, `rm ${need()}`);
@@ -1348,6 +1360,9 @@ export async function manage(a, opts = {}) {
 			return run((o) => lifecycle.startVm(need(), o), 300_000, `start ${need()}`);
 		case "stop":
 			return run((o) => lifecycle.stopVm(need(), o), 300_000, `stop ${need()}`);
+		case "auto-delete":
+			if (days != null && (!Number.isSafeInteger(days) || days < 0)) throw new Error("days must be a whole number (0 turns auto-delete off)");
+			return run((o) => lifecycle.autoDeleteVm(need(), days, o), 120_000, `auto-delete ${need()}`);
 		case "resize": {
 			const s = size();
 			if (s.cpus == null && s.mem == null && s.disk == null) throw new Error("resize needs cpus, mem and/or disk");

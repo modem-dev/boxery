@@ -13,6 +13,7 @@ VMs:
   start NAME                            Start a stopped VM (pins its ssh host key where it can)
   stop NAME                             Stop a VM
   rm NAME                               Destroy a VM and its snapshots (revokes its LLM token)
+  auto-delete NAME [DAYS|off]           Delete a VM once it has been stopped for DAYS (default 7)
   resize NAME                           Change a VM's size (restarts it if running; disk only grows)
   fork SRC DST...                       Copy a VM (running or not) into new VMs, ~10 s
   patch NAME|--all                      Update a VM's guest software to the host's image layers

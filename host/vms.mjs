@@ -9,7 +9,7 @@ import { deleteHostKey } from "./hostkeys.mjs";
 import { issueToken, writeSeed } from "./seed.mjs";
 import { shapeSize } from "./shapes.mjs";
 import { fail, hint, log, print, sleep, stamp, validImage, validName, validNum } from "./util.mjs";
-import { createVmRecord, creator, deleteLastConnected, deleteVmRecord, inheritedType, setVmSize, vmRecord } from "./vm-records.mjs";
+import { clearStopped, createVmRecord, creator, deleteLastConnected, deleteVmRecord, inheritedType, setVmSize, vmRecord } from "./vm-records.mjs";
 import { hostUsage } from "./help.mjs";
 /** @import { BuildRecord } from "./build-info.mjs" */
 /** @import { GuestEndpoint } from "./guest.mjs" */
@@ -21,11 +21,13 @@ import { hostUsage } from "./help.mjs";
  *  plumbing + devtools (headless only). sameAs (fork, not a flag): the shape name to record although the
  *  size is given by flags, which copy that shape's size exactly. forked (fork, not a flag): fork warns
  *  about outdated guest software once, for all its copies.
- *  @typedef {{ name: string, shape: string, cpus: string, mem: string, disk: string, from: string, headless: boolean, layers?: string[], sameAs?: string, forked?: boolean }} NewArgs */
+ *  @typedef {{ name: string, shape: string, cpus: string, mem: string, disk: string, from: string, headless: boolean, layers?: string[], sameAs?: string, forked?: boolean, autoDelete?: boolean }} NewArgs */
 // Layers a headless VM may add with --layers (image/layers/; the base layers are always there).
 export const OPTIONAL_LAYERS = ["github-runner"];
 /** @typedef {{ cpus: string, mem: string, disk: string }} SizeFlags */
 
+/** Days a VM made with --auto-delete stays stopped before it is deleted (auto-delete.mjs). */
+export const AUTO_DELETE_DAYS = 7;
 const SHAPE_NAME = /^[a-z][a-z0-9-]{0,30}$/;
 const NOVNC = "for i in $(seq 60); do curl -fsS -o /dev/null 127.0.0.1:6080/vnc.html && exit 0; sleep 1; done; exit 1";
 
@@ -68,13 +70,14 @@ export async function rebootIfRequired(rt, name, ep) {
 
 // ---------------------------------------------------------------- new
 const NEW_USAGE = hostUsage("new");
-/** new NAME [--shape S] [--cpus N] [--mem MiB] [--disk GiB] [--from IMAGE] [--headless [--layers L,…]] @param {string[]} args */
+/** new NAME [--shape S] [--cpus N] [--mem MiB] [--disk GiB] [--from IMAGE] [--headless [--layers L,…]] [--auto-delete] @param {string[]} args */
 export function parseNewArgs(args) {
 	/** @type {NewArgs} */
 	const o = { name: "", shape: "", cpus: "", mem: "", disk: "", from: "", headless: false };
 	for (let i = 0; i < args.length; i++) {
 		const a = args[i], v = args[i + 1];
 		if (a === "--headless") o.headless = true;
+		else if (a === "--auto-delete") o.autoDelete = true;
 		else if (a === "--layers") {
 			const layers = (v ?? "").split(",");
 			for (const l of layers) if (!OPTIONAL_LAYERS.includes(l)) fail(`unknown layer '${l}' (optional layers: ${OPTIONAL_LAYERS.join(", ")})`);
@@ -107,7 +110,7 @@ async function sizeGot(rt, name, want) {
 }
 
 /** Create, boot and wait for NAME. Returns "NAME HOST:PORT". @param {Runtime} rt @param {NewArgs} args */
-export async function createVm(rt, { name, shape, cpus, mem, disk, from, headless, layers = [], sameAs, forked = false }) {
+export async function createVm(rt, { name, shape, cpus, mem, disk, from, headless, layers = [], sameAs, forked = false, autoDelete = false }) {
 	validName(name);
 	if (rt.backend === "openshell") {
 		if (!headless || from) fail("OpenShell supports only new --headless without --from; no desktop, snapshots, forks or pools");
@@ -151,7 +154,7 @@ export async function createVm(rt, { name, shape, cpus, mem, disk, from, headles
 	const userdata = rt.backend === "openshell" ? "" : await step("seed", () => writeSeed(rt, name, provision));
 	await step("backend-new", () => rt.vms.call("backend_new", [name, cpus, mem, disk, userdata, src]));
 	createVmRecord(rt.db(), name, { kind, os, size: rt.backend === "openshell" ? null : await step("size", () => sizeGot(rt, name, { shape: label, cpus, mem, disk })),
-		created_by: creator(rt.env?.BOXERY_BY) });
+		created_by: creator(rt.env?.BOXERY_BY), auto_delete_days: autoDelete ? AUTO_DELETE_DAYS : null });
 	let ep = await step("endpoint", () => rt.vms.waitEndpoint(name));
 	log(rt.backend === "openshell" ? `${name}: waiting for restricted gateway SSH` : `${name} reachable at ${ep.host}:${ep.port}; waiting for ssh + cloud-init${provision ? ` (installing ${provision})` : ""}`);
 	await step("ssh", () => rt.waitSsh(name, ep));
@@ -295,7 +298,7 @@ export async function rm(rt, [name]) {
 /** How a stop's result shows in backend_list ("" while it isn't stopped). exe.dev's stop pauses; on the
  *  other backends a paused VM is still active (libvirt pauses a domain on an I/O error), so it isn't
  *  stopped there. @param {Runtime} rt @param {string} state */
-const stoppedAs = (rt, state) => (state === "shut off" ? "stopped" : state === "paused" && rt.backend === "exe" ? "paused" : "");
+export const stoppedAs = (rt, state) => (state === "shut off" ? "stopped" : state === "paused" && rt.backend === "exe" ? "paused" : "");
 /** NAME's row in the backend's inventory. undefined if it can't be read: start and stop then leave it to
  *  the backend, as before. @param {Runtime} rt @param {string} name */
 async function inventoryEntry(rt, name) {
@@ -307,6 +310,7 @@ export async function start(rt, [name]) {
 	validName(name);
 	// Checked here, not left to the backend: `limactl start` of an unknown instance creates one (#209).
 	if (!await rt.vms.exists(name)) fail(`no such vm: ${name}`);
+	clearStopped(rt.db(), name); // someone wants it: its auto-delete time starts over
 	// Agents retry, so a VM that already runs is success, the same on every backend (#214); it still has to
 	// answer ssh. One whose tunnel isn't up goes to the backend: its start brings the tunnel back.
 	const vm = await inventoryEntry(rt, name);

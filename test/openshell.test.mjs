@@ -152,7 +152,7 @@ test("restricted create and start skip root provisioning, proxy tokens and guest
 	assert.equal(await createVm(rt, args), "newbox newbox.openshell:22");
 	assert.equal(existsSync(`${dir}/conf/tokens.json`), false);
 	const { created_at: _at, ...rec } = vmRecord(db, "newbox");
-	assert.deepEqual(rec, { kind: "headless", os: "linux", size: null, created_by: null }, "no size: OpenShell's compute driver manages it");
+	assert.deepEqual(rec, { kind: "headless", os: "linux", size: null, created_by: null, auto_delete_days: null, stopped_since: null }, "no size: OpenShell's compute driver manages it");
 	await start(rt, ["newbox"]);
 	db.close();
 });

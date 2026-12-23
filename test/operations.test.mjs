@@ -452,3 +452,102 @@ it("fork resources are deduplicated, sorted, and include all image dependencies"
 	assert.deepEqual(O.resources("new", ["a", "--from", "z@snapshot"]), ["a", "z"]);
 	assert.throws(() => O.resources("new", ["a", "--from", "../../bad"]), /invalid image/);
 });
+
+// ---------------------------------------------------------------- auto-delete (host/auto-delete.mjs)
+const DAY = 86_400;
+const epoch = () => Math.floor(Date.now() / 1000);
+/** The reaper, DAYS from now. */
+const reapIn = (days) => ok(["reap"], { BOXERY_NOW: String(epoch() + Math.round(days * DAY)) });
+const vmDir = (name) => existsSync(path.join(vms, name));
+const autoDeleteOf = async (name) => JSON.parse(await ok(["ls", "--json"])).find((v) => v.name === name).auto_delete;
+
+it("auto-delete: VMs are kept unless they opt in; one that did goes after 7 days stopped, with its token and record", async () => {
+	await ok(["new", "keep"]);
+	await ok(["new", "temp", "--auto-delete"]);
+	assert.equal(await autoDeleteOf("keep"), null);
+	assert.deepEqual(await autoDeleteOf("temp"), { days: 7, stopped_since: null, deletes_at: null });
+	await reapIn(100); // running: never deleted, however long
+	assert.ok(vmDir("temp"));
+	await ok(["stop", "keep"]); await ok(["stop", "temp"]);
+	await reapIn(0);
+	const a = await autoDeleteOf("temp");
+	assert.equal(a.deletes_at, a.stopped_since + 7 * DAY);
+	await reapIn(6.9);
+	assert.ok(vmDir("temp"), "not yet");
+	await reapIn(7.1);
+	assert.ok(!vmDir("temp"));
+	assert.equal(token("temp"), undefined);
+	assert.equal(db.prepare("SELECT count(*) AS n FROM vm_records WHERE name = 'temp'").get().n, 0);
+	await reapIn(1000);
+	assert.ok(vmDir("keep"), "a VM that didn't opt in is never deleted");
+	cleanJournal();
+});
+
+it("auto-delete: starting the VM starts its time over, even when no reaper ran while it was up", async () => {
+	await ok(["new", "temp", "--auto-delete"]);
+	await ok(["stop", "temp"]);
+	await reapIn(0);
+	await ok(["start", "temp"]); await ok(["stop", "temp"]);
+	await reapIn(7.1); // first seen stopped again only now
+	assert.ok(vmDir("temp"));
+	await reapIn(14.2);
+	assert.ok(!vmDir("temp"));
+});
+
+it("auto-delete NAME [DAYS|off]: turns it on for an existing VM, changes it and turns it off", async () => {
+	await ok(["new", "vm"]);
+	await ok(["stop", "vm"]);
+	await ok(["auto-delete", "vm"]);
+	assert.equal((await autoDeleteOf("vm")).days, 7);
+	await reapIn(0);
+	await ok(["auto-delete", "vm", "2"]);
+	assert.deepEqual(await autoDeleteOf("vm"), { days: 2, stopped_since: null, deletes_at: null }, "a change starts the time over");
+	await reapIn(0);
+	await ok(["auto-delete", "vm", "off"]);
+	await reapIn(100);
+	assert.ok(vmDir("vm"));
+	for (const bad of ["0", "366", "-1", "x", "1.5"]) assert.notEqual((await run(["auto-delete", "vm", bad]).result).code, 0, bad);
+	assert.match((await run(["auto-delete", "nope"]).result).stderr, /no such vm: nope/);
+});
+
+it("auto-delete: a VM with snapshots is kept until they are gone; forks don't inherit it; pool VMs are refused and skipped", async () => {
+	await ok(["new", "temp", "--auto-delete"]);
+	await ok(["fork", "temp", "copy"]);
+	assert.equal(await autoDeleteOf("copy"), null);
+	await ok(["snap", "temp", "s1"]);
+	await ok(["stop", "temp"]);
+	await reapIn(0);
+	await reapIn(8);
+	assert.ok(vmDir("temp"));
+	await ok(["snap-rm", "temp", "s1"]);
+	await reapIn(8);
+	assert.ok(!vmDir("temp"));
+	await ok(["auto-delete", "copy"]);
+	await ok(["pool", "add", "copy"]);
+	writeFileSync(path.join(vms, "copy", "state"), "shut off\n");
+	await reapIn(0); await reapIn(100);
+	assert.ok(vmDir("copy"));
+	assert.match((await run(["auto-delete", "copy"]).result).stderr, /pool VM/);
+});
+
+it("auto-delete: a start that holds the VM's lock first wins over a reaper that found it due", async () => {
+	await ok(["new", "temp", "--auto-delete"]);
+	await ok(["snap", "temp", "s1"]);
+	await ok(["stop", "temp"]);
+	await reapIn(0);
+	// Hold temp's lock with a copy being made from its image, and let the reaper queue behind it. The image
+	// goes meanwhile, so that it isn't what keeps temp.
+	const copy = run(["new", "copy", "--from", "temp@s1"], { BOXERY_FAKE_PAUSE: "new" });
+	await until(() => existsSync(barrier("copy", "new")));
+	rmSync(path.join(vms, ".images", "temp@s1"), { recursive: true });
+	const waiting = path.join(dir, "reap.waiting");
+	const reap = run(["reap"], { BOXERY_NOW: String(epoch() + 8 * DAY), BOXERY_TEST_LOCK_WAIT: waiting });
+	await until(() => existsSync(waiting) && readFileSync(waiting, "utf8").endsWith("\n"));
+	assert.equal(readFileSync(waiting, "utf8"), "_auto_delete temp\n");
+	writeFileSync(path.join(vms, "temp", "state"), "running\n"); // it was started meanwhile
+	release("copy", "new");
+	assert.equal((await copy.result).code, 0);
+	assert.equal((await reap.result).code, 0);
+	assert.ok(vmDir("temp"));
+	cleanJournal();
+});

@@ -6,6 +6,7 @@ import { closeSync, openSync, writeSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { sweepAutoDelete } from "./auto-delete.mjs";
 import * as leases from "./boxery-leases.mjs";
 import { copyBuildRecord } from "./build-info.mjs";
 import { reconcileAbandoned, supervise } from "./boxery-operations.mjs";
@@ -163,7 +164,8 @@ export async function runLifecycle(rt, command, args) {
 			break;
 		}
 		case "release": await flows.release(leaseOf(args[0])); break;
-		case "reap": case "reconcile": await reclaim(); break;
+		case "reap": await reclaim(); await sweepAutoDelete(rt, lock); break;
+		case "reconcile": await reclaim(); break;
 		case "reset": // takes the VM's lock itself (private entry point `__call lease_reset`)
 			await lock(nameOf(args[0]), "_lease_reset", args); break;
 		case "install-held":

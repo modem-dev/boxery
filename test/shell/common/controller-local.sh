@@ -198,6 +198,15 @@ hints() { { "$@" >/dev/null; } 2>&1 || true; }
 [[ $(hints "$A" run w1 echo "\$HOME/x") == *"to expand it in the VM: boxery run w1 bash -c"* ]] && ok "run's note without --host" || bad "run note: $(hints "$A" run w1 echo "\$HOME/x")"
 "$A" rm w1 >/dev/null 2>&1 && [[ ! -f $P/grants/w1 ]] && ! grep -q '^Host w1.boxery' "$P/ssh_config" && ok "rm clears grants + ForwardAgent" || bad "rm cleanup"
 
+# The host can delete a VM without this machine (auto-delete): a new VM of that name gets none of its grants.
+"$A" new gone >/dev/null 2>&1; printf 'env\tFROM_CMD\techo stale\n' >"$P/grants/gone"
+"$HOSTBIN" rm gone >/dev/null 2>&1; [[ -f $P/grants/gone ]] || bad "test setup: the grant went with the host's rm"
+"$A" new gone --auto-delete >/dev/null 2>&1 && [[ ! -f $P/grants/gone ]] && ok "a new VM doesn't inherit grants of a deleted one with its name" || bad "stale grants: $(cat "$P/grants/gone" 2>&1)"
+"$A" ls | grep '^gone ' | grep -q 'auto-delete after 7d stopped' && ok "new --auto-delete, shown by ls" || bad "ls: $("$A" ls | grep '^gone ')"
+"$A" auto-delete gone off >/dev/null 2>&1 && ! "$A" ls | grep '^gone ' | grep -q auto-delete && ok "auto-delete NAME off" || bad "auto-delete off"
+if "$A" auto-delete gone soon >/dev/null 2>&1; then bad "auto-delete took a bad number of days"; else ok "auto-delete checks DAYS"; fi
+"$A" rm gone >/dev/null 2>&1
+
 # --- edge (http:) grants: secret goes to the host proxy's route file, never into the VM
 "$A" new e1 >/dev/null 2>&1
 [ "$("$A" grants e1 --json)" = '[]' ] && [ "$("$A" grants e1)" = 'no grants for e1' ] && ok "grants with none → [] / no grants" || bad "grants empty: $("$A" grants e1 --json 2>&1)"
