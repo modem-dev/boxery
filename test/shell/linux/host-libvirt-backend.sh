@@ -128,6 +128,34 @@ backend_init 2>/dev/null
 ISOLATION=on
 log() { :; }
 
+# --- autostart follows what the user last asked for, so a host reboot doesn't boot stopped VMs
+virsh() {
+	printf 'virsh %s\n' "$*" >>"$LOG"
+	case $1 in
+	list) printf 'boxery-on\nboxery-off\nboxery-done\nother-off\n' ;;
+	domstate) case $2 in *-on) echo running ;; *) echo "shut off" ;; esac ;;
+	dominfo) case $2 in *-done) echo "Autostart:      disable" ;; *) echo "Autostart:      enable" ;; esac ;;
+	shutdown) [[ -z ${FAIL_SHUTDOWN:-} ]] ;;
+	start) [[ -z ${FAIL_START:-} ]] ;;
+	autostart) [[ -z ${FAIL_AUTOSTART:-} ]] ;;
+	*) return 0 ;;
+	esac
+}
+ISOLATION=off
+: >"$LOG"; backend_stop on
+before "virsh shutdown boxery-on" "virsh autostart boxery-on --disable" && ok "stop turns autostart off" || bad "stop: $(cat "$LOG")"
+: >"$LOG"; backend_start off
+before "virsh start boxery-off" "virsh autostart boxery-off" && ! called "--disable" && ok "start turns it on again" || bad "start: $(cat "$LOG")"
+: >"$LOG"; if FAIL_SHUTDOWN=1 backend_stop on; then bad "failed stop reported success"; else ! called "virsh autostart" && ok "a stop that fails leaves it alone" || bad "failed stop: $(cat "$LOG")"; fi
+: >"$LOG"; if FAIL_START=1 backend_start off; then bad "failed start reported success"; else ! called "virsh autostart" && ok "so does a start that fails" || bad "failed start: $(cat "$LOG")"; fi
+log() { echo "$*" >>"$LOG"; }
+: >"$LOG"; FAIL_AUTOSTART=1 backend_stop on && called "warning: could not turn autostart off for boxery-on" && ok "a VM still stops when autostart can't be changed, with a warning" || bad "autostart failure: $(cat "$LOG")"
+: >"$LOG"; backend_init 2>/dev/null
+[[ $(grep -c "^virsh autostart" "$LOG") == 1 ]] && called "virsh autostart boxery-off --disable" && called "1 stopped VM(s) will stay off" &&
+	ok "init turns it off for VMs stopped earlier; not for running VMs or other domains" || bad "init: $(cat "$LOG")"
+log() { :; }
+ISOLATION=on
+
 # --- guest network isolation (#69): every interface on $NET references the nwfilter
 virsh() {
 	printf 'virsh %s\n' "$*" >>"$LOG"

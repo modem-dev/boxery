@@ -89,6 +89,8 @@ boxery pin demo [--from-guest]               # re-pin demo's ssh host key
 - Snapshots and images aren't patched. VMs made from them start outdated.
 - To make new desktop VMs current, rebuild the base (`boxery build-base`).
 
+**After a host reboot,** libvirt starts the VMs that were on and leaves the ones you stopped off. On cloud-hypervisor, start them yourself.
+
 **Resize** takes `--cpus`, `--mem` (MiB) and `--disk` (GiB). A running VM restarts, which ends its tmux sessions. Disks only grow.
 
 ### Snapshots and forks
