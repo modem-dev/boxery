@@ -88,6 +88,10 @@ A conflicting mutation first recovers abandoned operations on its resources. `re
 
 Missing pool VMs become BROKEN and their token/edge access is revoked. Tokens/edge routes for missing pets are removed too. Unfamiliar VMs and unjournaled images are preserved: a reconciler must not guess that user data is garbage. Failed recovery is reported on stderr and retried on a later invocation; do not delete journal rows to bypass it without repairing the underlying backend state.
 
+## Proposed idle shutdown
+
+[Opt-in idle shutdown](plans/2026-12-18-idle-shutdown.md) proposes reporting idle candidates and eventually stopping opted-in persistent VMs without removing their disks or snapshots.
+
 ## Tests
 
 `test/operations.test.mjs` drives the real host dispatcher, SQLite and fake backend. Deterministic barriers let it kill real supervisors while worker groups remain alive. It covers duplicate creates, image-reader locks, partial capture/delete/fork recovery, failed-recovery retries, acquire/reaper races, stale reset fencing, reset crashes and inventory drift. `test/leases.test.mjs` covers candidate revalidation, incarnation fencing and lock-aware claims.
