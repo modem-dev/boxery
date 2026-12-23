@@ -1341,8 +1341,9 @@ export async function manage(a, opts = {}) {
 		return { shape: shape == null || shape === "" ? null : assertShape(shape), cpus, mem, disk };
 	};
 	// Each works with one action. Ignored elsewhere, {action:"auto-delete", autoDelete:false} would turn it on.
-	if (autoDelete != null && action !== "new") throw new Error("autoDelete is for new; for an existing VM use action:'auto-delete' with days (0 keeps the VM)");
-	if (days != null && action !== "auto-delete") throw new Error("days is for action:'auto-delete'; new with autoDelete:true uses 7 days");
+	// (Harmless values elsewhere pass: some clients fill in every parameter.)
+	if (autoDelete != null && (action === "auto-delete" || (autoDelete && action !== "new"))) throw new Error("autoDelete is for new; for an existing VM use action:'auto-delete' with days (0 keeps the VM)");
+	if (days && action !== "auto-delete" || days === 0 && action === "new" && autoDelete) throw new Error("days is for action:'auto-delete'; new with autoDelete:true uses 7 days");
 	const run = progressRun(opts);
 	switch (action) {
 		case "fork": {

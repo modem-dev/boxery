@@ -153,5 +153,6 @@ test("OpenShell refuses auto-delete, which nothing there would carry out", () =>
 	assert.throws(() => checkOperation("openshell", "auto-delete", ["ci"]), /autoDelete is unavailable/);
 	assert.throws(() => checkOperation("openshell", "new", ["ci", "--headless", "--auto-delete"]), /autoDelete is unavailable/);
 	assert.doesNotThrow(() => checkOperation("openshell", "new", ["ci", "--headless"]));
+	assert.throws(() => checkOperation("boat", "new", ["ci", "--headless", "--auto-delete"]), /headless is unavailable/, "checked too, not instead");
 	assert.doesNotThrow(() => checkOperation("libvirt", "auto-delete", ["ci"]));
 });

@@ -135,12 +135,12 @@ export async function runLifecycle(rt, command, args) {
 	let flows;
 	const reclaim = async () => {
 		// One operation that can't be recovered mustn't keep other VMs' leases from ending: report it last.
-		/** @type {unknown} */
-		let stuck;
-		try { await reconcileAbandoned(rt.conf); } catch (e) { stuck = e; }
-		await flows.reapCandidates();
-		await reconcileDrift({ backend: rt.vms, db, conf: rt.conf, lock });
-		if (stuck) throw stuck;
+		/** @type {unknown[]} */
+		const failed = [];
+		for (const step of [() => reconcileAbandoned(rt.conf), () => flows.reapCandidates(), () => reconcileDrift({ backend: rt.vms, db, conf: rt.conf, lock })]) {
+			try { await step(); } catch (e) { failed.push(e); }
+		}
+		if (failed.length) throw failed[0];
 	};
 	flows = new LeaseWorkflows({ store, backend, journal, lock, reclaim, now, sleep, log: rt.log, hint });
 	switch (command) {

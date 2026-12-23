@@ -637,3 +637,51 @@ it("the pre-upgrade copy of the store has no auto-delete: put back later, it del
 	copy.close();
 	assert.equal((await autoDeleteOf("temp")).days, 7, "the live store keeps it");
 });
+
+/** Journal an operation on NAME that died leaving this intent. */
+function abandoned(name, kind, data = [name]) {
+	const id = `dead-${name}`;
+	db.prepare("INSERT INTO operations(id, command, resources, env, owner, owner_start, boot, created_at) VALUES(?,?,?,?,?,?,?,?)")
+		.run(id, "test", JSON.stringify([name]), JSON.stringify({ BOXERY_CONF: conf, BOXERY_BACKEND: "fake" }), 1, "gone", "earlier-boot", 1);
+	db.prepare("INSERT INTO operation_locks(resource, operation_id) VALUES(?,?)").run(name, id);
+	db.prepare("INSERT INTO operation_intents(id, operation_id, kind, data) VALUES(?,?,?,?)").run(`i-${id}`, id, kind, JSON.stringify(data));
+}
+/** RUN's result; fails, rather than hanging the suite, if it takes over 20 s. */
+const soon = (child) => Promise.race([child.result, pause(20_000).then(() => { throw new Error("hung"); })]);
+
+it("a removal stuck on a VM that is gone: reap, acquire and rm fail instead of waiting for themselves", async () => {
+	await ok(["new", "pool"]); await ok(["pool", "add", "pool"]);
+	await ok(["acquire", "--holder", "h", "--ttl", "600"], {}, `${KEY}\n`);
+	await ok(["new", "temp"]); await ok(["snap", "temp", "s1"]);
+	const broken = { BOXERY_FAKE_FAIL_IMAGE_RM: "1" };
+	assert.notEqual((await run(["rm", "temp"], broken).result).code, 0);
+	assert.ok(!vmDir("temp")); assert.notEqual(token("temp"), undefined);
+	assert.notEqual((await soon(run(["reap"], broken))).code, 0);
+	assert.equal((await soon(run(["acquire", "--holder", "h2"], broken, `${KEY}\n`))).code, 4, "no free VM");
+	assert.notEqual((await soon(run(["rm", "temp"], broken))).code, 0);
+	await ok(["reap"]); // the backend works again
+	assert.equal(token("temp"), undefined);
+	cleanJournal();
+});
+
+it("a pool VM with a stuck operation doesn't keep another's expired lease from ending", async () => {
+	for (const n of ["pa", "pb"]) {
+		await ok(["new", n]); await ok(["pool", "add", n]);
+		await ok(["acquire", "--holder", "h", "--ttl", "600"], {}, `${KEY}\n`);
+	}
+	abandoned("pa", "no-such-kind");
+	db.prepare("UPDATE vms SET expires_at = 1").run();
+	assert.notEqual((await soon(run(["reap"]))).code, 0);
+	assert.equal(L.get(db, "pb").state, "FREE");
+	assert.equal(L.get(db, "pa").state, "LEASED", "still held by what is stuck");
+});
+
+it("auto-delete: an interrupted one doesn't take a VM that only looks gone, or when it can't tell", async () => {
+	await ok(["new", "temp", "--auto-delete"]);
+	abandoned("temp", "auto-delete");
+	assert.notEqual((await soon(run(["reap"], { BOXERY_FAKE_FAIL_LIST: "1" }))).code, 0);
+	assert.ok(vmDir("temp"), "no inventory: kept, and tried again later");
+	await ok(["reap"], { BOXERY_FAKE_NO_EXISTS: "1" });
+	assert.ok(vmDir("temp"), "in the inventory: kept");
+	cleanJournal();
+});

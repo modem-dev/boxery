@@ -312,6 +312,8 @@ describe("stdio", () => {
 		await err({ action: "auto-delete" }, /needs `vm`/);
 		await err({ action: "auto-delete", vm: "fakevm", autoDelete: false }, /autoDelete is for new/);
 		await err({ action: "fork", vm: "fakevm", to: "f1", autoDelete: true }, /autoDelete is for new/);
+		await err({ action: "new", vm: "tmp", autoDelete: true, days: 0 }, /days is for action:'auto-delete'/);
+		assert.match(await out({ action: "stop", vm: "fakevm", autoDelete: false, days: 0 }), /stub host stop fakevm$/m);
 		await err({ action: "new", vm: "tmp", autoDelete: true, days: 2 }, /days is for action:'auto-delete'/);
 		assert.match(await out({ action: "resize", vm: "fakevm", cpus: 8, disk: 80 }), /stub host resize fakevm --cpus 8 --disk 80$/m);
 		await err({ action: "resize", vm: "fakevm" }, /resize needs/);

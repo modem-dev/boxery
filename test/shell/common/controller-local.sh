@@ -209,6 +209,9 @@ stale gone; "$A" new gone >/dev/null 2>&1 || true; [[ -f $P/grants/gone ]] && ok
 rm -f "$P/grants/gone"
 stale gone2; "$A" fork gone gone2 >/dev/null 2>&1 && [[ ! -f $P/grants/gone2 ]] && ! fwd gone2 && ok "nor does a fork" || bad "fork kept stale grants"
 "$A" rm gone2 >/dev/null 2>&1
+printf 'weird\tx\t\n' >"$P/grants/gone"; printf 'weird\tx\t\n' >"$P/grants/gone3"
+"$A" new gone3 >/dev/null 2>&1 && [[ ! -f $P/grants/gone3 ]] && ok "unreadable grant files don't keep a VM from being made" || bad "new with unreadable grants: $("$A" new gone3 2>&1)"
+rm -f "$P/grants/gone"; "$A" rm gone3 >/dev/null 2>&1
 "$A" ls | grep '^gone ' | grep -q 'auto-delete after 7d stopped' && ok "new --auto-delete, shown by ls" || bad "ls: $("$A" ls | grep '^gone ')"
 "$A" auto-delete gone off >/dev/null 2>&1 && ! "$A" ls | grep '^gone ' | grep -q auto-delete && ok "auto-delete NAME off" || bad "auto-delete off"
 if "$A" auto-delete gone soon >/dev/null 2>&1; then bad "auto-delete took a bad number of days"; else ok "auto-delete checks DAYS"; fi

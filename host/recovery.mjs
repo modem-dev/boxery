@@ -39,7 +39,8 @@ export async function replayIntents(rt) {
 			// Nobody asked for this removal now, and the VM may have been used or kept since: if it still exists,
 			// leave it. The reaper decides again from scratch.
 			case "auto-delete":
-				if (await rt.vms.exists(name)) { rt.log(`${name}: auto-delete didn't finish; the VM is still there`); break; }
+				// (From the inventory, which fails when it can't be read: exists also says no when it can't tell.)
+				if ((await rt.vms.list()).some((v) => v.name === name)) { rt.log(`${name}: auto-delete didn't finish; the VM is still there`); break; }
 			// falls through
 			case "remove":
 				await rt.vms.call("backend_cleanup_new", [name]);
@@ -110,11 +111,14 @@ export async function reconcileDrift({ backend, db, conf, lock }) {
 	catch { throw new Error("cannot read backend inventory; refusing drift repair"); }
 	const names = new Set([...inventory.map((r) => r.name), ...leases.list(db).map((r) => r.name), ...tokenNames(conf)]);
 	const present = new Set(inventory.map((r) => r.name));
+	/** @type {unknown[]} */
+	const failed = []; // one VM that can't be repaired doesn't keep the others
 	for (const name of [...names].sort()) {
 		if (!leases.VALID_NAME.test(name)) throw new Error(`invalid name '${name}' (use [a-z][a-z0-9-]*)`);
 		// A locked worker per VM is a Node process each: start one only where there may be drift to repair.
-		if (!present.has(name)) await lock(name, "_reconcile_vm", [name]);
+		if (!present.has(name)) try { await lock(name, "_reconcile_vm", [name]); } catch (e) { failed.push(e); }
 	}
+	if (failed.length) throw failed[0];
 }
 
 /** Held-lock callback: a VM missing from the backend loses its pool lease (BROKEN), token and routes.

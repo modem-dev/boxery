@@ -68,11 +68,15 @@ async function forgetStaleGrants(names, opts) {
 	const dir = path.join(currentHost().dir, "grants");
 	const kept = names.filter((n) => existsSync(path.join(dir, n)) || existsSync(path.join(dir, `.${n}.edge`)));
 	if (!kept.length) return; // the usual case costs no host call
-	const exists = new Set((await listVms({}, { signal: opts.signal, stderr: "pipe" })).map((v) => v.name));
+	// (ls --json alone, not listVms: another VM's unreadable grant store mustn't keep this one from being made.)
+	const out = await hostRun(["ls", "--json"], { timeout: 120_000, signal: opts.signal });
+	if (!out.startsWith("[")) throw new Error(`host returned no JSON for 'ls --json' (update boxery-host on ${(await profileConfig()).host})`);
+	const exists = new Set(/** @type {Array<{ name: string }>} */ (JSON.parse(out)).map((v) => v.name));
 	const stale = kept.filter((n) => !exists.has(n));
 	if (!stale.length) return;
 	for (const n of stale) {
-		const had = listGrants(n).map(grantLabel).join(", ");
+		let had;
+		try { had = listGrants(n).map(grantLabel).join(", "); } catch { had = "unreadable"; } // dropped all the same
 		forgetGrants(n);
 		if (had) opts.log?.(`boxery: dropped the grants of an earlier VM named ${n}: ${had}`);
 	}
