@@ -16,7 +16,7 @@ boxery pool add pool-2
 boxery pool ls
 ```
 
-`pool add` locks the VM down so that only lease holders can reach it. It ends existing ssh sessions, wipes pushed grants, and captures the `NAME@boxery-clean` image that each reset returns to. Works on every backend with pools (all but OpenShell), including Lima vz. On Lima the capture stops a running VM and starts it again, so whatever it was running ends.
+`pool add` locks the VM so only lease holders can reach it, removes its grants, and saves the clean image that every reset returns to. On Lima this restarts the VM.
 
 To take a VM out of the pool after its lease ends, run `boxery pool rm NAME`. It becomes a normal VM again. `--force` removes it even while it's leased.
 
@@ -30,7 +30,7 @@ pi --vm pool --vm-ttl 3600
 /vm pool                         # inside a running pi; /vm off releases
 ```
 
-From an agent over MCP (or pi), with the `vm_lease` tool: `{"action":"acquire"}` leases a VM and makes it current, and the lease is renewed while the session is in use and released when it ends. See [Pool leases](mcp.md#pool-leases).
+Agents use `vm_lease {"action":"acquire"}`. The lease is renewed while the session is active and released when it ends ([details](mcp.md#pool-leases)).
 
 From the CLI or scripts:
 
@@ -42,27 +42,25 @@ boxery lease release "$NAME"     # give it back; the VM is reset
 boxery lease ls                  # what you hold
 ```
 
-`acquire`, `renew`, `release` and `leases` still work as the older spellings. Borrowing is the `lease` family; adding VMs to the pool (`boxery pool add|rm|ls`) is administration.
+`lease acquire` exits with status 4 if no VM frees up within `--wait`. If you abandon a lease, it expires at the end of its TTL.
 
-`lease acquire` exits with status 4 if no VM is free before `--wait` runs out. If you give up first (Ctrl-C), the host notices when it can't hand over a lease it got for you, gives that VM back and notes it in `lease-orphans.log` in its config directory. That needs the connection to close cleanly: if it just drops (a laptop going to sleep), sshd can hold it open for a long time, and the lease's TTL is what frees the VM.
-
-Pool VMs can also run GitHub Actions jobs, each in a freshly reset VM: the host's runner manager holds a lease per runner (holder `github-runner`) on the VMs you give it, and `boxery runners once` holds one for a single job (holder `github-runner-local`). See [GitHub Actions runners](github-runners.md).
+Pool VMs can also run [GitHub Actions jobs](github-runners.md), one job per lease.
 
 ## Guarantees
 
 - **Exclusive.** A pool VM accepts only the host's key and the current lease's key. Each lease gets a fresh ssh keypair, stored in `~/.boxery/leases/`.
-- **Expiring.** TTLs run from 1 minute to 8 hours (default 30 min). The pi extension renews at a third of the TTL. A reaper on the host (systemd timer or launchd agent, every minute) resets expired leases. A sleeping laptop or a crashed agent never strands a VM.
+- **Expiring.** Leases last 1 minute to 8 hours (default 30 min). The host resets expired leases every minute, so a sleeping laptop or a crashed agent never strands a VM.
 - **Fenced.** Release or expiry resets the VM to its clean image, which also removes the lease key. Forking a leased VM doesn't carry the lease key over. A holder whose lease is gone is locked out, even with a connection that was already open.
-- **A proxy token per lease.** Each lease gets its own LLM proxy token, and its `http:` grants are bound to that lease. When the lease ends, the token stops working, so a copy taken from inside the VM can't spend through the proxy or use the next holder's grants.
+- **A proxy token per lease.** It stops working when the lease ends, so the next holder's grants are safe.
 - **Reboot-safe.** Leases are tied to the host's boot ID. After a host reboot, every lease is void and gets reset.
-- **Crash-safe.** State lives in SQLite (`~/.config/boxery/leases.db`) as a small state machine with generation fencing. A failed acquire or reset never leaves a VM half-assigned. Such VMs are marked `broken` instead, and `pool ls` shows them.
+- **Crash-safe.** A failed acquire or reset never leaves a VM half-assigned. The VM is marked `broken` instead ([lifecycle](lifecycle.md)).
 
 ```
 free ──acquire──▶ acquiring ──▶ leased ──release / expiry / reboot──▶ resetting ──▶ free
                                                                           └──fail──▶ broken
 ```
 
-`pool ls` and `ls` (its STATUS column: `pool free`, `leased by HOLDER, 2h left`, …; `lease.state` in `--json`) show these states.
+`pool ls` and `ls` show these states.
 
 To recover a `broken` VM, fix it, then run `boxery pool rm NAME && boxery pool add NAME`.
 
