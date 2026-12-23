@@ -679,9 +679,12 @@ it("a pool VM with a stuck operation doesn't keep another's expired lease from e
 it("auto-delete: an interrupted one doesn't take a VM that only looks gone, or when it can't tell", async () => {
 	await ok(["new", "temp", "--auto-delete"]);
 	abandoned("temp", "auto-delete");
-	assert.notEqual((await soon(run(["reap"], { BOXERY_FAKE_FAIL_LIST: "1" }))).code, 0);
-	assert.ok(vmDir("temp"), "no inventory: kept, and tried again later");
 	await ok(["reap"], { BOXERY_FAKE_NO_EXISTS: "1" });
 	assert.ok(vmDir("temp"), "in the inventory: kept");
+	abandoned("temp", "auto-delete");
+	assert.notEqual((await soon(run(["reap"], { BOXERY_FAKE_FAIL_LIST: "1" }))).code, 0);
+	assert.equal(locks().length, 1, "no inventory: tried again later");
+	await ok(["reap"]);
+	assert.ok(vmDir("temp"));
 	cleanJournal();
 });
