@@ -5,8 +5,8 @@ import type { Host } from "./contract.ts";
 
 /** `host` is the listed host's name, `at` when the agent made the call. */
 export type Use = { readonly host: string; readonly vm: string; readonly at: number | undefined };
-/** A VM as a command names it: no host is the CLI's default one. */
-type Named = { readonly host: string | undefined; readonly vm: string };
+/** A VM as a call names it. Without a host, the CLI means its default one (`cli`); ssh and `vm_*` tools don't say. */
+type Named = { readonly host: string | undefined; readonly vm: string; readonly cli?: true };
 
 const WORK = new Set(["ssh", "run", "sync", "desktop", "forward", "attach", "prompt", "start", "new"]);
 const FAMILY: Readonly<Record<string, ReadonlySet<string>>> = {
@@ -45,9 +45,9 @@ function commandsOf(script: string): string[] {
 		withoutDocuments(script)
 			.slice(0, TEXT_MAX)
 			.replace(/\\\n/g, " ")
-			.replace(/^[ \t]*#.*$/gm, "")
-			// A quote never closed runs to the end, as in the shell.
-			.replace(/'[^']*(?:'|$)|"(?:\\.|[^"\\])*(?:"|$)/g, (text) => {
+			// Quotes and comments in one pass, as each may hold the other's sign. A quote never closed runs to the end.
+			.replace(/'[^']*(?:'|(?![\s\S]))|"(?:\\[\s\S]|[^"\\])*(?:"|(?![\s\S]))|(?<![^\s;])#.*/g, (text) => {
+				if (text.startsWith("#")) return "";
 				if (/^['"][\w.@:/-]+['"]$/.test(text)) return text.slice(1, -1);
 				// The shell runs what a double-quoted text substitutes.
 				return text.startsWith('"') ? `'' ${(text.match(/\$\([^()]*\)/g) ?? []).join(" ")}` : "''";
@@ -81,7 +81,7 @@ function boxeryWork(words: string[], known: ReadonlySet<string>): Named | undefi
 	const verb = words.shift() ?? "";
 	const named = (word: string | undefined) => {
 		const [vm = "", at] = (word ?? "").split("@");
-		return known.has(vm) ? { host: at ?? host, vm } : undefined;
+		return known.has(vm) ? { host: at ?? host, vm, cli: true as const } : undefined;
 	};
 	if (verb === "cp")
 		return words.map((word) => named(word.includes(":") ? word.split(":")[0] : undefined)).find(Boolean);
@@ -115,11 +115,12 @@ export function lastUse(entries: readonly unknown[], hosts: readonly Host[]): Us
 	return undefined;
 }
 
-/** The listed host `named` is on: the one it names, by any of its names, else the default, else the only one with it. */
-function hostOf({ host, vm }: Named, hosts: readonly Host[]): string | undefined {
+/** The listed host a call meant, where that is sure: the one it names, the CLI's default, else the only one with the VM. */
+function hostOf({ host, vm, cli }: Named, hosts: readonly Host[]): string | undefined {
 	if (host !== undefined) return hosts.find(({ name, aliases }) => name === host || aliases.includes(host))?.name;
 	const having = hosts.filter(({ found }) => found.kind === "vms" && found.vms.some(({ name }) => name === vm));
-	return (having.find((each) => each.default) ?? (having.length === 1 ? having[0] : undefined))?.name;
+	if (cli && hosts.some((each) => each.default)) return having.find((each) => each.default)?.name;
+	return having.length === 1 ? having[0]?.name : undefined;
 }
 
 function callWork(tool: string, args: Arguments, known: ReadonlySet<string>): Named | undefined {
@@ -146,8 +147,9 @@ function codeWork(code: string, known: ReadonlySet<string>): Named | undefined {
 		if (tool !== undefined) last = toolWork(tool, args, known) ?? last;
 		tool = undefined;
 	};
+	// Every `key: "text"` is matched, so that what a text holds is never read as a call or a key.
 	const parts =
-		/\b(\w+)\s*\(|\b(vm|host|action|command)["']?\s*:\s*(?:`((?:\\.|[^`\\])*)(?:`|$)|"((?:\\.|[^"\\])*)(?:"|$)|'((?:\\.|[^'\\])*)(?:'|$))/g;
+		/\b(\w+)\s*\(|\b(\w+)["']?\s*:\s*(?:`((?:\\.|[^`\\])*)(?:`|$)|"((?:\\.|[^"\\])*)(?:"|$)|'((?:\\.|[^'\\])*)(?:'|$))/g;
 	for (const [, called, key, ...values] of text.matchAll(parts)) {
 		if (key === undefined) {
 			endCall();

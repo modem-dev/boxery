@@ -10,6 +10,8 @@ const LOCAL_EVERY = 30_000;
 const REMOTE_EVERY = 2 * 60_000;
 /** After a failure: each try of a host wanting a sign-in asks Tailscale for a new one. */
 const FAILED_EVERY = 15 * 60_000;
+/** How long past its time a listing is still shown: a page opened again later says it is checking. */
+const STALE_AFTER = 2 * 60_000;
 const LOCAL_LIMIT = 10_000;
 const REMOTE_LIMIT = 15_000;
 const SSH_LIMIT = 8_000;
@@ -238,11 +240,16 @@ export class Watcher {
 		return { kind: "unknown", signIn: signInOf(asked.out + asked.err) };
 	}
 
+	#shown(name: string): Host["found"] {
+		const known = this.#known.get(name);
+		return known === undefined || known.due + STALE_AFTER < Date.now() ? { kind: "checking" } : known.found;
+	}
+
 	#tell(): void {
 		const hosts = this.#hosts.map(({ destination, ...host }) => ({
 			...host,
 			remote: destination !== null,
-			found: this.#known.get(host.name)?.found ?? ({ kind: "checking" } as const),
+			found: this.#shown(host.name),
 		}));
 		this.#show({ kind: "hosts", hosts });
 	}

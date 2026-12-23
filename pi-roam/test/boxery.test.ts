@@ -100,6 +100,22 @@ it("starts afresh with a host that was removed or moved, and remembers a failed 
 	assert.equal(tries, 3, "removed and added again");
 });
 
+it("doesn't show an old listing as current when opened again later", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+	const memory: Memory = new Map();
+	const run = async (args: readonly string[]) =>
+		ok(args[0] === "host" ? HOSTS.slice(1) : [{ name: "a", state: "running" }]);
+	const shown: (string | undefined)[] = [];
+	const open = () =>
+		new Watcher(run, run, (now) => shown.push(now.kind === "hosts" ? now.hosts[0]?.found.kind : now.kind), memory);
+	await open().check(false);
+	t.mock.timers.tick(30_000);
+	await open().check(false);
+	t.mock.timers.tick(3_600_000);
+	await open().check(false);
+	assert.deepEqual(shown, ["checking", "vms", "vms", "vms", "checking", "vms"]);
+});
+
 it("runs and shows nothing more once closed", async () => {
 	const calls: string[] = [];
 	const shown: Status[] = [];
@@ -126,8 +142,12 @@ it("runs and shows nothing more once closed", async () => {
 const NAMES = new Set(["shot", "demo"]);
 
 it("finds work in a VM, in the forms agents write", () => {
-	assert.deepEqual(workIn("cd x && boxery --host tower run shot npm test", NAMES), { host: "tower", vm: "shot" });
-	assert.deepEqual(workIn("boxery ssh shot@tower", NAMES), { host: "tower", vm: "shot" });
+	assert.deepEqual(workIn("cd x && boxery --host tower run shot npm test", NAMES), {
+		host: "tower",
+		vm: "shot",
+		cli: true,
+	});
+	assert.deepEqual(workIn("boxery ssh shot@tower", NAMES), { host: "tower", vm: "shot", cli: true });
 	for (const [script, vm] of [
 		["ssh -t demo.boxery uptime", "demo"],
 		["boxery cp ./a shot:/tmp", "shot"],
@@ -139,6 +159,7 @@ it("finds work in a VM, in the forms agents write", () => {
 		["boxery new --shape large demo", "demo"],
 		["# don't\nboxery run demo ls 'x'", "demo"],
 		["cat > a <<'E'\nboxery run shot ls\nE\nboxery run demo ls", "demo"],
+		["cd app # it's the web app\nboxery run demo ls", "demo"],
 		["node -e 'cout << name'\nboxery run demo ls", "demo"],
 	] as const)
 		assert.equal(workIn(script, NAMES)?.vm, vm, script);
@@ -192,12 +213,17 @@ it("takes the newest use from the agent's own calls, on the host it meant", () =
 	);
 	assert.equal(used(bash("boxery --host tower run shot x"))?.host, "tower");
 	assert.equal(used(bash("boxery --host laptop run shot x"))?.host, "local");
-	assert.equal(used(bash("boxery run demo x"))?.host, "tower");
+	assert.equal(used(bash("boxery run demo x")), undefined, "not on the default host");
+	assert.equal(used(bash("ssh demo.boxery ls"))?.host, "tower");
+	assert.equal(used(called("vm_bash", { vm: "shot", command: "ls" })), undefined, "on two hosts");
+	const unread: Host = { ...host("local", true, []), found: { kind: "checking" } };
+	const listed = [unread, host("tower", false, ["shot"])];
+	assert.equal(lastUse([bash("boxery run shot x")], listed), undefined, "the default host isn't read yet");
 	assert.equal(used(bash("boxery --host gone run shot x")), undefined);
 });
 
 it("finds vm_* tools, called directly or from a script", () => {
-	const hosts = [host("local", true, ["shot", "demo"]), host("tower", false, ["demo"])];
+	const hosts = [host("local", true, ["shot"]), host("tower", false, ["demo"])];
 	const used = (name: string, args: object) => lastUse([called(name, args)], hosts);
 	assert.equal(used("vm_bash", { vm: "shot", command: "ls" })?.vm, "shot");
 	assert.equal(used("vm_info", { action: "grants", vm: "shot" }), undefined);
@@ -207,7 +233,12 @@ it("finds vm_* tools, called directly or from a script", () => {
 	assert.equal(script('await tools.mcp__boxery__vm_manage({ action: "use", vm: "shot" })')?.vm, "shot");
 	assert.equal(script('await tools.mcp__boxery__vm_manage({ action: "rm", vm: "shot" })'), undefined);
 	assert.equal(script('await tools.mcp__boxery__vm_info({ action: "snaps", vm: "shot" })'), undefined);
-	assert.equal(script("await tools.bash({ command: `boxery run demo ls` })")?.vm, "demo");
+	assert.equal(script("await tools.bash({ command: `boxery --host tower run demo ls` })")?.vm, "demo");
+	assert.equal(
+		script(`await tools.mcp__boxery__vm_write({ vm: "demo", content: '{ "host": "0.0.0.0" }' })`)?.host,
+		"tower",
+	);
+	assert.equal(script(`await tools.write({ path: "a.ts", content: 'vm_bash({ vm: "demo" })' })`), undefined);
 	assert.equal(
 		script('await tools.mcp__boxery__vm_bash({ vm: "demo" }); await tools.bash({ command: "ls" })')?.vm,
 		"demo",
