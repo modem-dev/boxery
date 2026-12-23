@@ -36,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
-        with: { node-version: 26 }
+        with: { node-version: ">=26.15.1 <27", check-latest: true }
       - run: npm ci --ignore-scripts
       - run: npm run check
       - run: npm test
