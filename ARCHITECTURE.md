@@ -202,7 +202,7 @@ Inside the VM, everything listens on localhost (noVNC, CDP, the proxy bridge). T
 | Two agents acquire at the same time | SQLite claim transaction; one wins, the other gets the next free VM or waits |
 | `boxery-host` killed mid-operation | Its worker group is killed and its intents replayed by the next conflicting command, `reconcile` or the reaper |
 | Reset fails / VM unhealthy after reset | Marked `BROKEN`, excluded from claims, shown in `pool ls`; repaired by `pool rm` + `pool add` |
-| Host reboot | Leases are void (boot ID) and reset; pets keep running if the backend autostarts them |
+| Host reboot | Leases are void (boot ID) and reset; on libvirt, VMs start again unless they were stopped with `boxery stop` |
 | VM deleted outside boxery | Inventory drift check: pool VM → `BROKEN`, token and edge routes revoked |
 | Stale ControlMaster after revert/stop/rm | The controller drops the master on lifecycle commands (only on the laptop that ran them) |
 | Guest clock frozen after revert | The host steps the guest clock over ssh (best effort) |

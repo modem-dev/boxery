@@ -69,6 +69,8 @@ backend_stop() {
 	echo "in shutdown" >"$FAKE/$1/state"
 	[[ $lag == never ]] || { sleep "$lag"; echo "shut off" >"$FAKE/$1/state"; } >/dev/null 2>&1 &
 }
+# Whether the VM boots with the host, as last asked for when start or stop had nothing else to do.
+backend_autostart() { mkdir -p "$FAKE/.autostart"; echo "$2" >"$FAKE/.autostart/$1"; }
 backend_size() { cat "$FAKE/$1/size"; }
 # Like the real backends, a running VM is stopped for the change and left running; restarts are counted.
 backend_resize() { # NAME CPUS MEM DISK (empty = unchanged)

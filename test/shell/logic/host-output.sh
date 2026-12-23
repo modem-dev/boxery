@@ -50,8 +50,10 @@ echo "==> b2 stopped" >"$tmp/expected"; same "stop logs on stderr" err 0
 # Agents retry: nothing to do is success on every backend (#214).
 run stop b2
 echo "==> b2 is already stopped" >"$tmp/expected"; same "stop of a stopped VM succeeds" err 0
+[[ $(cat "$BOXERY_FAKE_DIR/.autostart/b2") == off ]] && ok "…and keeps it off after a host reboot (it may have powered itself off)" || bad "autostart after a no-op stop"
 run start a1
 echo "==> a1 is already running" >"$tmp/expected"; same "start of a running VM succeeds" err 0
+[[ $(cat "$BOXERY_FAKE_DIR/.autostart/a1") == on ]] && ok "…and has it boot with the host again (an earlier stop may have timed out)" || bad "autostart after a no-op start"
 # A backend that only asks the guest to shut down (libvirt): stop waits until it is off, so a stop && start
 # doesn't find it still running.
 BOXERY_FAKE_STOP_LAG=1 run stop a1

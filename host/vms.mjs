@@ -310,6 +310,13 @@ async function inventoryEntry(rt, name) {
 	try { return (await rt.vms.list({ quiet: true })).find((v) => v.name === name); } catch { return undefined; }
 }
 
+/** NAME is already as asked, so the backend's start or stop isn't called; whether it boots with the host must
+ *  still follow what was asked last (a stop that timed out, a guest that powered itself off).
+ *  @param {Runtime} rt @param {string} name @param {"on" | "off"} value */
+async function setAutostart(rt, name, value) {
+	if (await rt.vms.has("backend_autostart")) await rt.vms.call("backend_autostart", [name, value]);
+}
+
 /** @param {Runtime} rt @param {string[]} args */
 export async function start(rt, [name]) {
 	validName(name);
@@ -319,6 +326,7 @@ export async function start(rt, [name]) {
 	// answer ssh. One whose tunnel isn't up goes to the backend: its start brings the tunnel back.
 	const vm = await inventoryEntry(rt, name);
 	if (vm?.state === "running" && (!vm.tunnel || vm.tunnel === "up")) {
+		await setAutostart(rt, name, "on");
 		await rt.waitSsh(name, await rt.vms.waitEndpoint(name));
 		log(`${name} is already running`);
 		return;
@@ -342,7 +350,11 @@ export async function stop(rt, [name]) {
 	const vm = await inventoryEntry(rt, name);
 	// A stopped VM whose tunnel is still up (stopped outside boxery) goes to the backend, which ends the tunnel.
 	const was = stoppedAs(rt, vm?.state ?? "");
-	if (was && (!vm?.tunnel || vm.tunnel === "down")) { log(`${name} is already ${was}`); return; }
+	if (was && (!vm?.tunnel || vm.tunnel === "down")) {
+		await setAutostart(rt, name, "off");
+		log(`${name} is already ${was}`);
+		return;
+	}
 	await rt.vms.call("backend_stop", [name]);
 	const wait = Number(rt.env?.BOXERY_STOP_WAIT) > 0 ? Number(rt.env?.BOXERY_STOP_WAIT) : 120, t0 = performance.now();
 	for (let announced = false; ;) {
