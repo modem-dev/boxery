@@ -437,6 +437,15 @@ it("drift reconciliation fences missing pool VMs but preserves unfamiliar machin
 	cleanJournal();
 });
 
+it("drift reconciliation reads the whole inventory once, not once per VM", async () => {
+	for (const name of ["a", "b", "c"]) await ok(["new", name]);
+	const calls = path.join(dir, "calls.log");
+	await ok(["reconcile"], { BOXERY_FAKE_CALLS: calls });
+	assert.equal(readFileSync(calls, "utf8").split("\n").filter((l) => l === "backend_list").length, 1);
+	for (const name of ["a", "b", "c"]) assert.ok(existsSync(path.join(vms, name)));
+	cleanJournal();
+});
+
 it("fork resources are deduplicated, sorted, and include all image dependencies", () => {
 	assert.deepEqual(O.resources("fork", ["z", "b", "a", "--mem", "1024"]), ["a", "b", "z"]);
 	assert.deepEqual(O.resources("new", ["a", "--from", "z@snapshot"]), ["a", "z"]);

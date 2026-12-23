@@ -112,6 +112,10 @@ export async function reconcileDrift({ backend, db, conf, lock }) {
  * @param {Runtime} rt @param {string} name */
 export async function reconcileVm(rt, name) {
 	rt.requireLock(name);
+	// Ask about this VM first: a full backend_list per VM made every reap quadratic in the inventory.
+	// Only "present" is trusted from it: several backends' backend_exists also exits 1 when the
+	// hypervisor can't be asked, so "missing" is confirmed by the inventory, which fails loudly instead.
+	if (await rt.vms.exists(name).catch(() => false)) return;
 	let inventory;
 	try { inventory = await rt.vms.list(); } catch { fail("cannot read backend inventory; refusing drift repair"); }
 	if (inventory.some((v) => v.name === name)) return;

@@ -48,6 +48,7 @@ backend_new() { # NAME CPUS MEM DISK USERDATA [SOURCE: VM@LABEL image | stock]
 # DISK_USED_BYTES a fixed 512 MiB.
 backend_list() {
 	local d st ssh g
+	[[ -z ${BOXERY_FAKE_CALLS:-} ]] || echo backend_list >>"$BOXERY_FAKE_CALLS"   # tests count inventory reads
 	for d in "$FAKE"/*/; do
 		[[ -d $d ]] || continue
 		st=$(cat "$d/state") ssh="" g=""
