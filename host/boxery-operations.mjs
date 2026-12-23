@@ -133,17 +133,17 @@ function finish(db, id, conf) {
 }
 /** @param {DatabaseSync} db @param {OperationRow} op @param {string} conf */
 async function recover(db, op, conf) {
-	if (actions(db, op.id).length) {
-		process.stderr.write(`==> recovering abandoned ${op.command} (${op.id})\n`);
-		try {
+	try {
+		if (actions(db, op.id).length) {
+			process.stderr.write(`==> recovering abandoned ${op.command} (${op.id})\n`);
 			if (await worker(db, op, ["__recover"], true) !== 0 || actions(db, op.id).length) throw new Error(`recovery failed for ${op.id}; journal retained`);
-		} catch (e) {
-			// Abandoned again, though this process may go on (reap does): as its owner it would wait for itself.
-			db.prepare("UPDATE operations SET owner_start='abandoned' WHERE id=?").run(op.id);
-			throw e;
 		}
+		finish(db, op.id, conf);
+	} catch (e) {
+		// Abandoned again, though this process may go on (reap does): as its owner it would wait for itself.
+		db.prepare("UPDATE operations SET owner_start='abandoned' WHERE id=?").run(op.id);
+		throw e;
 	}
-	finish(db, op.id, conf);
 }
 
 // The host-wide resource: held by `boxery-host upgrade` while it replaces code and services.

@@ -1,7 +1,7 @@
 // Real host dispatcher + SQLite + fake backend; kill actual supervisors at deterministic barriers.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
@@ -674,6 +674,14 @@ it("a pool VM with a stuck operation doesn't keep another's expired lease from e
 	assert.notEqual((await soon(run(["reap"]))).code, 0);
 	assert.equal(L.get(db, "pb").state, "FREE");
 	assert.equal(L.get(db, "pa").state, "LEASED", "still held by what is stuck");
+	// Nothing left to replay, but its work directory can't be removed (root can: skip).
+	if (process.getuid?.() === 0) return;
+	db.prepare("DELETE FROM operation_intents").run();
+	const work = path.join(conf, "work", "dead-pa");
+	mkdirSync(work, { recursive: true }); writeFileSync(path.join(work, "x"), ""); chmodSync(work, 0o500);
+	try { assert.notEqual((await soon(run(["reap"]))).code, 0); } finally { chmodSync(work, 0o700); }
+	await ok(["reap"]);
+	assert.equal(L.get(db, "pa").state, "FREE");
 });
 
 it("auto-delete: an interrupted one doesn't take a VM that only looks gone, or when it can't tell", async () => {
