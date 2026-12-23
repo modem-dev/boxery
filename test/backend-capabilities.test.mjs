@@ -18,7 +18,7 @@ test("every public backend has a complete, consistent declaration", () => {
 		assert.ok(m.supported.length);
 		assert.equal(new Set(m.requirements.map((r) => r.id)).size, m.requirements.length);
 		for (const t of m.tested) assert.equal(platformStatus(m, t).supported, true, `${id}: tested configuration must be supported`);
-		for (const feature of ["desktop", "headless", "diskSnapshots", "fork", "restore", "resize", "pools", "leases", "guestSudo", "grants"]) {
+		for (const feature of ["desktop", "headless", "diskSnapshots", "fork", "restore", "resize", "autoDelete", "pools", "leases", "guestSudo", "grants"]) {
 			const c = m.capabilities[feature];
 			assert.ok(c, `${id}: ${feature}`);
 			assert.ok(["supported", "conditional", "unsupported"].includes(c.status));
@@ -50,7 +50,7 @@ test("OpenShell upstream support is not Boxery validation or unrestricted guest 
 	assert.deepEqual(platformStatus(BACKENDS.openshell, config("darwin", "arm64", "docker")), { supported: true, tested: false });
 	assert.deepEqual(platformStatus(BACKENDS.openshell, config("linux", "x64", "docker")), { supported: true, tested: true });
 	assert.deepEqual(platformStatus(BACKENDS.openshell, config("linux", "x64", "gateway")), { supported: true, tested: false }, "unknown gateway driver must not imply Docker validation");
-	for (const feature of ["desktop", "diskSnapshots", "fork", "restore", "resize", "pools", "leases", "guestSudo", "grants"]) {
+	for (const feature of ["desktop", "diskSnapshots", "fork", "restore", "resize", "autoDelete", "pools", "leases", "guestSudo", "grants"]) {
 		assert.equal(capabilityStatus(BACKENDS.openshell.capabilities[feature]).availability, "unavailable");
 	}
 	assert.equal(capabilityStatus(BACKENDS.openshell.capabilities.headless).availability, "available");
@@ -147,4 +147,12 @@ test("a backend without a declaration runs unchecked", () => {
 	assert.doesNotThrow(() => checkOperation("mycustom", "new", ["ci", "--headless"]));
 	assert.doesNotThrow(() => checkOperation("mycustom", "resize", ["ci"]));
 	assert.doesNotThrow(() => checkBackend("mycustom"));
+});
+
+test("OpenShell refuses auto-delete, which nothing there would carry out", () => {
+	assert.throws(() => checkOperation("openshell", "auto-delete", ["ci"]), /autoDelete is unavailable/);
+	assert.throws(() => checkOperation("openshell", "new", ["ci", "--headless", "--auto-delete"]), /autoDelete is unavailable/);
+	assert.doesNotThrow(() => checkOperation("openshell", "new", ["ci", "--headless"]));
+	assert.throws(() => checkOperation("boat", "new", ["ci", "--headless", "--auto-delete"]), /headless is unavailable/, "checked too, not instead");
+	assert.doesNotThrow(() => checkOperation("libvirt", "auto-delete", ["ci"]));
 });

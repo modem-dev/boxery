@@ -61,7 +61,7 @@ Give each profile its own prefix. OpenShell 0.1.7 limits the prefix plus VM name
 
 The image needs UID 1000, `HOME=/home/agent`, a writable `~/project`, Bash, Node ≥ 22.18, Python 3, git, tmux, tar, coreutils, procps, `file`, util-linux and `/etc/boxery/headless`. Set `WORKDIR /home/agent`, because the Docker driver derives `HOME` from it. Bake project packages into the image: there's no sudo or cloud-init. `image/openshell/Dockerfile` is the reference.
 
-CPU and memory are requested from OpenShell. Disk size is up to the driver, so `--disk` and `resize` aren't supported.
+CPU and memory are requested from OpenShell. Disk size is up to the driver, so `--disk` and `resize` aren't supported. Nor is [auto-delete](cli.md#auto-delete): no reaper runs for OpenShell.
 </details>
 
 ## Credentials and policy

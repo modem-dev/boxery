@@ -5,6 +5,7 @@ import path from "node:path";
 import * as linux from "../guests/linux.mjs";
 import * as leases from "./boxery-leases.mjs";
 import { captureVm } from "./images.mjs";
+import { setAutoDelete, vmRecord } from "./vm-records.mjs";
 import { restorePetAccess } from "./vms.mjs";
 import { fail, jsonArray, log, POOL_SNAP, print, readFd, sleep, table, validName } from "./util.mjs";
 import { hostUsage } from "./help.mjs";
@@ -49,6 +50,7 @@ export async function poolAdd(rt, [name]) {
 	if (await rt.vms.imageExists(`${name}@${POOL_SNAP}`)) await rt.vms.call("backend_image_rm", [`${name}@${POOL_SNAP}`]);
 	await captureVm(rt, name, `${name}@${POOL_SNAP}`);
 	leases.add(rt.db(), name);
+	if (vmRecord(rt.db(), name).auto_delete_days != null) setAutoDelete(rt.db(), name, null); // pool VMs are reset, not deleted
 	rt.deleteToken(name); // a pool VM's proxy token is issued per lease
 	rt.done(action);
 	log(`${name} added to the pool (only lease holders can reach it now)`);

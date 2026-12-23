@@ -365,6 +365,7 @@ async function upgrade(argv) {
 			} catch (r) {
 				fail(`ROLLBACK FAILED (${/** @type {Error} */ (r).message}). ${ROOT} needs repair by hand: restore ${plan.fromLabel} and each profile's ${PRE_UPGRADE}/ copy (see Upgrading in docs/install.md), then run boxery-host init for ${confs.join(", ")}`);
 			}
+			log("auto-delete is off for every VM after a rollback; if you use it, turn it on again (auto-delete NAME)");
 			fail(`upgrade to ${plan.toLabel} failed and was rolled back to ${plan.fromLabel}: ${/** @type {Error} */ (e).message}`);
 		}
 		if (applied) for (const conf of confs) log(`${conf}: kept the state from before the upgrade in ${path.join(conf, PRE_UPGRADE)}`);

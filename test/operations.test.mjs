@@ -1,7 +1,7 @@
 // Real host dispatcher + SQLite + fake backend; kill actual supervisors at deterministic barriers.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
@@ -451,4 +451,248 @@ it("fork resources are deduplicated, sorted, and include all image dependencies"
 	assert.deepEqual(O.resources("fork", ["z", "b", "a", "--mem", "1024"]), ["a", "b", "z"]);
 	assert.deepEqual(O.resources("new", ["a", "--from", "z@snapshot"]), ["a", "z"]);
 	assert.throws(() => O.resources("new", ["a", "--from", "../../bad"]), /invalid image/);
+});
+
+// ---------------------------------------------------------------- auto-delete (host/auto-delete.mjs)
+const DAY = 86_400;
+const epoch = () => Math.floor(Date.now() / 1000);
+const vmDir = (name) => existsSync(path.join(vms, name));
+const setState = (name, state) => writeFileSync(path.join(vms, name, "state"), `${state}\n`);
+const autoDeleteOf = async (name) => JSON.parse(await ok(["ls", "--json"])).find((v) => v.name === name).auto_delete;
+/** As if the reaper had been watching NAME stopped for DAYS more. */
+const age = (name, days) => db.prepare("UPDATE vm_records SET stopped_since = stopped_since - ? WHERE name = ?").run(Math.round(days * DAY), name);
+/** A stopped VM that opted in, seen stopped for DAYS. */
+async function stoppedFor(name, days) {
+	await ok(["new", name, "--auto-delete"]);
+	await ok(["stop", name]);
+	await ok(["reap"]);
+	age(name, days);
+}
+
+it("auto-delete: VMs are kept unless they opt in; one that did goes after 7 days stopped, with its token and record", async () => {
+	await ok(["new", "keep"]);
+	await ok(["new", "temp", "--auto-delete"]);
+	assert.equal(await autoDeleteOf("keep"), null);
+	assert.deepEqual(await autoDeleteOf("temp"), { days: 7, stopped_since: null, deletes_at: null });
+	await ok(["reap"]);
+	assert.equal((await autoDeleteOf("temp")).stopped_since, null, "running: no time counts");
+	await ok(["stop", "keep"]); await ok(["stop", "temp"]);
+	await ok(["reap"]);
+	const a = await autoDeleteOf("temp");
+	assert.equal(a.deletes_at, a.stopped_since + 7 * DAY);
+	age("temp", 6.9); await ok(["reap"]);
+	assert.ok(vmDir("temp"), "not yet");
+	age("temp", 0.2); await ok(["reap"]);
+	assert.ok(!vmDir("temp"));
+	assert.equal(token("temp"), undefined);
+	assert.equal(db.prepare("SELECT count(*) AS n FROM vm_records WHERE name = 'temp'").get().n, 0);
+	db.prepare("UPDATE vm_records SET stopped_since = 1, stopped_seen = ?").run(epoch());
+	await ok(["reap"]);
+	assert.ok(vmDir("keep"), "a VM that didn't opt in is never deleted");
+	cleanJournal();
+});
+
+it("auto-delete: using the VM starts its time over, even when no reaper ran meanwhile", async () => {
+	await stoppedFor("temp", 0);
+	await ok(["snap", "temp", "s1"]);
+	for (const use of [["start", "temp"], ["stop", "temp"], ["resize", "temp", "--cpus", "2"], ["revert", "temp", "s1"], ["fork", "temp", "copy"], ["snap-rm", "temp", "s1"]]) {
+		db.prepare("UPDATE vm_records SET stopped_since = 1, stopped_seen = ? WHERE name = 'temp'").run(epoch());
+		await ok(use);
+		assert.equal((await autoDeleteOf("temp")).stopped_since, null, use[0]);
+	}
+	await ok(["stop", "temp"]);
+	await ok(["reap"]);
+	assert.ok(vmDir("temp"));
+});
+
+it("auto-delete: time the reaper didn't watch isn't counted (host off, clock jump, either way)", async () => {
+	await stoppedFor("temp", 6);
+	await ok(["reap"], { BOXERY_NOW: String(epoch() + 30 * DAY) });
+	assert.ok(vmDir("temp"), "a month nobody saw");
+	const left = async () => { const a = await autoDeleteOf("temp"); return a.deletes_at - db.prepare("SELECT stopped_seen AS s FROM vm_records WHERE name = 'temp'").get().s; };
+	assert.ok(Math.abs(await left() - DAY) < 60, "a day left, as before");
+	await ok(["reap"]); // the clock was set back
+	assert.ok(Math.abs(await left() - DAY) < 60);
+	age("temp", 1.1); await ok(["reap"]);
+	assert.ok(!vmDir("temp"));
+});
+
+it("auto-delete NAME [DAYS|off]: turns it on for an existing VM, changes it and turns it off", async () => {
+	await ok(["new", "vm"]);
+	await ok(["stop", "vm"]);
+	await ok(["auto-delete", "vm"]);
+	assert.equal((await autoDeleteOf("vm")).days, 7);
+	await ok(["reap"]); age("vm", 3);
+	await ok(["auto-delete", "vm", "2"]);
+	assert.deepEqual(await autoDeleteOf("vm"), { days: 2, stopped_since: null, deletes_at: null }, "a change starts the time over");
+	await ok(["reap"]); age("vm", 3);
+	await ok(["auto-delete", "vm", "off"]);
+	await ok(["reap"]);
+	assert.ok(vmDir("vm"));
+	for (const bad of ["0", "366", "-1", "x", "1.5"]) assert.notEqual((await run(["auto-delete", "vm", bad]).result).code, 0, bad);
+	assert.match((await run(["auto-delete", "nope"]).result).stderr, /no such vm: nope/);
+});
+
+it("auto-delete: a VM with snapshots is kept, and gets its full time once they are gone; forks and pool VMs don't have it", async () => {
+	await ok(["new", "temp", "--auto-delete"]);
+	await ok(["fork", "temp", "copy"]);
+	assert.equal(await autoDeleteOf("copy"), null);
+	await ok(["snap", "temp", "s1"]);
+	await ok(["stop", "temp"]);
+	await ok(["reap"]); age("temp", 8); await ok(["reap"]);
+	assert.ok(vmDir("temp"));
+	await ok(["snap-rm", "temp", "s1"]);
+	await ok(["reap"]);
+	assert.ok(vmDir("temp"), "removing a snapshot doesn't take the VM with it");
+	age("temp", 8); await ok(["reap"]);
+	assert.ok(!vmDir("temp"));
+	await ok(["auto-delete", "copy"]);
+	await ok(["pool", "add", "copy"]);
+	assert.equal(await autoDeleteOf("copy"), null);
+	assert.match((await run(["auto-delete", "copy"]).result).stderr, /pool VM/);
+});
+
+it("auto-delete: a VM another operation holds is left alone, without waiting", async () => {
+	await stoppedFor("temp", 0);
+	await ok(["snap", "temp", "s1"]);
+	const copy = run(["new", "copy", "--from", "temp@s1"], { BOXERY_FAKE_PAUSE: "new" });
+	await until(() => existsSync(barrier("copy", "new")));
+	rmSync(path.join(vms, ".images", "temp@s1"), { recursive: true }); // so that it isn't what keeps temp
+	db.prepare("UPDATE vm_records SET stopped_since = 1, stopped_seen = ? WHERE name = 'temp'").run(epoch());
+	await ok(["reap"]);
+	assert.equal(copy.exitCode, null, "reap didn't wait for it");
+	assert.ok(vmDir("temp"));
+	release("copy", "new");
+	assert.equal((await copy.result).code, 0);
+});
+
+it("auto-delete: everything is checked again under the VM's lock", async () => {
+	const held = { BOXERY_LOCKS: ":temp:" };
+	await stoppedFor("temp", 8);
+	assert.notEqual((await run(["__call", "_auto_delete", "temp"]).result).code, 0, "needs the lock");
+	const kept = async (why) => { await ok(["__call", "_auto_delete", "temp"], held); assert.ok(vmDir("temp"), why); };
+	setState("temp", "running"); await kept("running");
+	setState("temp", "in shutdown"); await kept("not quite stopped");
+	setState("temp", "shut off");
+	mkdirSync(path.join(vms, ".images", "temp@s1"), { recursive: true }); await kept("has a snapshot");
+	rmSync(path.join(vms, ".images", "temp@s1"), { recursive: true });
+	age("temp", -2); await kept("not due");
+	age("temp", 2);
+	db.prepare("UPDATE vm_records SET auto_delete_days = NULL WHERE name = 'temp'").run(); await kept("turned off");
+});
+
+it("auto-delete: a removal that fails is forgotten, never replayed on a VM that is still there, and leases still end", async () => {
+	await ok(["new", "pool"]); await ok(["pool", "add", "pool"]);
+	await ok(["acquire", "--holder", "h", "--ttl", "60"], {}, `${KEY}\n`);
+	await stoppedFor("temp", 8);
+	const later = { BOXERY_FAKE_FAIL_RM: "temp" };
+	db.prepare("UPDATE vms SET expires_at = 1 WHERE name = 'pool'").run();
+	const r = await run(["reap"], later).result;
+	assert.match(r.stderr, /auto-delete of temp failed/);
+	assert.ok(vmDir("temp"));
+	cleanJournal();
+	assert.equal(L.get(db, "pool").state, "FREE");
+	await ok(["start", "temp"]); // not "no such vm": nothing is left to replay
+	await ok(["reap"]);
+	assert.ok(vmDir("temp"));
+});
+
+it("auto-delete: a removal killed after the VM is gone is finished", async () => {
+	await stoppedFor("temp", 8);
+	const reap = run(["reap"], { BOXERY_FAKE_PAUSE: "rm" });
+	await until(() => existsSync(barrier("temp", "rm")));
+	const op = await operationAt("temp", "rm");
+	reap.kill("SIGKILL"); await until(() => reap.signalCode === "SIGKILL");
+	assert.ok(op.child);
+	assert.notEqual(token("temp"), undefined);
+	await ok(["reap"]);
+	assert.equal(token("temp"), undefined);
+	assert.equal(db.prepare("SELECT count(*) AS n FROM vm_records WHERE name = 'temp'").get().n, 0);
+	cleanJournal();
+});
+
+it("one operation that can't be recovered doesn't keep other VMs' leases from ending; reap still fails", async () => {
+	await ok(["new", "pool"]); await ok(["pool", "add", "pool"]);
+	await ok(["acquire", "--holder", "h", "--ttl", "60"], {}, `${KEY}\n`);
+	await ok(["new", "broken"]);
+	const env = { BOXERY_FAKE_FAIL_RM: "broken" };
+	assert.notEqual((await run(["rm", "broken"], env).result).code, 0);
+	db.prepare("UPDATE vms SET expires_at = 1 WHERE name = 'pool'").run();
+	const r = await run(["reap"], env).result;
+	assert.notEqual(r.code, 0);
+	assert.match(r.stderr, /recovery failed/);
+	assert.equal(L.get(db, "pool").state, "FREE");
+	await ok(["reap"]); // the backend works again: the removal somebody asked for is finished
+	assert.ok(!vmDir("broken"));
+	cleanJournal();
+});
+
+it("the pre-upgrade copy of the store has no auto-delete: put back later, it deletes nothing", async () => {
+	await stoppedFor("temp", 20);
+	const hold = await O.holdExclusive(conf, Date.now() + 5000);
+	const file = path.join(dir, "copy.db");
+	hold.snapshot(file); hold.release();
+	const copy = L.open(file);
+	assert.deepEqual({ ...copy.prepare("SELECT auto_delete_days, stopped_since FROM vm_records WHERE name = 'temp'").get() }, { auto_delete_days: null, stopped_since: null });
+	copy.close();
+	assert.equal((await autoDeleteOf("temp")).days, 7, "the live store keeps it");
+});
+
+/** Journal an operation on NAME that died leaving this intent. */
+function abandoned(name, kind, data = [name]) {
+	const id = `dead-${name}`;
+	db.prepare("INSERT INTO operations(id, command, resources, env, owner, owner_start, boot, created_at) VALUES(?,?,?,?,?,?,?,?)")
+		.run(id, "test", JSON.stringify([name]), JSON.stringify({ BOXERY_CONF: conf, BOXERY_BACKEND: "fake" }), 1, "gone", "earlier-boot", 1);
+	db.prepare("INSERT INTO operation_locks(resource, operation_id) VALUES(?,?)").run(name, id);
+	db.prepare("INSERT INTO operation_intents(id, operation_id, kind, data) VALUES(?,?,?,?)").run(`i-${id}`, id, kind, JSON.stringify(data));
+}
+/** RUN's result; fails, rather than hanging the suite, if it takes over 20 s. */
+const soon = (child) => Promise.race([child.result, pause(20_000).then(() => { throw new Error("hung"); })]);
+
+it("a removal stuck on a VM that is gone: reap, acquire and rm fail instead of waiting for themselves", async () => {
+	await ok(["new", "pool"]); await ok(["pool", "add", "pool"]);
+	await ok(["acquire", "--holder", "h", "--ttl", "600"], {}, `${KEY}\n`);
+	await ok(["new", "temp"]); await ok(["snap", "temp", "s1"]);
+	const broken = { BOXERY_FAKE_FAIL_IMAGE_RM: "1" };
+	assert.notEqual((await run(["rm", "temp"], broken).result).code, 0);
+	assert.ok(!vmDir("temp")); assert.notEqual(token("temp"), undefined);
+	assert.notEqual((await soon(run(["reap"], broken))).code, 0);
+	assert.equal((await soon(run(["acquire", "--holder", "h2"], broken, `${KEY}\n`))).code, 4, "no free VM");
+	assert.notEqual((await soon(run(["rm", "temp"], broken))).code, 0);
+	await ok(["reap"]); // the backend works again
+	assert.equal(token("temp"), undefined);
+	cleanJournal();
+});
+
+it("a pool VM with a stuck operation doesn't keep another's expired lease from ending", async () => {
+	for (const n of ["pa", "pb"]) {
+		await ok(["new", n]); await ok(["pool", "add", n]);
+		await ok(["acquire", "--holder", "h", "--ttl", "600"], {}, `${KEY}\n`);
+	}
+	abandoned("pa", "no-such-kind");
+	db.prepare("UPDATE vms SET expires_at = 1").run();
+	assert.notEqual((await soon(run(["reap"]))).code, 0);
+	assert.equal(L.get(db, "pb").state, "FREE");
+	assert.equal(L.get(db, "pa").state, "LEASED", "still held by what is stuck");
+	// Nothing left to replay, but its work directory can't be removed (root can: skip).
+	if (process.getuid?.() === 0) return;
+	db.prepare("DELETE FROM operation_intents").run();
+	const work = path.join(conf, "work", "dead-pa");
+	mkdirSync(work, { recursive: true }); writeFileSync(path.join(work, "x"), ""); chmodSync(work, 0o500);
+	try { assert.notEqual((await soon(run(["reap"]))).code, 0); } finally { chmodSync(work, 0o700); }
+	await ok(["reap"]);
+	assert.equal(L.get(db, "pa").state, "FREE");
+});
+
+it("auto-delete: an interrupted one doesn't take a VM that only looks gone, or when it can't tell", async () => {
+	await ok(["new", "temp", "--auto-delete"]);
+	abandoned("temp", "auto-delete");
+	await ok(["reap"], { BOXERY_FAKE_NO_EXISTS: "1" });
+	assert.ok(vmDir("temp"), "in the inventory: kept");
+	abandoned("temp", "auto-delete");
+	assert.notEqual((await soon(run(["reap"], { BOXERY_FAKE_FAIL_LIST: "1" }))).code, 0);
+	assert.equal(locks().length, 1, "no inventory: tried again later");
+	await ok(["reap"]);
+	assert.ok(vmDir("temp"));
+	cleanJournal();
 });

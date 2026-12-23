@@ -84,9 +84,11 @@ export function checkOperation(backend, command, args) {
 	if (backend === "fake" || !declared(backend)) return;
 	const metadata = backendMetadata(backend);
 	const feature = command === "new" ? (args.includes("--headless") ? "headless" : "desktop")
-		: ({ snap: "diskSnapshots", "snap-rm": "diskSnapshots", fork: "fork", revert: "restore", resize: "resize", acquire: "leases", "build-base": "desktop" })[command]
+		: ({ snap: "diskSnapshots", "snap-rm": "diskSnapshots", fork: "fork", revert: "restore", resize: "resize", "auto-delete": "autoDelete", acquire: "leases", "build-base": "desktop" })[command]
 		?? (command === "pool" && args[0] === "add" ? "pools" : null);
-	if (!feature) return;
-	const c = metadata.capabilities[feature];
-	if (c.status === "unsupported") fail(`${backend}: ${feature} is unavailable. ${c.note}. Discover alternatives with ${hint("backends --json")}.`);
+	for (const f of [feature, command === "new" && args.includes("--auto-delete") ? "autoDelete" : null]) {
+		if (!f) continue;
+		const c = metadata.capabilities[f];
+		if (c.status === "unsupported") fail(`${backend}: ${f} is unavailable. ${c.note}. Discover alternatives with ${hint("backends --json")}.`);
+	}
 }

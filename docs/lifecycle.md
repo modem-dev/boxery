@@ -86,6 +86,10 @@ boxery-host reap
 
 A conflicting mutation first recovers abandoned operations on its resources. `reconcile`/`reap` additionally recover abandoned operations elsewhere, then reap expired/stale leases and check inventory drift. Drift reads the whole backend inventory once per run. A VM it lists needs nothing; one that only the lease table or the token file names is checked again under its lock, where it is repaired. A VM that disappears after the first read is repaired by the next run.
 
+`reap` then handles [auto-delete](cli.md#auto-delete). It notes when it first sees an opted-in VM stopped, and clears that when it sees it in any other state. A gap of over an hour between two looks (host off, clock jump) isn't counted. Once the time is up it removes the VM under its lifecycle lock, after checking again that it is still opted in, due, stopped, outside the pool and without snapshots. Every supervised command on the VM clears the time itself, so one between two runs counts. A VM another operation holds is skipped.
+
+An auto-delete that dies halfway is finished only if the VM is already gone. If it still exists, its intent is dropped and the next run decides again, unlike `rm`, which is always finished. An operation that can't be recovered doesn't stop `reap` from ending expired leases; it fails afterwards. Auto-delete waits until the operation is recovered.
+
 Missing pool VMs become BROKEN and their token/edge access is revoked. Tokens/edge routes for missing pets are removed too. Unfamiliar VMs and unjournaled images are preserved: a reconciler must not guess that user data is garbage. Failed recovery is reported on stderr and retried on a later invocation; do not delete journal rows to bypass it without repairing the underlying backend state.
 
 ## Tests

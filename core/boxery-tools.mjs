@@ -56,7 +56,7 @@ const SHOT = { screenshot: { type: "boolean", description: "Return a screenshot 
 const obj = (properties, required = []) => ({ type: "object", properties: { ...properties, vm: VM_PARAM, host: HOST_PARAM }, required });
 
 export const LEASE_ACTIONS = ["acquire", "renew", "release", "list"];
-export const MANAGE_ACTIONS = ["new", "fork", "rm", "start", "stop", "resize", "snap", "snap-rm", "revert", "use", "none", "build-base", "host", "host_add", "host_rm"];
+export const MANAGE_ACTIONS = ["new", "fork", "rm", "start", "stop", "auto-delete", "resize", "snap", "snap-rm", "revert", "use", "none", "build-base", "host", "host_add", "host_rm"];
 const BACKENDS = Object.keys(BACKEND_DECLARATIONS).join(" | ");
 const SIZE = (/** @type {string} */ unit, /** @type {number} */ min) => ({ type: "integer", minimum: min, description: `for new/fork/resize: ${unit}; overrides the shape's value` });
 export const INFO_ACTIONS = ["list", "shapes", "grants", "snaps", "images", "version", "hosts", "capabilities"];
@@ -283,6 +283,7 @@ export const TOOLS = [
 			"`new` with `headless:true` creates a VM without the desktop (shell, git, node, pi, opencode only; the computer-use tools and vm_browser refuse it): use it when a task needs no GUI or browser. A VM from an image or a fork keeps its source's kind. " +
 			"`fork` copies VM `vm` (running or not, ~10 s) into new VMs `to` (name or list; default one generated name) on the same host; each copy has the disk (not running processes) and its own identity. " +
 			"`resize` changes an existing VM's cpus/mem/disk (disk only grows); a running VM restarts, so its processes and jobs end. `start`/`stop` power a VM on/off; disk state is kept. " +
+			"VMs are kept until someone removes them. For a throwaway VM, pass `autoDelete:true` to `new`: the host deletes it, disk included, once it has been stopped for 7 days, unpushed work included (using it starts the time over), so `stop` it when you're done (or `rm` it if nothing in it is needed). `auto-delete` sets that for an existing VM (`days`, default 7; 0 keeps it): only for VMs you created, or when the user asks you to auto-delete that VM. " +
 			"`snap` snapshots VM `vm` (as `snapshot`, optional); `revert` restores snapshot `snapshot` and `snap-rm` deletes it (see vm_info snaps). " +
 			"`use` makes `vm` the current VM (default for all vm_* tools; created if missing); `none` clears it. " +
 			"`build-base` builds the host's desktop base image (~3 min), which desktop VMs are created from; a new host needs it once (headless VMs don't). The host refuses while VMs depend on the current base. " +
@@ -300,6 +301,8 @@ export const TOOLS = [
 				snapshot: { type: "string", description: "snapshot name for snap/revert/snap-rm" },
 				from: { type: "string", description: "for new: image to create the VM from, VM@SNAP (see vm_info images)" },
 				headless: { type: "boolean", description: "for new: no desktop (default false: XFCE desktop, Chrome, computer use)" },
+				autoDelete: { type: "boolean", description: "for new: delete the VM once it has been stopped for 7 days (default false: keep it)" },
+				days: { type: "integer", minimum: 0, maximum: 365, description: "for auto-delete: days stopped before the VM is deleted (default 7; 0 = never)" },
 				to: { anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }], description: "for fork: new VM name(s)" },
 				use: { type: "boolean", description: "for new: also make it the current VM" },
 				shape: { type: "string", description: "for new/fork: VM size by name (see vm_info shapes); default: the host's default shape (fork: the source's size)" },

@@ -304,6 +304,17 @@ describe("stdio", () => {
 		// A failure names the operation and keeps the host's reason.
 		await err({ action: "new", vm: "fail" }, /^boxery new fail: boxery-host: it broke$/m);
 		assert.match(await out({ action: "stop", vm: "fakevm" }), /stub host stop fakevm$/m);
+		assert.match(await out({ action: "new", vm: "tmp", autoDelete: true }), /stub host new tmp --auto-delete$/m);
+		assert.match(await out({ action: "auto-delete", vm: "fakevm" }), /stub host auto-delete fakevm$/m);
+		assert.match(await out({ action: "auto-delete", vm: "fakevm", days: 3 }), /stub host auto-delete fakevm 3$/m);
+		assert.match(await out({ action: "auto-delete", vm: "fakevm", days: 0 }), /stub host auto-delete fakevm off$/m);
+		await err({ action: "auto-delete", vm: "fakevm", days: -1 }, /days must be a whole number/);
+		await err({ action: "auto-delete" }, /needs `vm`/);
+		await err({ action: "auto-delete", vm: "fakevm", autoDelete: false }, /autoDelete is for new/);
+		await err({ action: "fork", vm: "fakevm", to: "f1", autoDelete: true }, /autoDelete is for new/);
+		await err({ action: "new", vm: "tmp", autoDelete: true, days: 0 }, /days is for action:'auto-delete'/);
+		assert.match(await out({ action: "stop", vm: "fakevm", autoDelete: false, days: 0 }), /stub host stop fakevm$/m);
+		await err({ action: "new", vm: "tmp", autoDelete: true, days: 2 }, /days is for action:'auto-delete'/);
 		assert.match(await out({ action: "resize", vm: "fakevm", cpus: 8, disk: 80 }), /stub host resize fakevm --cpus 8 --disk 80$/m);
 		await err({ action: "resize", vm: "fakevm" }, /resize needs/);
 		await err({ action: "resize", vm: "fakevm", mem: "8192; touch /tmp/pwned" }, /mem must be a positive integer/);

@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { closeSync } from "node:fs";
 import path from "node:path";
 import { DEFAULT_OS } from "../guests/index.mjs";
+import { autoDelete, autoDeleteHeld } from "./auto-delete.mjs";
 import * as leases from "./boxery-leases.mjs";
 import { runLifecycle } from "./boxery-lifecycle.mjs";
 import { resources, supervise } from "./boxery-operations.mjs";
@@ -23,7 +24,7 @@ import { backends, capabilities, checkOperation } from "./capabilities.mjs";
 import { addKey, buildBase, init, profiles } from "./setup.mjs";
 import { fail, hint, jsonArray, log, print, readFd, table, validName } from "./util.mjs";
 import { HOST_COMMANDS, hostCommandHelp, hostHelp, hostResolve, hostUnknown, hostUsage } from "./help.mjs";
-import { addVmSize, lastConnected, vmRecords } from "./vm-records.mjs";
+import { addVmSize, autoDeleteAt, clearStopped, lastConnected, vmRecords } from "./vm-records.mjs";
 import { fork, newVm, resize, rm, start, stop } from "./vms.mjs";
 /** @import { LeaseListEntry } from "./boxery-leases.mjs" */
 /** @import { Runtime } from "./runtime.mjs" */
@@ -49,6 +50,8 @@ async function backfillSize(rt, name) {
 		return rec;
 	} catch { return null; } // one VM's size must not break the listing
 }
+/** ls --json's auto_delete: null for a VM that is kept. @param {VmRecord | undefined} r */
+const autoDeleteInfo = (r) => (r?.auto_delete_days == null ? null : { days: r.auto_delete_days, stopped_since: r.stopped_since, deletes_at: autoDeleteAt(r) });
 /** The `ls --json` objects (docs/cli.md). Lease states are lowercase here, like VM states; the lease
  *  store's own states (FREE, LEASED, …) stay internal. refresh: read running VMs' build records first.
  *  @param {Runtime} rt */
@@ -79,7 +82,7 @@ async function lsJson(rt, refresh = false) {
 			tunnel: nz(vm.tunnel), lease: lease[vm.name] ?? null, shape: sz ? (sz.shape ?? "custom") : null, cpus: sz?.cpus ?? null, mem: sz?.mem ?? null,
 			desktop: records[vm.name]?.kind !== "headless", os: records[vm.name]?.os ?? DEFAULT_OS, guest: guest(buildRecord(rt.conf, vm.name)),
 			created_at: records[vm.name]?.created_at ?? null, created_by: records[vm.name]?.created_by ?? null,
-			last_connected_at: lastConnected(rt.conf, vm.name, records[vm.name]?.created_at) };
+			last_connected_at: lastConnected(rt.conf, vm.name, records[vm.name]?.created_at), auto_delete: autoDeleteInfo(records[vm.name]) };
 	});
 }
 /** @typedef {Awaited<ReturnType<typeof lsJson>>[number]} LsEntry */
@@ -175,7 +178,7 @@ const COMMANDS = {
 // Run in a supervised worker holding the VMs named by boxery-operations.mjs resources().
 /** @type {Record<string, Command>} */
 const MUTATING = {
-	new: newVm, fork, start, stop, resize, rm, delete: rm, snap, "snap-rm": snapRm, revert, "edge-set": edgeSet, pin, patch: patchVm,
+	new: newVm, fork, "auto-delete": autoDelete, start, stop, resize, rm, delete: rm, snap, "snap-rm": snapRm, revert, "edge-set": edgeSet, pin, patch: patchVm,
 	pool: (rt, [sub, ...args]) => (sub === "add" ? poolAdd(rt, args) : sub === "rm" ? poolRm(rt, args) : fail(POOL_USAGE())),
 };
 // Held-lock callbacks: the lease runtime and drift repair run these under a VM's lock (`__call`).
@@ -187,6 +190,7 @@ const CALLBACKS = {
 	_reap_candidate: lifecycle("reap-held"),
 	lease_reset: lifecycle("reset"), // takes the lock itself
 	_reconcile_vm: (rt, [name]) => reconcileVm(rt, name),
+	_auto_delete: (rt, [name]) => autoDeleteHeld(rt, name),
 };
 const supervised = (/** @type {string} */ command, /** @type {string[]} */ args) => Object.hasOwn(MUTATING, command) && (command !== "pool" || ["add", "rm"].includes(args[0]))
 	&& (command !== "patch" || !args.includes("--all"));
@@ -218,6 +222,7 @@ async function main(argv) {
 		if (command === "__dispatch") {
 			const [cmd, ...rest] = args;
 			if (!Object.hasOwn(MUTATING, cmd)) fail(`not a lifecycle command: ${cmd}`);
+			for (const name of resources(cmd, rest)) clearStopped(rt.db(), name); // in use: its auto-delete time starts over
 			return await MUTATING[cmd](rt, rest);
 		}
 		if (command === "__call") {

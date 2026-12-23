@@ -134,9 +134,13 @@ export class LeaseWorkflows {
 	}
 
 	async reapCandidates() {
+		// One VM that can't be reset doesn't keep the others: report the first failure at the end.
+		/** @type {unknown[]} */
+		const failed = [];
 		for (const row of this.store.candidates()) {
-			await this.lock(row.name, "_reap_candidate", [row.name, row.gen, row.epoch]);
+			try { await this.lock(row.name, "_reap_candidate", [row.name, row.gen, row.epoch]); } catch (e) { failed.push(e); }
 		}
+		if (failed.length) throw failed[0];
 	}
 
 	/** @param {string} name @param {Gen} gen @param {string} epoch */

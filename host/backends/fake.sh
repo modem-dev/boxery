@@ -18,7 +18,8 @@ backend_proxy_services() { echo "$(profile_unit boxery-fake-bridge).service"; }
 guest_proxy_upstream() { echo "TCP:fake-gateway:$PROXY_PORT"; }
 backend_build_base() { mkdir -p "$FAKE"; touch "$FAKE/.base"; }
 backend_has_base() { [[ -f $FAKE/.base ]]; }
-backend_exists() { [[ -d $FAKE/$1 ]]; }
+# BOXERY_FAKE_NO_EXISTS: the probe fails, which looks like a missing VM (virsh dominfo without its daemon).
+backend_exists() { [[ -z ${BOXERY_FAKE_NO_EXISTS:-} && -d $FAKE/$1 ]]; }
 # Each fake VM gets a unique "ssh port" so test ssh stubs can map a connection to its VM directory.
 fake_port() { cat "$FAKE/$1/port"; }
 fake_disk_copy() { # SRC_DIR DST_DIR: copy everything that isn't hypervisor state
@@ -47,6 +48,7 @@ backend_new() { # NAME CPUS MEM DISK USERDATA [SOURCE: VM@LABEL image | stock]
 # Like the real backends: an ssh endpoint only while running; DISK_BYTES is the size the VM was given,
 # DISK_USED_BYTES a fixed 512 MiB.
 backend_list() {
+	[[ -z ${BOXERY_FAKE_FAIL_LIST:-} ]] || die "fake backend: injected inventory failure"
 	local d st ssh g
 	[[ -z ${BOXERY_FAKE_CALLS:-} ]] || echo backend_list >>"$BOXERY_FAKE_CALLS"   # tests count backend calls
 	for d in "$FAKE"/*/; do
@@ -81,8 +83,10 @@ backend_resize() { # NAME CPUS MEM DISK (empty = unchanged)
 	[[ $was != running ]] || { echo x >>"$FAKE/$1/restarts"; fake_daemon; }
 	[[ -z ${BOXERY_FAKE_FAIL_RESIZE:-} ]] || die "fake backend: injected resize failure"
 }
-backend_rm() { backend_exists "$1" || die "no such vm: $1"; rm -rf "${FAKE:?}/$1"; fake_checkpoint rm "$1"; }
-backend_cleanup_new() { rm -rf "${FAKE:?}/$1"; }
+# BOXERY_FAKE_FAIL_RM=NAME: the hypervisor refuses to remove NAME (recovery too).
+fake_rm_fails() { [[ ${BOXERY_FAKE_FAIL_RM:-} != "$1" ]] || die "fake backend: injected removal failure"; }
+backend_rm() { backend_exists "$1" || die "no such vm: $1"; fake_rm_fails "$1"; rm -rf "${FAKE:?}/$1"; fake_checkpoint rm "$1"; }
+backend_cleanup_new() { fake_rm_fails "$1"; rm -rf "${FAKE:?}/$1"; }
 backend_cleanup_image() { rm -rf "${FAKE:?}/.images/$1" "$FAKE/.images/$1.part" "$FAKE/.images/$1.created"; }
 backend_recover_capture() { backend_cleanup_image "$2"; }
 
@@ -102,7 +106,7 @@ backend_images() { # → IMAGE<TAB>CREATED<TAB>SIZE
 		printf '%s\t%s\t%s\n' "$(basename "$d")" "$(cat "$d.created" 2>/dev/null)" 1MiB
 	done
 }
-backend_image_rm() { [[ -d $FAKE/.images/$1 ]] || die "no such image: $1"; rm -rf "${FAKE:?}/.images/$1" "$FAKE/.images/$1.created"; }
+backend_image_rm() { [[ -z ${BOXERY_FAKE_FAIL_IMAGE_RM:-} ]] || die "fake backend: injected image removal failure"; [[ -d $FAKE/.images/$1 ]] || die "no such image: $1"; rm -rf "${FAKE:?}/.images/$1" "$FAKE/.images/$1.created"; }
 backend_reimage() { # NAME IMAGE
 	[[ -d $FAKE/.images/$2 ]] || die "no such image: $2"
 	[[ -z ${BOXERY_FAKE_FAIL_REVERT:-} ]] || die "fake backend: injected revert failure"

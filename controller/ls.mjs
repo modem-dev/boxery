@@ -6,7 +6,7 @@
 // still uses from one an agent left behind.
 // Notes (VMs not checked yet, a host that failed) come after the table, on stderr.
 import { realpathSync } from "node:fs";
-import { ago, describeHosts, listGrants, withHost } from "../core/boxery-core.mjs";
+import { ago, autoDeleteText, describeHosts, listGrants, withHost } from "../core/boxery-core.mjs";
 import * as lifecycle from "../core/lifecycle.mjs";
 import { die, hint, hostFailed, needHost, note, quit, say, select, usage, warn } from "./lib.mjs";
 /** @import { Selected } from "./lib.mjs" */
@@ -14,7 +14,7 @@ import { die, hint, hostFailed, needHost, note, quit, say, select, usage, warn }
 /** A row of listVms, as docs/cli.md describes `ls --json`.
  * @typedef {{ name: string, state?: string | null, ssh_addr?: string | null, tunnel?: string | null, disk_size?: number | null,
  *   disk_used?: number | null, shape?: string | null, desktop?: boolean, lease?: { state: string, holder?: string | null, expires_at?: number | null } | null,
- *   guest?: { status?: string, reasons?: string[], checked_at?: number | null }, created_at?: number | null, created_by?: string | null, last_connected_at?: number | null, grants: ReturnType<typeof import("../core/grant-operations.mjs").listGrants>,
+ *   guest?: { status?: string, reasons?: string[], checked_at?: number | null }, created_at?: number | null, created_by?: string | null, last_connected_at?: number | null, auto_delete?: import("../core/boxery-core.mjs").AutoDelete | null, grants: ReturnType<typeof import("../core/grant-operations.mjs").listGrants>,
  *   via?: { name: string, grants: ReturnType<typeof import("../core/grant-operations.mjs").listGrants> }[] }} Vm
  *   (via: grants given under another name for the same host, which ls doesn't list separately) */
 /** One host's listing, or why there is none. @typedef {{ name: string, heading: string, vms: Vm[], notes: string, error: Error | null }} Section */
@@ -143,12 +143,13 @@ function cells(vm) {
 	return [vm.name, vm.state ?? "-", ssh, disk, vm.shape ?? "-", vm.desktop === false ? "headless" : "desktop", ago(vm.last_connected_at), vm.created_by ?? "-", status(vm)];
 }
 
-/** What is worth reading about a VM, "; "-separated, or "-": its pool lease, outdated guest software, grants. @param {Vm} vm */
+/** What is worth reading about a VM, "; "-separated, or "-": its pool lease, auto-delete, outdated guest software, grants. @param {Vm} vm */
 function status(vm) {
 	/** @type {string[]} */
 	const parts = [];
 	const l = vm.lease;
 	if (l) parts.push(l.state !== "leased" ? `pool ${l.state}` : `leased${l.holder ? ` by ${l.holder}` : ""}${l.expires_at ? `, ${left(l.expires_at)}` : ""}`);
+	if (vm.auto_delete) parts.push(autoDeleteText(vm.auto_delete));
 	if (vm.guest?.status === "outdated") parts.push(`outdated guest${vm.guest.reasons?.length ? ` (${vm.guest.reasons.join(", ")})` : ""}`);
 	if (vm.grants.length) parts.push(`grants ${vm.grants.map(lifecycle.grantLabel).join(",")}`);
 	for (const v of vm.via ?? []) parts.push(`grants (${v.name}) ${v.grants.map(lifecycle.grantLabel).join(",")}`);

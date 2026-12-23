@@ -5,6 +5,9 @@
 // - size: {shape, cpus, mem, disk}, so forks and `ls` know it. shape null = custom (size flags, resize, or a backend that gave other CPUs or memory).
 // - created_at, created_by: when it was made (unix seconds) and by whom (the controller's BOXERY_BY:
 //   user@machine, "via CLIENT" for an agent). null for VMs made before they were recorded.
+// - auto_delete_days: remove the VM once it has been stopped this long (auto-delete.mjs); null = keep it.
+//   stopped_since: since when it counts as stopped (unix seconds), null while it isn't; stopped_seen: when
+//   the reaper last saw it so.
 // When a VM was last connected to isn't a row: `connect` (host/backend.sh, no Node) writes $CONF/last-connected/NAME
 // on every new ssh connection, and lastConnected reads that file's mtime.
 // A VM made from an image or a fork gets its source VM's kind and OS (an image VM@LABEL is a disk of VM).
@@ -17,13 +20,14 @@ import { DEFAULT_OS, guestOs } from "../guests/index.mjs";
 /** @import { ShapeInput, ShapeRecord } from "./shapes.mjs" */
 
 /** @typedef {"desktop" | "headless"} VmKind */
-/** @typedef {{ kind: VmKind, os: string, size: ShapeRecord | null, created_at: number | null, created_by: string | null }} VmRecord */
-/** @typedef {{ name: string, kind: VmKind, os: string, shape: string | null, cpus: number | null, mem: number | null, disk: number | null, created_at: number | null, created_by: string | null }} Row */
+/** @typedef {{ kind: VmKind, os: string, size: ShapeRecord | null, created_at: number | null, created_by: string | null, auto_delete_days: number | null, stopped_since: number | null }} VmRecord */
+/** @typedef {{ name: string, kind: VmKind, os: string, shape: string | null, cpus: number | null, mem: number | null, disk: number | null, created_at: number | null, created_by: string | null, auto_delete_days: number | null, stopped_since: number | null }} Row */
 
 /** @param {Row} r @returns {VmRecord} */
 const toRecord = (r) => ({ kind: r.kind, os: r.os,
 	size: r.cpus == null ? null : { shape: r.shape, cpus: r.cpus, mem: /** @type {number} */ (r.mem), disk: /** @type {number} */ (r.disk) },
-	created_at: r.created_at ?? null, created_by: r.created_by ?? null });
+	created_at: r.created_at ?? null, created_by: r.created_by ?? null,
+	auto_delete_days: r.auto_delete_days ?? null, stopped_since: r.stopped_since ?? null });
 /** shape, cpus, mem, disk as stored @param {ShapeInput | null} s @returns {[string | null, number | null, number | null, number | null]} */
 const sizeCols = (s) => (s ? [s.shape || null, Number(s.cpus), Number(s.mem), Number(s.disk)] : [null, null, null, null]);
 // A size for a VM without a row comes with the defaults for the rest.
@@ -33,7 +37,7 @@ const UPSERT_SIZE = `INSERT INTO vm_records (name, kind, os, shape, cpus, mem, d
 /** NAME's record (the defaults without one). @param {DatabaseSync} db @param {string} name @returns {VmRecord} */
 export function vmRecord(db, name) {
 	const r = /** @type {Row | undefined} */ (db.prepare("SELECT * FROM vm_records WHERE name = ?").get(name));
-	return r ? toRecord(r) : { kind: "desktop", os: DEFAULT_OS, size: null, created_at: null, created_by: null };
+	return r ? toRecord(r) : { kind: "desktop", os: DEFAULT_OS, size: null, created_at: null, created_by: null, auto_delete_days: null, stopped_since: null };
 }
 /** {NAME: record} for VMs with a row (ls). @param {DatabaseSync} db @returns {Record<string, VmRecord>} */
 export function vmRecords(db) {
@@ -48,12 +52,31 @@ export function inheritedType(db, image) {
 }
 /** A new VM's record, replacing any (ls may have recorded a size while the VM was being made).
  *  size null: none (the backend manages it). created_at defaults to now. @param {DatabaseSync} db @param {string} name
- *  @param {{ kind: VmKind, os: string, size: ShapeInput | null, created_at?: number, created_by?: string | null }} record */
-export function createVmRecord(db, name, { kind, os, size, created_at = Math.floor(Date.now() / 1000), created_by = null }) {
+ *  @param {{ kind: VmKind, os: string, size: ShapeInput | null, created_at?: number, created_by?: string | null, auto_delete_days?: number | null }} record */
+export function createVmRecord(db, name, { kind, os, size, created_at = Math.floor(Date.now() / 1000), created_by = null, auto_delete_days = null }) {
 	guestOs(os);
-	db.prepare("INSERT OR REPLACE INTO vm_records (name, kind, os, shape, cpus, mem, disk, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-		.run(name, kind, os, ...sizeCols(size), created_at, created_by);
+	db.prepare("INSERT OR REPLACE INTO vm_records (name, kind, os, shape, cpus, mem, disk, created_at, created_by, auto_delete_days) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+		.run(name, kind, os, ...sizeCols(size), created_at, created_by, auto_delete_days);
 }
+/** Turn NAME's auto-delete on (DAYS) or off (null). Its time starts over. @param {DatabaseSync} db @param {string} name @param {number | null} days */
+export function setAutoDelete(db, name, days) {
+	db.prepare(`INSERT INTO vm_records (name, kind, os, auto_delete_days) VALUES (?, 'desktop', '${DEFAULT_OS}', ?)
+		ON CONFLICT (name) DO UPDATE SET auto_delete_days = excluded.auto_delete_days, stopped_since = NULL, stopped_seen = NULL`).run(name, days);
+}
+// The reaper looks every minute. A longer gap since it last saw the VM stopped (the host was off, the reaper
+// wasn't running, the clock jumped) is time nobody could have used the VM in or that never passed: not counted.
+const MAX_GAP = 3600;
+/** The reaper sees NAME stopped at AT. @param {DatabaseSync} db @param {string} name @param {number} at */
+export function noteStopped(db, name, at) {
+	db.prepare(`UPDATE vm_records SET stopped_seen = :at, stopped_since = CASE WHEN stopped_since IS NULL OR stopped_seen IS NULL THEN :at
+		WHEN :at - stopped_seen NOT BETWEEN 0 AND ${MAX_GAP} THEN stopped_since + (:at - stopped_seen) ELSE stopped_since END WHERE name = :name`).run({ at, name });
+}
+/** NAME isn't stopped, or was just used: its auto-delete time starts over. @param {DatabaseSync} db @param {string} name */
+export function clearStopped(db, name) {
+	db.prepare("UPDATE vm_records SET stopped_since = NULL, stopped_seen = NULL WHERE name = ? AND stopped_since IS NOT NULL").run(name);
+}
+/** When a VM is due to be deleted (unix seconds), or null: kept, or not seen stopped. @param {Pick<VmRecord, "auto_delete_days" | "stopped_since">} r */
+export const autoDeleteAt = (r) => (r.auto_delete_days == null || r.stopped_since == null ? null : r.stopped_since + r.auto_delete_days * 86_400);
 /** Who is making a VM, from the controller's BOXERY_BY: no control characters, at most 100, or null.
  *  A label for people to read, not an identity: anyone who can run boxery-host can set it. @param {string | undefined} by */
 export function creator(by) {

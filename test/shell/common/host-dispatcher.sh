@@ -42,7 +42,7 @@ expect_fail "duplicate name rejected" "$H" new a1
 for n in A1 1a 'a;b' '../x' "$(printf 'a%.0s' {1..32})"; do expect_fail "invalid name '$n' rejected" "$H" new "$n"; done
 "$H" ls | grep -Eq '^a1 *running *127.0.0.1:22[0-9]* .* - +[a-z]+$' && ok "ls (LEASE column '-' for pets)" || bad "ls: $("$H" ls)"
 "$H" ls --json | jq -e --argjson now "$(date +%s)" 'length == 1 and .[0] == {name: "a1", state: "running", ssh_addr: .[0].ssh_addr, disk_size: 10, disk_used: 0.5, tunnel: null, lease: null, shape: "custom", cpus: 2, mem: 2048, desktop: true, os: "linux", guest: .[0].guest,
-	created_at: .[0].created_at, created_by: "ben@mac via claude-code[0m", last_connected_at: null} and (.[0].guest.status | IN("current", "outdated", "unknown")) and (.[0].ssh_addr | test("^127\\.0\\.0\\.1:22[0-9]+$"))
+	created_at: .[0].created_at, created_by: "ben@mac via claude-code[0m", last_connected_at: null, auto_delete: null} and (.[0].guest.status | IN("current", "outdated", "unknown")) and (.[0].ssh_addr | test("^127\\.0\\.0\\.1:22[0-9]+$"))
 	and (.[0].created_at | . > $now - 300 and . <= $now + 1)' >/dev/null && ok "ls --json (created_by from BOXERY_BY, control characters dropped; never connected: last_connected_at null)" || bad "ls --json: $("$H" ls --json)"
 [[ $("$H" ip a1) == 127.0.0.1 ]] && ok "ip" || bad ip
 expect "stop" "$H" stop a1

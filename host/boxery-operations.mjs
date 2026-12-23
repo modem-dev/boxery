@@ -33,7 +33,7 @@ export function resources(command, args) {
 	if (["new", "fork"].includes(command)) {
 		for (let i = 0; i < args.length; i++) {
 			if (["--cpus", "--mem", "--disk", "--shape"].includes(args[i]) || (command === "new" && args[i] === "--layers")) { i++; continue; }
-			if (command === "new" && args[i] === "--headless") continue;
+			if (command === "new" && ["--headless", "--auto-delete"].includes(args[i])) continue;
 			if (args[i] === "--from") {
 				const image = args[++i];
 				if (!/^[a-z][a-z0-9-]{0,30}@[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(image ?? "")) throw new Error("invalid image name");
@@ -45,7 +45,7 @@ export function resources(command, args) {
 		if (["add", "rm"].includes(args[0])) names = [assertName(args[1])];
 	} else if (command === "pin") names = [assertName(args.find((a) => !a.startsWith("-")) ?? "")];
 	else if (command === "patch") names = [assertName(args.find((a, i) => !a.startsWith("-") && args[i - 1] !== "--wait") ?? "")];
-	else if (["start", "stop", "resize", "rm", "delete", "snap", "snap-rm", "revert", "edge-set"].includes(command)) names = [assertName(args[0])];
+	else if (["start", "stop", "resize", "rm", "delete", "snap", "snap-rm", "revert", "edge-set", "auto-delete"].includes(command)) names = [assertName(args[0])];
 	return [...new Set(names)].sort();
 }
 
@@ -133,11 +133,17 @@ function finish(db, id, conf) {
 }
 /** @param {DatabaseSync} db @param {OperationRow} op @param {string} conf */
 async function recover(db, op, conf) {
-	if (actions(db, op.id).length) {
-		process.stderr.write(`==> recovering abandoned ${op.command} (${op.id})\n`);
-		if (await worker(db, op, ["__recover"], true) !== 0 || actions(db, op.id).length) throw new Error(`recovery failed for ${op.id}; journal retained`);
+	try {
+		if (actions(db, op.id).length) {
+			process.stderr.write(`==> recovering abandoned ${op.command} (${op.id})\n`);
+			if (await worker(db, op, ["__recover"], true) !== 0 || actions(db, op.id).length) throw new Error(`recovery failed for ${op.id}; journal retained`);
+		}
+		finish(db, op.id, conf);
+	} catch (e) {
+		// Abandoned again, though this process may go on (reap does): as its owner it would wait for itself.
+		db.prepare("UPDATE operations SET owner_start='abandoned' WHERE id=?").run(op.id);
+		throw e;
 	}
-	finish(db, op.id, conf);
 }
 
 // The host-wide resource: held by `boxery-host upgrade` while it replaces code and services.
@@ -224,6 +230,8 @@ export async function holdExclusive(/** @type {string} */ conf, /** @type {numbe
 					snapshot: (/** @type {string} */ file) => backup(db, file, (copy) => {
 						copy.prepare("DELETE FROM operation_locks WHERE operation_id=?").run(held);
 						copy.prepare("DELETE FROM operations WHERE id=?").run(held);
+						// Put back weeks later, it may name VMs made again since, that nobody opted in: it deletes none.
+						copy.prepare("UPDATE vm_records SET auto_delete_days = NULL, stopped_since = NULL, stopped_seen = NULL").run();
 					}),
 					/** Put the store back as FILE has it, still held by this process. */
 					restore: (/** @type {string} */ file) => restoreStore(db, file, publish),

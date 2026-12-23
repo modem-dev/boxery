@@ -114,6 +114,16 @@ test("formatVms: CONNECTED and CREATED BY when the host reports them, so an agen
 	assert.match(lines[2], /^old +shut off .* - +- +-$/);
 });
 
+test("autoDeleteText: when a VM is due; nothing for one that is kept", () => {
+	const now = 1_000_000, at = (s) => core.autoDeleteText({ days: 7, stopped_since: 1, deletes_at: now + s }, now);
+	assert.equal(core.autoDeleteText(null), "");
+	assert.equal(core.autoDeleteText(undefined), "", "a host from before auto-delete");
+	assert.equal(core.autoDeleteText({ days: 7, stopped_since: null, deletes_at: null }), "auto-delete after 7d stopped");
+	assert.deepEqual([at(90), at(7200), at(6.5 * 86_400)], ["auto-delete in 2m", "auto-delete in 2h", "auto-delete in 6d"]);
+	assert.equal(at(-1), "auto-delete due");
+	assert.match(core.formatVms([{ name: "t", state: "running", grants: [], auto_delete: { days: 2, stopped_since: null, deletes_at: null } }]), /\nt: auto-delete after 2d stopped$/);
+});
+
 test("formatVms / formatGrants render the --json shapes", () => {
 	const vms = [
 		{ name: "a1", state: "running", ssh_addr: "10.0.0.2:22", disk_size: 40, disk_used: 1.04, lease: null, shape: "large", cpus: 8, mem: 16384, desktop: false, grants: [], guest: { status: "current", reasons: [] } },

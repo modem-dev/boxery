@@ -198,6 +198,25 @@ hints() { { "$@" >/dev/null; } 2>&1 || true; }
 [[ $(hints "$A" run w1 echo "\$HOME/x") == *"to expand it in the VM: boxery run w1 bash -c"* ]] && ok "run's note without --host" || bad "run note: $(hints "$A" run w1 echo "\$HOME/x")"
 "$A" rm w1 >/dev/null 2>&1 && [[ ! -f $P/grants/w1 ]] && ! grep -q '^Host w1.boxery' "$P/ssh_config" && ok "rm clears grants + ForwardAgent" || bad "rm cleanup"
 
+# The host can delete a VM without this machine (auto-delete): a new VM of that name gets none of its grants.
+stale() { mkdir -p "$P/grants"; printf 'env\tFROM_CMD\techo stale\nssh-agent\t\t\n' >"$P/grants/$1"; }
+fwd() { grep -A1 "^Host $1.boxery" "$P/ssh_config" | grep -q 'ForwardAgent yes'; }
+"$A" new gone --agent-forward >/dev/null 2>&1; fwd gone || bad "test setup: no agent forwarding"
+"$HOSTBIN" rm gone >/dev/null 2>&1; stale gone
+out=$("$A" new gone --auto-delete 2>&1) && [[ ! -f $P/grants/gone ]] && ! fwd gone && ok "a new VM gets no grants or agent forwarding of a deleted one with its name" || bad "stale grants: $(cat "$P/grants/gone" "$P/ssh_config" 2>&1)"
+[[ $out == *"dropped the grants of an earlier VM named gone: env:FROM_CMD, ssh-agent"* ]] && ok "…and says so" || bad "no notice: $out"
+stale gone; "$A" new gone >/dev/null 2>&1 || true; [[ -f $P/grants/gone ]] && ok "a new that fails because the VM exists leaves its grants alone" || bad "a live VM lost its grants"
+rm -f "$P/grants/gone"
+stale gone2; "$A" fork gone gone2 >/dev/null 2>&1 && [[ ! -f $P/grants/gone2 ]] && ! fwd gone2 && ok "nor does a fork" || bad "fork kept stale grants"
+"$A" rm gone2 >/dev/null 2>&1
+printf 'weird\tx\t\n' >"$P/grants/gone"; printf 'weird\tx\t\n' >"$P/grants/gone3"
+"$A" new gone3 >/dev/null 2>&1 && [[ ! -f $P/grants/gone3 ]] && ok "unreadable grant files don't keep a VM from being made" || bad "new with unreadable grants: $("$A" new gone3 2>&1)"
+rm -f "$P/grants/gone"; "$A" rm gone3 >/dev/null 2>&1
+"$A" ls | grep '^gone ' | grep -q 'auto-delete after 7d stopped' && ok "new --auto-delete, shown by ls" || bad "ls: $("$A" ls | grep '^gone ')"
+"$A" auto-delete gone off >/dev/null 2>&1 && ! "$A" ls | grep '^gone ' | grep -q auto-delete && ok "auto-delete NAME off" || bad "auto-delete off"
+if "$A" auto-delete gone soon >/dev/null 2>&1; then bad "auto-delete took a bad number of days"; else ok "auto-delete checks DAYS"; fi
+"$A" rm gone >/dev/null 2>&1
+
 # --- edge (http:) grants: secret goes to the host proxy's route file, never into the VM
 "$A" new e1 >/dev/null 2>&1
 [ "$("$A" grants e1 --json)" = '[]' ] && [ "$("$A" grants e1)" = 'no grants for e1' ] && ok "grants with none → [] / no grants" || bad "grants empty: $("$A" grants e1 --json 2>&1)"

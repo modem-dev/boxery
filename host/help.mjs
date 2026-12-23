@@ -46,8 +46,8 @@ export const HOST_COMMANDS = {
 	// ------------------------------------------------ VMs
 	new: {
 		help: {
-			group: "vms", summary: "create a VM; prints NAME HOST:PORT", usage: ["new NAME [--shape S] [--cpus N] [--mem MiB] [--disk GiB] [--from IMAGE] [--headless [--layers L,…]]"],
-			flags: [...SIZE_FLAGS, ["--from IMAGE", "Boot from an image (e.g. demo@s1; keeps its desktop or not)"], ["--headless", "No desktop; boots the stock image, no build-base needed"], ["--layers L,…", "Optional image layers for a headless VM (github-runner)"]],
+			group: "vms", summary: "create a VM; prints NAME HOST:PORT", usage: ["new NAME [--shape S] [--cpus N] [--mem MiB] [--disk GiB] [--from IMAGE] [--headless [--layers L,…]] [--auto-delete]"],
+			flags: [...SIZE_FLAGS, ["--from IMAGE", "Boot from an image (e.g. demo@s1; keeps its desktop or not)"], ["--headless", "No desktop; boots the stock image, no build-base needed"], ["--layers L,…", "Optional image layers for a headless VM (github-runner)"], ["--auto-delete", "Delete it once it has been stopped for 7 days"]],
 			docs: "cli.md#lifecycle",
 		},
 	},
@@ -67,6 +67,12 @@ export const HOST_COMMANDS = {
 	stop: { help: { group: "vms", summary: "stop a VM", usage: ["stop NAME"] } },
 	rm: { help: { group: "vms", summary: "destroy a VM, its snapshots and its proxy token", usage: ["rm NAME"] } },
 	delete: { alias: "rm" },
+	"auto-delete": {
+		help: {
+			group: "vms", summary: "delete a VM once it has been stopped for DAYS (default 7); off keeps it", usage: ["auto-delete NAME [DAYS|off]"],
+			details: ["Using the VM starts the time over. A VM with snapshots is kept."], docs: "cli.md#auto-delete",
+		},
+	},
 	resize: {
 		help: { group: "vms", summary: "change a VM's size; a running VM is restarted. Disk only grows", usage: ["resize NAME [--cpus N] [--mem MiB] [--disk GiB]"], flags: SIZE_FLAGS.slice(1), docs: "cli.md#lifecycle" },
 	},
@@ -112,7 +118,7 @@ export const HOST_COMMANDS = {
 	// (controllers look for this exact line: core/profile.mjs hostLeaseJson)
 	renew: { help: { group: "pool", summary: "extend a lease", list: "renew LEASE [--ttl S] [--json]", usage: ["renew LEASE [--ttl S] [--json]"], flags: [["--ttl S", "New lease length in seconds"], JSON_FLAG], docs: "pool.md" } },
 	release: { help: { group: "pool", summary: "end a lease (the VM is reset to its clean image)", usage: ["release LEASE"], docs: "pool.md" } },
-	reap: { help: { group: "pool", summary: "release expired leases, recover abandoned operations", usage: ["reap"], docs: "lifecycle.md" } },
+	reap: { help: { group: "pool", summary: "end expired leases, recover operations, auto-delete VMs that are due", usage: ["reap"], docs: "lifecycle.md" } },
 	reconcile: { help: { group: "pool", summary: "recover abandoned operations and check inventory drift", usage: ["reconcile"], docs: "lifecycle.md" } },
 	runners: {
 		help: {

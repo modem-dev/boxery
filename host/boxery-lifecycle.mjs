@@ -6,6 +6,7 @@ import { closeSync, openSync, writeSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { sweepAutoDelete } from "./auto-delete.mjs";
 import * as leases from "./boxery-leases.mjs";
 import { copyBuildRecord } from "./build-info.mjs";
 import { reconcileAbandoned, supervise } from "./boxery-operations.mjs";
@@ -133,9 +134,13 @@ export async function runLifecycle(rt, command, args) {
 	/** @type {LeaseWorkflows} */
 	let flows;
 	const reclaim = async () => {
-		await reconcileAbandoned(rt.conf);
-		await flows.reapCandidates();
-		await reconcileDrift({ backend: rt.vms, db, conf: rt.conf, lock });
+		// One operation that can't be recovered mustn't keep other VMs' leases from ending: report it last.
+		/** @type {unknown[]} */
+		const failed = [];
+		for (const step of [() => reconcileAbandoned(rt.conf), () => flows.reapCandidates(), () => reconcileDrift({ backend: rt.vms, db, conf: rt.conf, lock })]) {
+			try { await step(); } catch (e) { failed.push(e); }
+		}
+		if (failed.length) throw failed[0];
 	};
 	flows = new LeaseWorkflows({ store, backend, journal, lock, reclaim, now, sleep, log: rt.log, hint });
 	switch (command) {
@@ -163,7 +168,8 @@ export async function runLifecycle(rt, command, args) {
 			break;
 		}
 		case "release": await flows.release(leaseOf(args[0])); break;
-		case "reap": case "reconcile": await reclaim(); break;
+		case "reap": await reclaim(); await sweepAutoDelete(rt, lock); break;
+		case "reconcile": await reclaim(); break;
 		case "reset": // takes the VM's lock itself (private entry point `__call lease_reset`)
 			await lock(nameOf(args[0]), "_lease_reset", args); break;
 		case "install-held":
