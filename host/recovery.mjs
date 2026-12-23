@@ -94,7 +94,9 @@ function tokenNames(conf) {
 	catch { return []; } // an unreadable token file is not inventory; token updates report it
 }
 
-/** Check every VM boxery knows about (backend, pool, tokens) under that VM's lifecycle lock.
+/** Check every VM boxery knows about (backend, pool, tokens). One the inventory shows is present and
+ * needs nothing; the rest are checked again under their lifecycle lock, where repair happens. A VM that
+ * disappears after this read is missing from the next run's, which repairs it.
  * @param {{ backend: Pick<Backend, "list">, db: DatabaseSync, conf: string, lock: (name: string, callback: string, argv: string[]) => Promise<unknown> }} opts */
 export async function reconcileDrift({ backend, db, conf, lock }) {
 	/** @type {{ name: string }[]} */
@@ -102,9 +104,11 @@ export async function reconcileDrift({ backend, db, conf, lock }) {
 	try { inventory = await backend.list(); }
 	catch { throw new Error("cannot read backend inventory; refusing drift repair"); }
 	const names = new Set([...inventory.map((r) => r.name), ...leases.list(db).map((r) => r.name), ...tokenNames(conf)]);
+	const present = new Set(inventory.map((r) => r.name));
 	for (const name of [...names].sort()) {
 		if (!leases.VALID_NAME.test(name)) throw new Error(`invalid name '${name}' (use [a-z][a-z0-9-]*)`);
-		await lock(name, "_reconcile_vm", [name]);
+		// A locked worker per VM is a Node process each: start one only where there may be drift to repair.
+		if (!present.has(name)) await lock(name, "_reconcile_vm", [name]);
 	}
 }
 
