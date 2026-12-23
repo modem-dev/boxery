@@ -199,9 +199,16 @@ hints() { { "$@" >/dev/null; } 2>&1 || true; }
 "$A" rm w1 >/dev/null 2>&1 && [[ ! -f $P/grants/w1 ]] && ! grep -q '^Host w1.boxery' "$P/ssh_config" && ok "rm clears grants + ForwardAgent" || bad "rm cleanup"
 
 # The host can delete a VM without this machine (auto-delete): a new VM of that name gets none of its grants.
-"$A" new gone >/dev/null 2>&1; printf 'env\tFROM_CMD\techo stale\n' >"$P/grants/gone"
-"$HOSTBIN" rm gone >/dev/null 2>&1; [[ -f $P/grants/gone ]] || bad "test setup: the grant went with the host's rm"
-"$A" new gone --auto-delete >/dev/null 2>&1 && [[ ! -f $P/grants/gone ]] && ok "a new VM doesn't inherit grants of a deleted one with its name" || bad "stale grants: $(cat "$P/grants/gone" 2>&1)"
+stale() { mkdir -p "$P/grants"; printf 'env\tFROM_CMD\techo stale\nssh-agent\t\t\n' >"$P/grants/$1"; }
+fwd() { grep -A1 "^Host $1.boxery" "$P/ssh_config" | grep -q 'ForwardAgent yes'; }
+"$A" new gone --agent-forward >/dev/null 2>&1; fwd gone || bad "test setup: no agent forwarding"
+"$HOSTBIN" rm gone >/dev/null 2>&1; stale gone
+out=$("$A" new gone --auto-delete 2>&1) && [[ ! -f $P/grants/gone ]] && ! fwd gone && ok "a new VM gets no grants or agent forwarding of a deleted one with its name" || bad "stale grants: $(cat "$P/grants/gone" "$P/ssh_config" 2>&1)"
+[[ $out == *"dropped the grants of an earlier VM named gone: env:FROM_CMD, ssh-agent"* ]] && ok "…and says so" || bad "no notice: $out"
+stale gone; "$A" new gone >/dev/null 2>&1 || true; [[ -f $P/grants/gone ]] && ok "a new that fails because the VM exists leaves its grants alone" || bad "a live VM lost its grants"
+rm -f "$P/grants/gone"
+stale gone2; "$A" fork gone gone2 >/dev/null 2>&1 && [[ ! -f $P/grants/gone2 ]] && ! fwd gone2 && ok "nor does a fork" || bad "fork kept stale grants"
+"$A" rm gone2 >/dev/null 2>&1
 "$A" ls | grep '^gone ' | grep -q 'auto-delete after 7d stopped' && ok "new --auto-delete, shown by ls" || bad "ls: $("$A" ls | grep '^gone ')"
 "$A" auto-delete gone off >/dev/null 2>&1 && ! "$A" ls | grep '^gone ' | grep -q auto-delete && ok "auto-delete NAME off" || bad "auto-delete off"
 if "$A" auto-delete gone soon >/dev/null 2>&1; then bad "auto-delete took a bad number of days"; else ok "auto-delete checks DAYS"; fi

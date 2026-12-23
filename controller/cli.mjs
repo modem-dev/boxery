@@ -439,7 +439,7 @@ export const COMMANDS = {
 	"auto-delete": {
 		help: {
 			group: "vms", summary: "delete a VM once it has been stopped for DAYS (default 7)", usage: ["auto-delete NAME [DAYS|off]"],
-			details: ["VMs are kept unless you turn this on, here or with new --auto-delete. Starting the VM starts the time over, and off keeps it. A VM with snapshots is kept until they are removed. boxery ls shows when a VM is due."],
+			details: ["VMs are kept unless you turn this on, here or with new --auto-delete. Using the VM starts the time over, and off keeps it. A VM with snapshots is kept. boxery ls shows when a VM is due."],
 			examples: [["Delete demo after a week stopped", "boxery auto-delete demo"], ["After two days", "boxery auto-delete demo 2"], ["Keep it after all", "boxery auto-delete demo off"]],
 			seeAlso: ["stop", "rm", "new"], docs: "cli.md#auto-delete",
 		},

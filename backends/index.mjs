@@ -21,7 +21,7 @@ const no = (note) => ({ status: "unsupported", requires: [], note });
 /** @param {string[]} [requires] @returns {Record<string, Capability>} */
 const capabilities = (requires = []) => ({
 	desktop: yes(requires), headless: yes(), diskSnapshots: yes(requires, "Disk only; not a memory checkpoint"),
-	fork: yes(requires), restore: yes(requires), resize: yes([], "Disk only grows; running VMs may restart"),
+	fork: yes(requires), restore: yes(requires), resize: yes([], "Disk only grows; running VMs may restart"), autoDelete: yes([], "Opt-in: VMs stopped for a set number of days"),
 	pools: yes(requires), leases: yes(requires), guestSudo: yes(), grants: yes(),
 });
 const LIMA_CAPTURE = "a running VM is stopped and started again to capture it (~10 s on vz), so its processes, tmux sessions and jobs end";
@@ -74,6 +74,7 @@ export const BACKENDS = {
 			desktop: no("OpenShell has no desktop or browser; create with --headless"),
 			diskSnapshots: no("OpenShell does not support disk snapshots or images"),
 			fork: no("OpenShell does not support forks"), restore: no("OpenShell does not support disk restore or --from"),
+			autoDelete: no("OpenShell hosts run no reaper to delete VMs"),
 			resize: no("OpenShell resize and disk sizing are driver-managed and unsupported by Boxery"),
 			pools: no("OpenShell pools are unsupported: gateway SSH access is not fenced by guest authorized_keys"),
 			leases: no("OpenShell leases are unsupported: gateway SSH access is not fenced by guest authorized_keys"),

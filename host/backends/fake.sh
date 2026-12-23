@@ -79,8 +79,10 @@ backend_resize() { # NAME CPUS MEM DISK (empty = unchanged)
 	[[ $was != running ]] || { echo x >>"$FAKE/$1/restarts"; fake_daemon; }
 	[[ -z ${BOXERY_FAKE_FAIL_RESIZE:-} ]] || die "fake backend: injected resize failure"
 }
-backend_rm() { backend_exists "$1" || die "no such vm: $1"; rm -rf "${FAKE:?}/$1"; fake_checkpoint rm "$1"; }
-backend_cleanup_new() { rm -rf "${FAKE:?}/$1"; }
+# BOXERY_FAKE_FAIL_RM=NAME: the hypervisor refuses to remove NAME (recovery too).
+fake_rm_fails() { [[ ${BOXERY_FAKE_FAIL_RM:-} != "$1" ]] || die "fake backend: injected removal failure"; }
+backend_rm() { backend_exists "$1" || die "no such vm: $1"; fake_rm_fails "$1"; rm -rf "${FAKE:?}/$1"; fake_checkpoint rm "$1"; }
+backend_cleanup_new() { fake_rm_fails "$1"; rm -rf "${FAKE:?}/$1"; }
 backend_cleanup_image() { rm -rf "${FAKE:?}/.images/$1" "$FAKE/.images/$1.part" "$FAKE/.images/$1.created"; }
 backend_recover_capture() { backend_cleanup_image "$2"; }
 

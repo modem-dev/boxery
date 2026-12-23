@@ -137,7 +137,7 @@ const SCHEMA_V2 = `
 // missing are added: a store whose version was reset (or that a newer release once opened) may have them.
 const V3_COLUMNS = [["created_at", "INTEGER"], ["created_by", "TEXT"]];
 // v4: auto-delete (auto-delete.mjs). NULL: keep the VM, as for every VM made before v4.
-const V4_COLUMNS = [["auto_delete_days", "INTEGER"], ["stopped_since", "INTEGER"]];
+const V4_COLUMNS = [["auto_delete_days", "INTEGER"], ["stopped_since", "INTEGER"], ["stopped_seen", "INTEGER"]];
 /** @param {DatabaseSync} db @param {string[][]} columns */
 function addColumns(db, columns) {
 	const have = /** @type {{ name: string }[]} */ (db.prepare("PRAGMA table_info(vm_records)").all()).map((c) => c.name);

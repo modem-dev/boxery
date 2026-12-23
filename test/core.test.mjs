@@ -120,7 +120,7 @@ test("autoDeleteText: when a VM is due; nothing for one that is kept", () => {
 	assert.equal(core.autoDeleteText(undefined), "", "a host from before auto-delete");
 	assert.equal(core.autoDeleteText({ days: 7, stopped_since: null, deletes_at: null }), "auto-delete after 7d stopped");
 	assert.deepEqual([at(90), at(7200), at(6.5 * 86_400)], ["auto-delete in 2m", "auto-delete in 2h", "auto-delete in 6d"]);
-	assert.match(at(-1), /^auto-delete due \(waits while it has snapshots\)$/);
+	assert.equal(at(-1), "auto-delete due");
 	assert.match(core.formatVms([{ name: "t", state: "running", grants: [], auto_delete: { days: 2, stopped_since: null, deletes_at: null } }]), /\nt: auto-delete after 2d stopped$/);
 });
 

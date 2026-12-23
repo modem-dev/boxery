@@ -4,7 +4,7 @@
 // what lives on this machine in step: shared ssh connections (closed when a VM restarts or goes),
 // ssh_config, grants (pushed again when a restart drops them) and the grants a removed VM had.
 // Approval of grants (new --grant, fork --grants) belongs to the front-ends; these take approved specs.
-import { rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import path from "node:path";
 import { VALID_NAME, assertImage, assertName, assertSnap, currentHost } from "./boxery-core.mjs";
 import { addGrants, listGrants, reapplyPushed } from "./grant-operations.mjs";
@@ -53,13 +53,30 @@ function sizeArgs({ shape, cpus, mem, disk }) {
 	return out;
 }
 
-/** Drop this machine's grants for NAME. Also when NAME has just been made: the host can delete a VM without
- *  this machine (auto-delete, another controller's rm), and a new VM must not get what was approved for an
- *  earlier one of its name. @param {string} name */
+/** Drop this machine's grants for NAME. @param {string} name */
 function forgetGrants(name) {
 	const grants = path.join(currentHost().dir, "grants");
 	rmSync(path.join(grants, name), { force: true });
 	rmSync(path.join(grants, `.${name}.edge`), { force: true });
+}
+
+/** Before making VMs NAMES: drop the grants kept here for earlier VMs of those names. The host can delete a VM
+ *  without this machine (auto-delete, another controller's rm), and a new one must not get what was approved
+ *  for it. Before, not after: grants given while the VM is being made are its own. A VM that exists keeps
+ *  its grants (the host will refuse to make it again). @param {string[]} names @param {LifecycleOpts} opts */
+async function forgetStaleGrants(names, opts) {
+	const dir = path.join(currentHost().dir, "grants");
+	const kept = names.filter((n) => existsSync(path.join(dir, n)) || existsSync(path.join(dir, `.${n}.edge`)));
+	if (!kept.length) return; // the usual case costs no host call
+	const exists = new Set((await listVms({}, { signal: opts.signal, stderr: "pipe" })).map((v) => v.name));
+	const stale = kept.filter((n) => !exists.has(n));
+	if (!stale.length) return;
+	for (const n of stale) {
+		const had = listGrants(n).map(grantLabel).join(", ");
+		forgetGrants(n);
+		if (had) opts.log?.(`boxery: dropped the grants of an earlier VM named ${n}: ${had}`);
+	}
+	await writeSshConfig(); // (it forwards the ssh agent to VMs granted it)
 }
 
 /**
@@ -71,8 +88,8 @@ export async function newVm(name, { from, headless, layers, autoDelete, grants =
 	assertName(name);
 	if (from != null) assertImage(from);
 	if (layers != null && !/^[a-z0-9,-]+$/.test(layers)) throw new Error(`invalid layer list: ${layers}`);
+	await forgetStaleGrants([name], opts);
 	const out = await host(["new", name, ...(headless ? ["--headless"] : []), ...(layers != null ? ["--layers", layers] : []), ...sizeArgs(size), ...(from ? ["--from", from] : []), ...(autoDelete ? ["--auto-delete"] : [])], opts);
-	forgetGrants(name);
 	if (grants.length) sayer(opts)?.(await addGrants(name, grants, { interactiveCommands: opts.stdin === "inherit" }));
 	return out;
 }
@@ -87,9 +104,10 @@ export async function forkVm(src, dsts, { grants = [], ...size } = {}, opts = {}
 	assertName(src);
 	if (!dsts.length) throw new Error("fork needs at least one destination");
 	dsts.forEach(assertName);
+	await forgetStaleGrants(dsts, opts);
 	/** @type {unknown} */
 	let failure, out = "";
-	try { out = await host(["fork", src, ...dsts, ...sizeArgs(size)], opts); dsts.forEach(forgetGrants); } catch (e) { failure = e; }
+	try { out = await host(["fork", src, ...dsts, ...sizeArgs(size)], opts); } catch (e) { failure = e; }
 	if (grants.length) for (const d of dsts) {
 		try { sayer(opts)?.(await addGrants(d, grants, { interactiveCommands: opts.stdin === "inherit" })); }
 		catch { opts.log?.(`boxery: could not apply grants to ${d}`); }

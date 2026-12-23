@@ -102,9 +102,9 @@ boxery auto-delete demo 2                    # an existing VM, after 2 days
 boxery auto-delete demo off                  # keep it after all
 ```
 
-Only time spent stopped counts, so a running VM is never deleted. Starting it starts the time over. `boxery ls` shows when each VM is due.
+Only time spent stopped counts, so a running VM is never deleted. Using it (start, resize, snapshot, fork, …) starts the time over, and time while the host is off doesn't count. `boxery ls` shows when each VM is due.
 
-Deleting a VM removes its whole disk, including git work you haven't pushed. A VM with snapshots is kept until you remove them. Forks and pool VMs don't get auto-delete.
+Deleting a VM removes its whole disk, including git work you haven't pushed. A VM with snapshots is kept; its time starts over when you remove one. Forks don't get auto-delete, and adding a VM to the pool turns it off. OpenShell doesn't support it.
 
 ### Snapshots and forks
 

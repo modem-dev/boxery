@@ -6,7 +6,8 @@
 // - created_at, created_by: when it was made (unix seconds) and by whom (the controller's BOXERY_BY:
 //   user@machine, "via CLIENT" for an agent). null for VMs made before they were recorded.
 // - auto_delete_days: remove the VM once it has been stopped this long (auto-delete.mjs); null = keep it.
-//   stopped_since: when the reaper first saw it stopped (unix seconds), null while it isn't.
+//   stopped_since: since when it counts as stopped (unix seconds), null while it isn't; stopped_seen: when
+//   the reaper last saw it so.
 // When a VM was last connected to isn't a row: `connect` (host/backend.sh, no Node) writes $CONF/last-connected/NAME
 // on every new ssh connection, and lastConnected reads that file's mtime.
 // A VM made from an image or a fork gets its source VM's kind and OS (an image VM@LABEL is a disk of VM).
@@ -60,15 +61,19 @@ export function createVmRecord(db, name, { kind, os, size, created_at = Math.flo
 /** Turn NAME's auto-delete on (DAYS) or off (null). Its time starts over. @param {DatabaseSync} db @param {string} name @param {number | null} days */
 export function setAutoDelete(db, name, days) {
 	db.prepare(`INSERT INTO vm_records (name, kind, os, auto_delete_days) VALUES (?, 'desktop', '${DEFAULT_OS}', ?)
-		ON CONFLICT (name) DO UPDATE SET auto_delete_days = excluded.auto_delete_days, stopped_since = NULL`).run(name, days);
+		ON CONFLICT (name) DO UPDATE SET auto_delete_days = excluded.auto_delete_days, stopped_since = NULL, stopped_seen = NULL`).run(name, days);
 }
-/** NAME was seen stopped at AT, unless that is already noted. @param {DatabaseSync} db @param {string} name @param {number} at */
+// The reaper looks every minute. A longer gap since it last saw the VM stopped (the host was off, the reaper
+// wasn't running, the clock jumped) is time nobody could have used the VM in or that never passed: not counted.
+const MAX_GAP = 3600;
+/** The reaper sees NAME stopped at AT. @param {DatabaseSync} db @param {string} name @param {number} at */
 export function noteStopped(db, name, at) {
-	db.prepare("UPDATE vm_records SET stopped_since = ? WHERE name = ? AND stopped_since IS NULL").run(at, name);
+	db.prepare(`UPDATE vm_records SET stopped_seen = :at, stopped_since = CASE WHEN stopped_since IS NULL OR stopped_seen IS NULL THEN :at
+		WHEN :at - stopped_seen NOT BETWEEN 0 AND ${MAX_GAP} THEN stopped_since + (:at - stopped_seen) ELSE stopped_since END WHERE name = :name`).run({ at, name });
 }
-/** NAME isn't stopped (any more). @param {DatabaseSync} db @param {string} name */
+/** NAME isn't stopped, or was just used: its auto-delete time starts over. @param {DatabaseSync} db @param {string} name */
 export function clearStopped(db, name) {
-	db.prepare("UPDATE vm_records SET stopped_since = NULL WHERE name = ? AND stopped_since IS NOT NULL").run(name);
+	db.prepare("UPDATE vm_records SET stopped_since = NULL, stopped_seen = NULL WHERE name = ? AND stopped_since IS NOT NULL").run(name);
 }
 /** When a VM is due to be deleted (unix seconds), or null: kept, or not seen stopped. @param {Pick<VmRecord, "auto_delete_days" | "stopped_since">} r */
 export const autoDeleteAt = (r) => (r.auto_delete_days == null || r.stopped_since == null ? null : r.stopped_since + r.auto_delete_days * 86_400);

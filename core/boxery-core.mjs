@@ -1189,13 +1189,12 @@ export function ago(at, now = Date.now() / 1000) {
 	return s < 60 ? "just now" : `${s < 3600 ? `${Math.floor(s / 60)}m` : s < 172_800 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86_400)}d`} ago`;
 }
 
-/** What ls says about a VM's auto-delete, "" for a VM that is kept. A VM past its time is one the host keeps
- *  because it has snapshots (or is about to delete). @param {AutoDelete | null | undefined} a @param {number} [now] */
+/** What ls says about a VM's auto-delete, "" for a VM that is kept. @param {AutoDelete | null | undefined} a @param {number} [now] */
 export function autoDeleteText(a, now = Date.now() / 1000) {
 	if (!a) return "";
 	if (a.deletes_at == null) return `auto-delete after ${a.days}d stopped`;
 	const s = a.deletes_at - now;
-	if (s <= 0) return "auto-delete due (waits while it has snapshots)";
+	if (s <= 0) return "auto-delete due";
 	return `auto-delete in ${s < 3600 ? `${Math.ceil(s / 60)}m` : s < 172_800 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86_400)}d`}`;
 }
 
@@ -1341,6 +1340,9 @@ export async function manage(a, opts = {}) {
 		for (const [k, v] of Object.entries({ cpus, mem, disk })) if (v != null && (!Number.isSafeInteger(v) || v < 1)) throw new Error(`${k} must be a positive integer`);
 		return { shape: shape == null || shape === "" ? null : assertShape(shape), cpus, mem, disk };
 	};
+	// Each works with one action. Ignored elsewhere, {action:"auto-delete", autoDelete:false} would turn it on.
+	if (autoDelete != null && action !== "new") throw new Error("autoDelete is for new; for an existing VM use action:'auto-delete' with days (0 keeps the VM)");
+	if (days != null && action !== "auto-delete") throw new Error("days is for action:'auto-delete'; new with autoDelete:true uses 7 days");
 	const run = progressRun(opts);
 	switch (action) {
 		case "fork": {

@@ -36,6 +36,11 @@ export async function replayIntents(rt) {
 				deleteVmRecord(db, name); rt.deleteToken(name); rt.clearEdge(name); deleteHostKey(rt.conf, name);
 				deleteBuildRecord(rt.conf, name);
 				break;
+			// Nobody asked for this removal now, and the VM may have been used or kept since: if it still exists,
+			// leave it. The reaper decides again from scratch.
+			case "auto-delete":
+				if (await rt.vms.exists(name)) { rt.log(`${name}: auto-delete didn't finish; the VM is still there`); break; }
+			// falls through
 			case "remove":
 				await rt.vms.call("backend_cleanup_new", [name]);
 				await cleanupVmImages(rt, name); // rm can have crashed between deleting the VM and its images

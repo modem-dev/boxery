@@ -53,7 +53,7 @@ Throwaway VMs and leases are given back as soon as they stop being current: when
 | `vm_browser` | Playwright code against Chrome on the desktop over CDP. Watch it live with `/vm desktop`. |
 | `vm_grant` | Ask you for a [grant](grants.md#agents-can-ask) in a confirm dialog |
 | `vm_lease` | Pool leases: `acquire` · `renew` · `release` · `list`. Renewed while pi runs, released when the session ends. See [Pool leases](mcp.md#pool-leases). |
-| `vm_manage` | Create and change VMs: `new` · `fork` · `rm` · `start` · `stop` · `resize` · `snap` · `revert` · `use` · `build-base`, plus [host](hosts.md#mcp-tools) actions. `new` and `fork` take a [shape](shapes.md) |
+| `vm_manage` | Create and change VMs: `new` · `fork` · `rm` · `start` · `stop` · `auto-delete` · `resize` · `snap` · `revert` · `use` · `build-base`, plus [host](hosts.md#mcp-tools) actions. `new` and `fork` take a [shape](shapes.md) |
 | `vm_info` | Read-only lookups: `list` · `shapes` · `grants` · `snaps` · `images` · `version` · `hosts` |
 
 Every tool takes an optional `vm` (default: the current one), so one agent can work across several VMs at once.

@@ -24,7 +24,7 @@ import { backends, capabilities, checkOperation } from "./capabilities.mjs";
 import { addKey, buildBase, init, profiles } from "./setup.mjs";
 import { fail, hint, jsonArray, log, print, readFd, table, validName } from "./util.mjs";
 import { HOST_COMMANDS, hostCommandHelp, hostHelp, hostResolve, hostUnknown, hostUsage } from "./help.mjs";
-import { addVmSize, autoDeleteAt, lastConnected, vmRecords } from "./vm-records.mjs";
+import { addVmSize, autoDeleteAt, clearStopped, lastConnected, vmRecords } from "./vm-records.mjs";
 import { fork, newVm, resize, rm, start, stop } from "./vms.mjs";
 /** @import { LeaseListEntry } from "./boxery-leases.mjs" */
 /** @import { Runtime } from "./runtime.mjs" */
@@ -222,6 +222,7 @@ async function main(argv) {
 		if (command === "__dispatch") {
 			const [cmd, ...rest] = args;
 			if (!Object.hasOwn(MUTATING, cmd)) fail(`not a lifecycle command: ${cmd}`);
+			for (const name of resources(cmd, rest)) clearStopped(rt.db(), name); // in use: its auto-delete time starts over
 			return await MUTATING[cmd](rt, rest);
 		}
 		if (command === "__call") {

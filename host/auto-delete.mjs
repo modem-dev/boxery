@@ -1,13 +1,14 @@
 // Auto-delete: a VM whose owner opted in (new --auto-delete, or the auto-delete command) is removed once it
 // has been stopped for that many days. Never a running VM, a pool VM, or one with snapshots.
 // The reaper (boxery-host reap, every minute) runs sweepAutoDelete: it notes when it first sees such a VM
-// stopped, forgets that when it sees it in any other state, and removes it when the time is up. The removal
-// checks everything again under the VM's lifecycle lock, so a `start` that got there first wins.
+// stopped, forgets that when it sees it in any other state, and removes it when the time is up. Any command
+// that changes or copies the VM starts the time over too (host/cli.mjs, __dispatch). The removal checks
+// everything again under the VM's lifecycle lock, so a command that got there first wins.
 import { now } from "./boxery-leases.mjs";
 import { hostUsage } from "./help.mjs";
 import { fail, hint, log, validName } from "./util.mjs";
 import { autoDeleteAt, clearStopped, noteStopped, setAutoDelete, vmRecord, vmRecords } from "./vm-records.mjs";
-import { AUTO_DELETE_DAYS, rm, stoppedAs } from "./vms.mjs";
+import { AUTO_DELETE_DAYS, removeVm, stoppedAs } from "./vms.mjs";
 /** @import { Runtime } from "./runtime.mjs" */
 
 const MAX_DAYS = 365;
@@ -33,35 +34,39 @@ export async function autoDelete(rt, [name, value = String(AUTO_DELETE_DAYS), ..
  *  @param {Runtime} rt @param {(name: string, callback: string, argv: string[]) => Promise<unknown>} lock */
 export async function sweepAutoDelete(rt, lock) {
 	const db = rt.db();
-	const opted = Object.entries(vmRecords(db)).filter(([, r]) => r.auto_delete_days != null);
+	const opted = Object.entries(vmRecords(db)).flatMap(([name, r]) => (r.auto_delete_days != null ? [name] : []));
 	if (!opted.length) return; // the usual case costs no backend call
 	const states = new Map((await rt.vms.list()).map((v) => [v.name, v.state]));
 	/** @type {string[]} */
 	const due = [];
-	for (const [name, r] of opted) {
+	for (const name of opted) {
 		const state = states.get(name);
 		if (state === undefined) continue; // gone from the backend: drift repair's
-		if (!stoppedAs(rt, state) || rt.poolRow(name)) clearStopped(db, name);
-		else if (r.stopped_since == null) noteStopped(db, name, now());
-		else if (/** @type {number} */ (autoDeleteAt(r)) <= now()) due.push(name);
+		if (!stoppedAs(rt, state) || rt.poolRow(name)) { clearStopped(db, name); continue; }
+		noteStopped(db, name, now());
+		if (isDue(rt, name)) due.push(name);
 	}
 	if (!due.length) return;
 	const images = await rt.vms.images();
 	for (const name of due) {
-		if (images.some((i) => i.image.startsWith(`${name}@`))) continue; // kept while it has snapshots (ls says so)
+		if (hasImages(images, name)) continue; // kept while it has snapshots
+		// In use by another operation: that starts its time over, and waiting for it would hold up the reaper.
+		if (db.prepare("SELECT 1 FROM operation_locks WHERE resource IN (?, '*')").get(name)) continue;
 		try { await lock(name, "_auto_delete", [name]); }
-		catch (e) { log(`auto-delete of ${name} failed: ${/** @type {Error} */ (e).message}; trying again on the next run`); }
+		catch (e) { log(`auto-delete of ${name} failed: ${/** @type {Error} */ (e).message}; the next run looks again`); }
 	}
 }
+/** @param {Runtime} rt @param {string} name */
+const isDue = (rt, name) => { const at = autoDeleteAt(vmRecord(rt.db(), name)); return at != null && at <= now(); };
+/** @param {{ image: string }[]} images @param {string} name */
+const hasImages = (images, name) => images.some((i) => i.image.startsWith(`${name}@`));
 
 /** Held-lock callback: remove NAME if it is still due. @param {Runtime} rt @param {string} name */
 export async function autoDeleteHeld(rt, name) {
 	rt.requireLock(name);
-	const r = vmRecord(rt.db(), name), at = autoDeleteAt(r);
-	if (at == null || at > now() || rt.poolRow(name)) return;
+	if (!isDue(rt, name) || rt.poolRow(name)) return;
 	const vm = (await rt.vms.list()).find((v) => v.name === name);
-	if (!vm || !stoppedAs(rt, vm.state)) return;
-	if ((await rt.vms.images()).some((i) => i.image.startsWith(`${name}@`))) return;
-	log(`${name} has been stopped for ${r.auto_delete_days} day(s): deleting it (auto-delete)`);
-	await rm(rt, [name]);
+	if (!vm || !stoppedAs(rt, vm.state) || hasImages(await rt.vms.images(), name)) return;
+	log(`${name} has been stopped for ${vmRecord(rt.db(), name).auto_delete_days} day(s): deleting it (auto-delete)`);
+	await removeVm(rt, name, "auto-delete");
 }

@@ -25,7 +25,7 @@ Platforms refer to the machine running **boxery-host**, not your laptop. A Mac c
 | lima | stable | linux/x64, linux/arm64, darwin/x64, darwin/arm64 | darwin/arm64 / vz | host: vz, qemu | None |
 | cloud-hypervisor | experimental | linux/x64, linux/arm64 | linux/arm64 / kvm | host: kvm | resize: unsupported |
 | exe | stable | linux/x64, linux/arm64, darwin/x64, darwin/arm64 | darwin/arm64 / exe.dev, linux/arm64 / exe.dev | remote: exe.dev | None |
-| openshell | experimental | linux/x64, linux/arm64, darwin/x64, darwin/arm64 | linux/x64 / docker | gateway (local or remote): gateway, docker, podman, microvm, kubernetes | desktop: unsupported; diskSnapshots: unsupported; fork: unsupported; restore: unsupported; resize: unsupported; pools: unsupported; leases: unsupported; guestSudo: unsupported; grants: unsupported |
+| openshell | experimental | linux/x64, linux/arm64, darwin/x64, darwin/arm64 | linux/x64 / docker | gateway (local or remote): gateway, docker, podman, microvm, kubernetes | desktop: unsupported; diskSnapshots: unsupported; fork: unsupported; restore: unsupported; autoDelete: unsupported; resize: unsupported; pools: unsupported; leases: unsupported; guestSudo: unsupported; grants: unsupported |
 | boat | experimental | linux/x64, linux/arm64, darwin/x64, darwin/arm64 | Not recorded | remote: boat.dev | desktop: conditional (Paid boat.dev saved-snapshot access); headless: unsupported; diskSnapshots: conditional (Paid boat.dev saved-snapshot access); fork: conditional (Paid boat.dev saved-snapshot access); restore: conditional (Paid boat.dev saved-snapshot access); pools: conditional (Paid boat.dev saved-snapshot access); leases: conditional (Paid boat.dev saved-snapshot access) |
 <!-- backend-metadata:end -->
 
@@ -38,7 +38,7 @@ For live-test coverage per backend, see the [backend implementation notes](../ho
 - `id`, `stability`, `supported` host OS/architecture pairs and `tested` host/runtime tuples.
 - `runtime`: local/remote location, default, options, and optional per-runtime platform restrictions.
 - `requirements`: ID, tool/device/manual kind, actionable description, `setup` flag, and optional host platform condition.
-- `capabilities`: desktop and headless creation, diskSnapshots, fork, restore, resize,
+- `capabilities`: desktop and headless creation, diskSnapshots, fork, restore, resize, autoDelete,
   pools, leases, guestSudo and grants. Each has a supported/conditional/unsupported
   `status`, prerequisite IDs in `requires`, and a `note` for limitations.
 

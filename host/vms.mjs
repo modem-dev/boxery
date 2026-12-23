@@ -9,7 +9,7 @@ import { deleteHostKey } from "./hostkeys.mjs";
 import { issueToken, writeSeed } from "./seed.mjs";
 import { shapeSize } from "./shapes.mjs";
 import { fail, hint, log, print, sleep, stamp, validImage, validName, validNum } from "./util.mjs";
-import { clearStopped, createVmRecord, creator, deleteLastConnected, deleteVmRecord, inheritedType, setVmSize, vmRecord } from "./vm-records.mjs";
+import { createVmRecord, creator, deleteLastConnected, deleteVmRecord, inheritedType, setVmSize, vmRecord } from "./vm-records.mjs";
 import { hostUsage } from "./help.mjs";
 /** @import { BuildRecord } from "./build-info.mjs" */
 /** @import { GuestEndpoint } from "./guest.mjs" */
@@ -283,7 +283,12 @@ export async function rm(rt, [name]) {
 	validName(name);
 	if (rt.poolRow(name)) fail(`${name} is a pool VM; run: ${hint(`pool rm ${name}`)} (after its lease ends)`);
 	if (!await rt.vms.exists(name)) fail(`no such vm: ${name}`);
-	const action = rt.intent("remove", name);
+	await removeVm(rt, name, "remove");
+}
+/** Remove NAME, checked by the caller, journaled as KIND: a "remove" that dies halfway is finished whatever
+ *  happened since; an "auto-delete" only if the VM is gone (recovery.mjs). @param {Runtime} rt @param {string} name @param {"remove" | "auto-delete"} kind */
+export async function removeVm(rt, name, kind) {
+	const action = rt.intent(kind, name);
 	await rt.vms.call("backend_rm", [name]);
 	deleteVmRecord(rt.db(), name); deleteBuildRecord(rt.conf, name, true); deleteLastConnected(rt.conf, name);
 	// Forks and image readers hold this source's lock until all copies are independent.
@@ -310,7 +315,6 @@ export async function start(rt, [name]) {
 	validName(name);
 	// Checked here, not left to the backend: `limactl start` of an unknown instance creates one (#209).
 	if (!await rt.vms.exists(name)) fail(`no such vm: ${name}`);
-	clearStopped(rt.db(), name); // someone wants it: its auto-delete time starts over
 	// Agents retry, so a VM that already runs is success, the same on every backend (#214); it still has to
 	// answer ssh. One whose tunnel isn't up goes to the backend: its start brings the tunnel back.
 	const vm = await inventoryEntry(rt, name);

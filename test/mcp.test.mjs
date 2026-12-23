@@ -310,6 +310,9 @@ describe("stdio", () => {
 		assert.match(await out({ action: "auto-delete", vm: "fakevm", days: 0 }), /stub host auto-delete fakevm off$/m);
 		await err({ action: "auto-delete", vm: "fakevm", days: -1 }, /days must be a whole number/);
 		await err({ action: "auto-delete" }, /needs `vm`/);
+		await err({ action: "auto-delete", vm: "fakevm", autoDelete: false }, /autoDelete is for new/);
+		await err({ action: "fork", vm: "fakevm", to: "f1", autoDelete: true }, /autoDelete is for new/);
+		await err({ action: "new", vm: "tmp", autoDelete: true, days: 2 }, /days is for action:'auto-delete'/);
 		assert.match(await out({ action: "resize", vm: "fakevm", cpus: 8, disk: 80 }), /stub host resize fakevm --cpus 8 --disk 80$/m);
 		await err({ action: "resize", vm: "fakevm" }, /resize needs/);
 		await err({ action: "resize", vm: "fakevm", mem: "8192; touch /tmp/pwned" }, /mem must be a positive integer/);

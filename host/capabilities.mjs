@@ -83,7 +83,7 @@ export function backends(_rt, args) {
 export function checkOperation(backend, command, args) {
 	if (backend === "fake" || !declared(backend)) return;
 	const metadata = backendMetadata(backend);
-	const feature = command === "new" ? (args.includes("--headless") ? "headless" : "desktop")
+	const feature = command === "auto-delete" || (command === "new" && args.includes("--auto-delete")) ? "autoDelete" : command === "new" ? (args.includes("--headless") ? "headless" : "desktop")
 		: ({ snap: "diskSnapshots", "snap-rm": "diskSnapshots", fork: "fork", revert: "restore", resize: "resize", acquire: "leases", "build-base": "desktop" })[command]
 		?? (command === "pool" && args[0] === "add" ? "pools" : null);
 	if (!feature) return;

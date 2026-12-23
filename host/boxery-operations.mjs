@@ -224,6 +224,8 @@ export async function holdExclusive(/** @type {string} */ conf, /** @type {numbe
 					snapshot: (/** @type {string} */ file) => backup(db, file, (copy) => {
 						copy.prepare("DELETE FROM operation_locks WHERE operation_id=?").run(held);
 						copy.prepare("DELETE FROM operations WHERE id=?").run(held);
+						// Put back weeks later, it may name VMs made again since, that nobody opted in: it deletes none.
+						copy.prepare("UPDATE vm_records SET auto_delete_days = NULL, stopped_since = NULL, stopped_seen = NULL").run();
 					}),
 					/** Put the store back as FILE has it, still held by this process. */
 					restore: (/** @type {string} */ file) => restoreStore(db, file, publish),

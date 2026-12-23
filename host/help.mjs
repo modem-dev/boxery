@@ -70,7 +70,7 @@ export const HOST_COMMANDS = {
 	"auto-delete": {
 		help: {
 			group: "vms", summary: "delete a VM once it has been stopped for DAYS (default 7); off keeps it", usage: ["auto-delete NAME [DAYS|off]"],
-			details: ["Starting the VM starts the time over. A VM with snapshots is kept until they are removed."], docs: "cli.md#auto-delete",
+			details: ["Using the VM starts the time over. A VM with snapshots is kept."], docs: "cli.md#auto-delete",
 		},
 	},
 	resize: {

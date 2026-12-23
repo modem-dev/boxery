@@ -237,7 +237,7 @@ Agents can see version skew (`vm_info {action:"version"}`), but only you can upg
 <details>
 <summary>Rolling back by hand</summary>
 
-The pre-upgrade copy stays until the next upgrade. If the new version breaks in a way the checks missed, do this for each profile, with no boxery command running:
+The pre-upgrade copy stays until the next upgrade. It has [auto-delete](cli.md#auto-delete) off for every VM, so an old copy can't delete anything; turn it on again after going back. If the new version breaks in a way the checks missed, do this for each profile, with no boxery command running:
 
 ```bash
 systemctl --user stop boxery-proxy boxery-reaper.timer    # macOS: launchctl bootout gui/$(id -u)/dev.boxery-proxy (and dev.boxery-reaper)
