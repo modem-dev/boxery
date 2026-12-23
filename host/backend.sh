@@ -104,7 +104,8 @@ f="$ROOT/host/backends/$BACKEND.sh"
 CONTRACT=" backend_check backend_init backend_proxy_services backend_proxy_bind guest_proxy_upstream backend_build_base
 	backend_has_base backend_exists backend_new backend_list backend_ssh_endpoint backend_wait_endpoint backend_start backend_stop
 	backend_rm backend_size backend_resize backend_capture backend_images backend_image_rm backend_reimage backend_cleanup_new
-	backend_cleanup_image backend_recover_capture backend_endpoint_problem backend_host_key backend_platform_host_key backend_connect "
+	backend_cleanup_image backend_recover_capture backend_endpoint_problem backend_host_key backend_platform_host_key backend_connect
+	backend_autostart "
 case ${1:-} in
 __layer_files) layer_files ;;
 __functions)

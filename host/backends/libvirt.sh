@@ -178,16 +178,34 @@ backend_init() {
 		virsh pool-build "$POOL" >/dev/null; virsh pool-start "$POOL" >/dev/null; virsh pool-autostart "$POOL" >/dev/null
 	fi
 	if isolated; then isolation_define; fi
-	local d n=0 i=0
+	local d n=0 i=0 off=""
 	while read -r d; do
+		autostart_off_if_stopped "$d" && off+=" ${d#"$PREFIX"}"
 		ensure_discard "$d" && n=$((n + 1))
 		ensure_isolation "$d" && i=$((i + 1))
 	done < <(virsh list --all --name | awk -v p="$PREFIX" 'index($0,p) == 1')
+	[[ -z $off ]] || log "stopped VMs that will now stay off after a host reboot:$off"
 	((n == 0)) || log "$n VM(s) will pass discards to the host from their next cold start (stop + start, revert or lease reset)"
 	if ((i > 0)); then
 		if isolated; then log "$i VM(s) get guest network isolation from their next cold start (stop + start, revert or lease reset); until then they are on the open NAT network"
 		else log "$i VM(s) lose guest network isolation from their next cold start (BOXERY_NET_ISOLATION=off)"; fi
 	fi
+}
+
+# After a host reboot libvirt boots the domains marked autostart. The mark follows what the user last asked
+# for: on once a VM is started, off once it is stopped. Failing to set it doesn't fail the start or stop.
+autostart() { # DOM on|off
+	local off=(); [[ $2 == on ]] || off=(--disable)
+	virsh autostart "$1" ${off[@]+"${off[@]}"} >/dev/null 2>&1 || log "warning: could not turn autostart $2 for $1 (virsh autostart)"
+}
+backend_autostart() { autostart "$(dom "$1")" "$2"; }
+# VMs stopped before boxery cleared the mark still have it. Returns 1 when nothing changed. init holds no VM
+# locks, so a start may come between the look and the change: look again, and put the mark back.
+autostart_off_if_stopped() { # DOM
+	[[ $(virsh domstate "$1" 2>/dev/null | head -1) == "shut off" ]] || return 1
+	[[ $(virsh dominfo "$1" 2>/dev/null | awk '/^Autostart:/ { print $2 }') == enable* ]] || return 1
+	virsh autostart "$1" --disable >/dev/null 2>&1 || return 1
+	[[ $(virsh domstate "$1" 2>/dev/null | head -1) == "shut off" ]] || { autostart "$1" on; return 1; }
 }
 
 # Disks pass the guest's discards (online discard, fstrim) to the host, so space freed in the guest is
@@ -355,7 +373,7 @@ backend_new() { # NAME CPUS MEM_MIB DISK_GIB USERDATA_FILE [SOURCE: VM@LABEL ima
 		--channel unix,target.type=virtio,target.name=org.qemu.guest_agent.0 \
 		--metadata "description=boxery $name" \
 		--import --noautoconsole >/dev/null
-	virsh autostart "$d" >/dev/null 2>&1 || true
+	autostart "$d" on
 	[[ -z $from || $from == stock ]] || pull_to_base "$name" "$(root_vol "$backing")"
 	wait_ip "$name" >/dev/null
 }
@@ -403,9 +421,14 @@ backend_start() {
 	local d; d=$(dom "$1")
 	ensure_discard "$d" || true
 	isolation_ensure_filter; ensure_isolation "$d" || true
-	virsh start "$d" >/dev/null
+	virsh start "$d" >/dev/null || return
+	autostart "$d" on
 }
-backend_stop() { virsh shutdown "$(dom "$1")" >/dev/null; }
+backend_stop() {
+	local d; d=$(dom "$1")
+	virsh shutdown "$d" >/dev/null || return
+	autostart "$d" off
+}
 backend_size() {
 	local d; d=$(dom "$1")
 	printf '%s %s %s\n' "$(virsh vcpucount "$d" --config --maximum)" \
@@ -434,6 +457,7 @@ backend_resize() { # NAME CPUS MEM_MIB DISK_GIB (empty = unchanged)
 	if [[ $st == running ]]; then
 		isolation_ensure_filter; ensure_isolation "$d" || true
 		virsh start "$d" >/dev/null || die "could not start $name again after resizing it"
+		autostart "$d" on # an init during the resize saw it stopped
 	fi
 	((rc == 0)) || die "resizing $name failed partway; check: virsh dominfo $d"
 }
@@ -530,5 +554,6 @@ backend_reimage() { # NAME IMAGE   (keeps the domain: MAC, seed, vsock CID; ends
 	ensure_discard "$d" || true
 	isolation_ensure_filter; ensure_isolation "$d" || true
 	virsh start "$d" >/dev/null || die "could not start $name"
+	autostart "$d" on
 	pull_to_base "$name" "$(root_vol "$(vol "$img")")"
 }

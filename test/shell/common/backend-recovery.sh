@@ -28,6 +28,7 @@ log() { :; }
 			esac ;;
 		destroy) mock_state='shut off' ;;
 		start) mock_state=running ;;
+		autostart) return 0 ;;
 		dumpxml) return 1 ;;   # reimage's discard/isolation updates: nothing to update
 		nwfilter-dumpxml) echo "<filter name='$2'/>" ;;
 		*) die "unexpected virsh command: $*" ;;
@@ -54,6 +55,7 @@ log() { :; }
 	abort_fails=0 mock_job=0 image=1 disk=0
 	backend_reimage vm vm@clean
 	[[ $disk == 1 && $mock_state == running ]] || die "reimage could not retry after old disk deletion"
+	grep -qx 'autostart boxery-vm' "$tmp/virsh.log" || die "a reimaged VM runs, so it must start with the host"
 )
 (
 	# limactl is a shell function here, which sandbox-exec can't run (host-lima-backend.sh covers confinement)
