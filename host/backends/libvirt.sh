@@ -178,13 +178,13 @@ backend_init() {
 		virsh pool-build "$POOL" >/dev/null; virsh pool-start "$POOL" >/dev/null; virsh pool-autostart "$POOL" >/dev/null
 	fi
 	if isolated; then isolation_define; fi
-	local d n=0 i=0 a=0
+	local d n=0 i=0 off=""
 	while read -r d; do
-		autostart_off_if_stopped "$d" && a=$((a + 1))
+		autostart_off_if_stopped "$d" && off+=" ${d#"$PREFIX"}"
 		ensure_discard "$d" && n=$((n + 1))
 		ensure_isolation "$d" && i=$((i + 1))
 	done < <(virsh list --all --name | awk -v p="$PREFIX" 'index($0,p) == 1')
-	((a == 0)) || log "$a stopped VM(s) will stay off after a host reboot"
+	[[ -z $off ]] || log "stopped VMs that will now stay off after a host reboot:$off"
 	((n == 0)) || log "$n VM(s) will pass discards to the host from their next cold start (stop + start, revert or lease reset)"
 	if ((i > 0)); then
 		if isolated; then log "$i VM(s) get guest network isolation from their next cold start (stop + start, revert or lease reset); until then they are on the open NAT network"
@@ -198,11 +198,14 @@ autostart() { # DOM on|off
 	local off=(); [[ $2 == on ]] || off=(--disable)
 	virsh autostart "$1" ${off[@]+"${off[@]}"} >/dev/null 2>&1 || log "warning: could not turn autostart $2 for $1 (virsh autostart)"
 }
-# VMs stopped before boxery cleared the mark still have it. Returns 1 when nothing changed.
+backend_autostart() { autostart "$(dom "$1")" "$2"; }
+# VMs stopped before boxery cleared the mark still have it. Returns 1 when nothing changed. init holds no VM
+# locks, so a start may come between the look and the change: look again, and put the mark back.
 autostart_off_if_stopped() { # DOM
 	[[ $(virsh domstate "$1" 2>/dev/null | head -1) == "shut off" ]] || return 1
 	[[ $(virsh dominfo "$1" 2>/dev/null | awk '/^Autostart:/ { print $2 }') == enable* ]] || return 1
-	virsh autostart "$1" --disable >/dev/null 2>&1
+	virsh autostart "$1" --disable >/dev/null 2>&1 || return 1
+	[[ $(virsh domstate "$1" 2>/dev/null | head -1) == "shut off" ]] || { autostart "$1" on; return 1; }
 }
 
 # Disks pass the guest's discards (online discard, fstrim) to the host, so space freed in the guest is
