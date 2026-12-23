@@ -69,7 +69,7 @@ boxery-host reconcile
 boxery-host reap
 ```
 
-A conflicting mutation first recovers abandoned operations on its resources. `reconcile`/`reap` additionally recover abandoned operations elsewhere, then reap expired/stale leases and check inventory drift under each VM's lock.
+A conflicting mutation first recovers abandoned operations on its resources. `reconcile`/`reap` additionally recover abandoned operations elsewhere, then reap expired/stale leases and check inventory drift. Drift reads the whole backend inventory once per run. A VM it lists needs nothing; one that only the lease table or the token file names is checked again under its lock, where it is repaired. A VM that disappears after the first read is repaired by the next run.
 
 Missing pool VMs become BROKEN and their token/edge access is revoked. Tokens/edge routes for missing pets are removed too. Unfamiliar VMs and unjournaled images are preserved: a reconciler must not guess that user data is garbage. Failed recovery is reported on stderr and retried on a later invocation; do not delete journal rows to bypass it without repairing the underlying backend state.
 
