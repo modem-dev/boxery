@@ -186,15 +186,15 @@ Bug reports and PRs are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 npm run lint && npm test && npm run test:shell
 ```
 
-## Sponsor
+## Made by Modem
 
-Sponsored by [Modem](https://modem.dev?utm_source=github&utm_medium=oss&utm_campaign=oss_boxery&utm_content=readme_footer).
+We build Boxery at [Modem](https://modem.ai?utm_source=github&utm_medium=oss&utm_campaign=oss_boxery&utm_content=readme_footer), where we also make a tool that gives software teams and their coding agents the customer context behind each bug and feature request.
 
-<a href="https://modem.dev?utm_source=github&utm_medium=oss&utm_campaign=oss_boxery&utm_content=readme_footer">
+<a href="https://modem.ai?utm_source=github&utm_medium=oss&utm_campaign=oss_boxery&utm_content=readme_footer">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://modem.dev/images/logo/svg/modem-combined-white.svg">
-    <source media="(prefers-color-scheme: light)" srcset="https://modem.dev/images/logo/svg/modem-combined-black.svg">
-    <img src="https://modem.dev/images/logo/svg/modem-combined-black.svg" alt="Modem" width="220">
+    <source media="(prefers-color-scheme: dark)" srcset="https://modem.ai/images/logo/svg/modem-combined-white.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://modem.ai/images/logo/svg/modem-combined-black.svg">
+    <img src="https://modem.ai/images/logo/svg/modem-combined-black.svg" alt="Modem" width="220">
   </picture>
 </a>
 
