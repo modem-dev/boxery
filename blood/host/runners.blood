@@ -116,7 +116,7 @@ priv fn lease_vm(rt: Rt, w: Work, only: Vec<str>) -> Option<Slot> needs { boxery
 priv fn every(w: Work) -> u64 { (w.config.ttl * 1000 / 3).to_u64() }
 /// Release LEASE, saying so when it fails.
 priv fn release_vm(rt: Rt, w: Work, vm: str, lease: str, more: str) needs { boxery.Sys } {
-	let why: str = try { let (code, _, last) = own(rt, ["release", lease.clone()], "", 0)?; if code == 0 { return }; if last.len > 0 { last } else { "release exited $code" } } catch { boxery.Fail { msg, .. } => msg.clone() }
+	let why: str = try { let (code, _, last) = own(rt, ["release", lease.clone()], "", -1)?; if code == 0 { return }; if last.len > 0 { last } else { "release exited $code" } } catch { boxery.Fail { msg, .. } => msg.clone() }
 	say(w, "$vm: release failed$more: $why")
 }
 /// Renew S's lease when a third of its TTL has passed; S.lost once it can't be renewed before it expires.

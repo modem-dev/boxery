@@ -1,0 +1,55 @@
+/// What test/upgrade.test.mjs checks in the Node host by importing it.
+namespace boxery.host
+
+priv fn unit(conf: str) -> str {
+	"[Unit]\nDescription=boxery LLM proxy\n[Service]\nEnvironment=BOXERY_PROXY_PORT=8089\nEnvironment=BOXERY_PROXY_BIND=127.0.0.1\n${if conf.len > 0 { "Environment=BOXERY_CONF=$conf\n" } else { "" }}ExecStart=/opt/node/bin/node /srv/boxery/proxy/boxery-proxy.mjs\nRestart=always\n"
+}
+
+test "parse_service reads systemd proxy and reaper units" {
+	let .Some(p) = parse_service(unit("/home/u/.config/boxery-lima")) else { assert false; return }
+	assert p.is_proxy
+	assert p.root == "/srv/boxery"
+	assert p.conf == "/home/u/.config/boxery-lima"
+	assert p.node == "/opt/node/bin/node"
+	let .Some(r) = parse_service("[Service]\nType=oneshot\nEnvironment=BOXERY_CONF=/c BOXERY_BACKEND=lima PATH=/opt/node/bin:/home/u/.local/bin:/usr/bin\nExecStart=/srv/boxery/host/boxery-host reap\n") else { assert false; return }
+	assert !r.is_proxy
+	assert r.root == "/srv/boxery"
+	assert r.conf == "/c"
+	assert r.path == "/opt/node/bin:/home/u/.local/bin:/usr/bin"
+	// Older units have no BOXERY_CONF: the default profile.
+	let .Some(old) = parse_service(unit("")) else { assert false; return }
+	assert old.conf == ""
+	assert parse_service("[Service]\nExecStart=/usr/bin/socat VSOCK-LISTEN:8088,fork TCP:127.0.0.1:8088\n") is .None
+	assert parse_service("[Service]\nExecStart=/usr/bin/something-else\n") is .None
+}
+
+test "parse_service reads launchd plists" {
+	let .Some(p) = parse_service("<?xml version=\"1.0\"?>\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>dev.boxery-proxy</string>\n<key>ProgramArguments</key><array><string>/opt/homebrew/bin/node</string><string>/opt/homebrew/lib/node_modules/boxery-vm/proxy/boxery-proxy.mjs</string></array>\n<key>EnvironmentVariables</key><dict><key>BOXERY_PROXY_PORT</key><string>8088</string><key>BOXERY_CONF</key><string>/Users/u/.config/boxery</string></dict>\n</dict></plist>") else { assert false; return }
+	assert p.is_proxy
+	assert p.root == "/opt/homebrew/lib/node_modules/boxery-vm"
+	assert p.conf == "/Users/u/.config/boxery"
+	assert p.node == "/opt/homebrew/bin/node"
+}
+
+test "newer compares release versions numerically" {
+	assert newer("0.10.0", "0.9.9")
+	assert !newer("0.7.0", "0.7.0")
+	assert !newer("0.7.0", "0.7.1")
+	assert newer("1.0.0", "0.99.0")
+}
+
+test "refs that git or npm would read as options are refused" {
+	assert is_ref("v0.8.0", true)
+	assert is_ref("feature/x", true)
+	assert !is_ref("feature/x", false)
+	assert !is_ref("--upload-pack=x", true)
+	assert !is_ref("", true)
+}
+
+test "the upgrade's own settings never leak into init" {
+	assert is_persisted("BOXERY_CONF")
+	assert is_persisted("BOXERY_LIMA_CPUS")
+	assert is_persisted("LIMA_HOME")
+	assert !is_persisted("BOXERY_FAKE_DIR")
+	assert !is_persisted("PATH")
+}
