@@ -1,0 +1,155 @@
+/// Who a request comes from and what it may use: the token, grant and credential files under $CONF, read on
+/// every request so that grants and revocations count from the next one.
+namespace boxery.proxy
+
+/// An authenticated VM: its name, its pool lease ("" for a pet), and how the log names it.
+pub struct Who { vm: str, lease: str, tag: str }
+
+pub struct Settings {
+	conf: str, pi_auth: str, port: u16, bind: str, env: Map<str, str>,
+	/// Request body bytes; concurrent requests per VM; wall time per request; the edge's body bytes.
+	max_body: u64, per_vm: u64, max_ms: u64, edge_max_body: u64,
+}
+priv fn number(env: Map<str, str>, k: str, usual: u64) -> u64 { (try std.text.parse_u64(boxery.env_get(env, k))).ok() ?? usual }
+priv fn or(v: str, usual: str) -> str { if v.len > 0 { v.clone() } else { usual.clone() } }
+
+pub fn settings() -> Settings needs { boxery.Sys } {
+	let env = boxery.env_vars()
+	let home = boxery.env_get(env, "HOME")
+	let conf = or(boxery.env_get(env, "BOXERY_CONF"), "$home/.config/boxery")
+	let port = number(env, "BOXERY_PROXY_PORT", 8088)
+	let bind = or(boxery.env_get(env, "BOXERY_PROXY_BIND"), "127.0.0.1")
+	for line in boxery.lines(text_of("$conf/proxy.env")) {
+		let at = line.find("=") ?? continue
+		let k: str = line[0..at].trim()
+		let ok = k.len > 0
+		for i in 0..k.len { let c = k.byte(i); if !((c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95) { ok = false } }
+		if !ok || boxery.env_get(env, k).len > 0 { continue }
+		let v: str = line[at + 1..line.len].trim()
+		if v.starts_with("\"") || v.starts_with("'") { v = v[1..v.len].clone() }
+		if v.ends_with("\"") || v.ends_with("'") { v = v[0..v.len - 1].clone() }
+		env.insert(k, v)
+	}
+	Settings {
+		conf, pi_auth: or(boxery.env_get(env, "BOXERY_PI_AUTH"), "$home/.pi/agent/auth.json"), port: port.to_u16(), bind,
+		max_body: number(env, "BOXERY_PROXY_MAX_BODY", 33554432), per_vm: number(env, "BOXERY_PROXY_MAX_CONCURRENT", 8), max_ms: number(env, "BOXERY_PROXY_MAX_MS", 1800000),
+		edge_max_body: number(env, "BOXERY_PROXY_EDGE_MAX_BODY", 1073741824), env,
+	}
+}
+priv fn json_file(path: str) -> std.json.Value needs { boxery.Sys } { boxery.js.parse(text_of(path)) ?? .Null }
+/// A file's text; "" when it can't be read.
+priv fn text_of(path: str) -> str needs { boxery.Sys } { boxery.or_empty((try boxery.fs.read_opt(path)).ok() ?? Option<str>.None) }
+priv fn at(v: std.json.Value, k: str) -> std.json.Value { if v.get_view(k) is .Some(x) { x.to_owned() } else { .Null } }
+
+/// "name:secret" against tokens.json, whose entry is a pet's "secret", or {secret, lease} for a pool VM: that
+/// token lives exactly as long as the lease.
+pub fn vm_for(s: Settings, cred: str) -> Option<Who> needs { boxery.Sys } {
+	let i = cred.find(":") ?? return .None
+	let (name, secret): (str, str) = (cred[0..i].clone(), cred[i + 1..cred.len].clone())
+	if name.len == 0 || secret.len == 0 { return .None }
+	let entry = at(json_file("${s.conf}/tokens.json"), name)
+	let want = entry.as_str() ?? boxery.js.str_of(entry, "secret")
+	// Digests, so neither the length nor the content leaks through timing.
+	if want.len == 0 || !std.crypto.ct_eq(std.crypto.sha256(secret), std.crypto.sha256(want)) { return .None }
+	let lease = boxery.js.str_of(entry, "lease")
+	.Some(Who { vm: name.clone(), lease: lease.clone(), tag: if lease.len > 0 { "$name/$lease" } else { name } })
+}
+/// The VM whose token H carries: "Authorization: Bearer <token>" or "x-api-key: <token>". <token> is
+/// "name:secret" or a JWT-shaped string whose payload carries {"boxery":"name:secret"} (the Codex client
+/// derives the account id from a JWT, so it gets a fake one).
+pub fn authenticate(s: Settings, h: Head) -> Option<Who> needs { boxery.Sys } {
+	let raw = header(h.headers, "x-api-key")
+	let authz = header(h.headers, "authorization")
+	if std.text.ascii_lower_str(authz).starts_with("bearer ") { raw = authz[7..authz.len].trim() }
+	let parts: Vec<str> = [p.clone() for p in std.text.split(raw, ".")]
+	if parts.len() == 3 { return vm_for(s, boxery.js.str_of(jwt_payload(parts[1]) ?? return .None, "boxery")) }
+	vm_for(s, raw)
+}
+priv fn jwt_payload(part: str) -> Option<std.json.Value> {
+	let plain: str = part.replace("-", "+").replace("_", "/").replace("=", "")
+	while plain.len % 4 != 0 { plain.push("=") }
+	(try boxery.js.parse(boxery.utf8(boxery.unb64(plain) ?? return .None))).ok()
+}
+
+/// VM's grants, if they were set for this token's lease (a pool VM's file carries the lease id): its http
+/// routes and llm grants end with the lease.
+priv fn grants(s: Settings, who: Who) -> std.json.Value needs { boxery.Sys } {
+	let j = json_file("${s.conf}/edge/${who.vm}.json")
+	let lease = at(j, "lease")
+	let same = if lease.is_null() { who.lease.len == 0 } else { lease.as_str() is .Some(l) && l == who.lease && l.len > 0 }
+	if same { j } else { .Null }
+}
+pub fn edge_routes(s: Settings, who: Who) -> std.json.Value needs { boxery.Sys } { let h = at(grants(s, who), "hosts"); if h is .Object { .. } { h } else { .Null } }
+/// No file, or no llm list, grants nothing.
+pub fn llm_granted(s: Settings, who: Who, provider: str) -> bool needs { boxery.Sys } { boxery.js.str_list(at(grants(s, who), "llm")).any({ x => x == provider }) }
+
+/// Host credentials for an LLM route, as headers to set, and its base URL.
+pub fn route_auth(s: Settings, route: str) -> Vec<(str, str)> needs { boxery.Sys } fails { boxery.Fail } {
+	if route == "chatgpt" { let (access, account) = codex(s)?; return [("authorization", "Bearer $access"), ("chatgpt-account-id", account)] }
+	if route == "ollama" { return Vec.new() }
+	let name = if route == "openai" { "OPENAI_API_KEY" } else { "ANTHROPIC_API_KEY" }
+	let key = boxery.env_get(s.env, name)
+	if key.len == 0 { fail boxery.err("$name not set in proxy.env") }
+	if route == "anthropic" { return [("x-api-key", key)] }
+	let out: Vec<(str, str)> = [("authorization", "Bearer $key")]
+	let (org, project) = (boxery.env_get(s.env, "OPENAI_ORG_ID"), boxery.env_get(s.env, "OPENAI_PROJECT_ID"))
+	if org.len > 0 { out.push(("openai-organization", org)) }
+	if project.len > 0 { out.push(("openai-project", project)) }
+	out
+}
+pub fn route_base(s: Settings, route: str) -> str {
+	match route {
+		"chatgpt" => "https://chatgpt.com", "anthropic" => "https://api.anthropic.com",
+		"openai" => or(boxery.env_get(s.env, "BOXERY_OPENAI_URL"), "https://api.openai.com"), // override for tests
+		"ollama" => or(boxery.env_get(s.env, "OLLAMA_URL"), "http://127.0.0.1:11434"),
+		_ => "",
+	}
+}
+/// pi's openai-codex access token and account id (shared with the host pi's auth.json), refreshed when about
+/// to expire. The refresh holds up other requests for its second or so; it happens every few days.
+priv fn codex(s: Settings) -> (str, str) needs { boxery.Sys } fails { boxery.Fail } {
+	let c = at(json_file(s.pi_auth), "openai-codex")
+	let access = boxery.js.str_of(c, "access")
+	if access.len == 0 { fail boxery.err("no openai-codex credentials in ${s.pi_auth} (run `pi` then /login on the host)") }
+	if (boxery.js.int_of(c, "expires") ?? 0) - boxery.now_ms() > 300000 { return (access, boxery.js.str_of(c, "accountId")) }
+	let form = "grant_type=refresh_token&refresh_token=${form_escape(boxery.js.str_of(c, "refresh"))}&client_id=app_EMoamEEZ73f0CkXaXp7hrann"
+	let d = boxery.proc.run(.{ argv: ["curl", "-q", "-K", "-"], env: curl_env(s), stdin: boxery.proc.In.Text { text: "silent\nshow-error\nmax-time = 20\nnoproxy = \"*\"\nwrite-out = \"\\n%{http_code}\"\nurl = \"https://auth.openai.com/oauth/token\"\ndata = ${quote(form)}\n" }, stderr: boxery.proc.Out.Capture }) ?? fail boxery.err("codex refresh failed: curl is not installed")
+	let text: str = boxery.utf8(d.stdout).trim()
+	let cut = text.rfind("\n") ?? 0
+	if d.code != 0 { fail boxery.err("codex refresh failed: ${boxery.utf8(d.stderr).trim()}") }
+	if !text.ends_with("\n200") { fail boxery.err("codex refresh failed: ${text[cut..text.len].trim()} ${text[0..cut]}") }
+	let j = boxery.js.parse(text[0..cut])?
+	let fresh_access = boxery.js.str_of(j, "access_token")
+	if fresh_access.len == 0 { fail boxery.err("codex refresh failed: no access token in the reply") }
+	let claim: std.json.Value = if jwt_payload(boxery.before(boxery.after(fresh_access, "."), ".")) is .Some(p) { at(p, "https://api.openai.com/auth") } else { .Null }
+	let account = or(boxery.js.str_of(claim, "chatgpt_account_id"), boxery.js.str_of(c, "accountId"))
+	let entry = with(c, [("access", boxery.js.s(fresh_access)), ("refresh", at(j, "refresh_token")), ("expires", boxery.js.n(boxery.now_ms() + (boxery.js.int_of(j, "expires_in") ?? 0) * 1000)), ("accountId", boxery.js.s(account))])
+	let all = with(json_file(s.pi_auth), [("openai-codex", entry)])
+	let tmp = "${s.pi_auth}.boxery.tmp"
+	boxery.fs.remove(tmp)?
+	boxery.fs.write(tmp, boxery.js.pretty(all, 0), 384)?
+	boxery.fs.rename(tmp, s.pi_auth)?
+	log("refreshed codex token")
+	(fresh_access, account)
+}
+/// Object V with FIELDS set.
+priv fn with(v: std.json.Value, fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+	let out: Vec<(str, std.json.Value)> = []
+	if v is .Object { keys, values } { for i in 0..keys.len() { if !fields.any({ f => f.0 == keys[i] }) { out.push((keys[i].clone(), values[i].clone())) } } }
+	for (k, x) in fields { out.push((k.clone(), x.clone())) }
+	boxery.js.obj(out)
+}
+priv fn form_escape(s: str) -> str {
+	let out: str = ""
+	for i in 0..s.len { let c = s.byte(i); if std.text.is_ascii_alnum(c) || c == 45 || c == 46 || c == 95 || c == 42 { out.push(std.text.from_utf8_lossy([c])) } else { out.push(percent(c)) } }
+	out
+}
+/// A value in a curl config file.
+pub fn quote(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+/// What curl's environment holds: never the provider keys from proxy.env.
+pub fn curl_env(s: Settings) -> Vec<str> {
+	let out: Vec<str> = []
+	for k in ["PATH", "HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE"] { let v = boxery.env_get(s.env, k); if v.len > 0 { out.push("$k=$v") } }
+	out
+}
+pub fn log(m: str) needs { boxery.Sys } { let _ = boxery.write_out("${boxery.iso(boxery.now_ms())} $m\n") }

@@ -1,11 +1,16 @@
 /// What boxery's code may reach: every service a command uses, wired once in main.
 namespace boxery
 
+/// The descriptors the proxy waits on at once.
+@derive(Copy) @repr(C) pub struct boxery.PollSet { items: [std.os.PollFd; 1024] }
+
 /// The C calls std has no binding for.
 pub extern service boxery.CSys {
 	fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
 	/// (std's process service binds the other file actions.)
 	fn actions_close(mut actions: std.sys.SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclose";
+	/// (std's batch holds 16 descriptors.)
+	fn poll_set(mut fds: boxery.PollSet, nfds: std.ffi.CNfds, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
 	fn isatty(fd: i32) -> i32 = "isatty";
 	fn getuid() -> u32 = "getuid";
 	fn getpid() -> i32 = "getpid";

@@ -1,4 +1,4 @@
-/// One program, several front ends: the first argument says which (`host`, later `cli`, `mcp`, `proxy`).
+/// One program, several front ends: the first argument says which (`host`, `proxy`, later `cli`, `mcp`).
 namespace boxery.host
 
 pub const DEFAULT_OS: str = "linux"
@@ -9,7 +9,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdi
 		let part = field(argv, 0)
 		let args = rest(argv, 1)
 		if part == "host" { return (run(args) & 255).to_u8() }
-		boxery.eprint("usage: boxery host COMMAND\n")
+		if part == "proxy" { return boxery.proxy.serve() }
+		boxery.eprint("usage: boxery host COMMAND | proxy\n")
 		2
 	}
 }

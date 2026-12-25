@@ -1,0 +1,464 @@
+/// boxery's credential proxy: VMs hold only a per-VM token; real credentials stay on the host.
+///
+///   /chatgpt/*   -> https://chatgpt.com/*          (ChatGPT/Codex OAuth from ~/.pi/agent/auth.json)
+///   /openai/*    -> https://api.openai.com/*       (OPENAI_API_KEY)
+///   /anthropic/* -> https://api.anthropic.com/*    (ANTHROPIC_API_KEY)
+///   /ollama/*    -> http://127.0.0.1:11434/*       (no auth)
+///   /edge/<token>/<host>/* -> https://<host>/*     (headers granted to this VM: `boxery grant VM http:HOST`)
+///
+/// LLM routes are deny-by-default: a VM may use a provider only while it holds an `llm:PROVIDER` grant, listed
+/// in $CONF/edge/NAME.json.
+///
+/// One thread, one poll loop, a small state machine per connection. Each upstream request is a `curl` process:
+/// it brings the system's TLS and certificate store, which hold the real credentials' last mile, instead of
+/// Blood's own unaudited TLS. curl gets its configuration on fd 3, never in its arguments, writes the
+/// response's headers to fd 4 and its body to stdout.
+namespace boxery.proxy
+
+/// Bytes waiting to go somewhere.
+priv struct Queue { data: Vec<u8> = Vec.new(), at: u64 = 0 }
+priv fn size(q: Queue) -> u64 { q.data.len() - q.at }
+priv fn put(mut q: Queue, bytes: [u8]) { q.data.push_bytes(bytes) }
+priv fn skip(mut q: Queue, n: u64) {
+	q.at = q.at + n
+	if q.at == q.data.len() { q.data.clear(); q.at = 0 }
+	else if q.at > 262144 { let rest: Vec<u8> = []; rest.push_bytes(q.data.view_of()[q.at..q.data.len()]); q.data = rest; q.at = 0 }
+}
+/// Hold no more than this in either direction; past it, stop reading the side that is ahead.
+priv const HIGH: u64 = 262144
+priv const MAX_HEAD: u64 = 65536
+/// Close a connection that has no request under way after this long.
+priv const IDLE_MS: u64 = 65000
+
+/// reading: a request's head; busy: curl is on it; replied: the answer is queued, the rest of the body is skipped.
+@derive(Copy, Eq) priv enum State { Reading, Busy, Replied, Closed }
+priv struct Conn {
+	fd: i32, state: State = State.Reading, input: Queue = Queue {}, output: Queue = Queue {}, eof: bool = false, deadline: u64 = 0,
+	keep: bool = true, minor: i64 = 1, body: Body = Body {}, max_body: u64 = 0,
+	pid: i32 = -1, to: i32 = -1, from: i32 = -1, heads: i32 = -1, errors: i32 = -1,
+	send: Queue = Queue {}, head: str = "", answered: bool = false, chunked: bool = false, bare: bool = false,
+	vm: str = "", tag: str = "", what: str = "", started: u64 = 0, status: str = "",
+	/// An edge request's lease, token as sent, host, path and Host header, for rewriting redirects.
+	lease: str = "", token: str = "", host: str = "", path: str = "", authority: str = "",
+}
+
+priv fn hop(k: str) -> bool { match k { "host" | "connection" | "keep-alive" | "transfer-encoding" | "upgrade" | "proxy-connection" | "te" | "trailer" | "content-length" | "expect" => true, _ => false } }
+/// Guest headers that never reach a provider: credentials (the route sets its own), and OpenAI's billing
+/// headers, which pick the organization/project a multi-org key charges. Only the host chooses those.
+priv fn guest_only(k: str) -> bool { match k { "x-api-key" | "authorization" | "chatgpt-account-id" | "openai-organization" | "openai-project" => true, _ => false } }
+priv fn edge_only(k: str) -> bool { match k { "authorization" | "proxy-authorization" | "cookie" | "x-api-key" => true, _ => false } }
+
+/// Queue a whole answer; the connection then skips what is left of the request's body.
+priv fn answer(mut c: Conn, status: str, more: str, text: str) {
+	put(mut c.output, "HTTP/1.1 $status\r\n${more}content-length: ${text.len}\r\nconnection: ${if c.keep { "keep-alive" } else { "close" }}\r\n\r\n${if c.bare { "" } else { text }}")
+	c.answered = true
+	c.state = .Replied
+	c.deadline = boxery.mono_ms() + (if c.keep { 30000 } else { 2000 }) // how long a body nobody wants may take
+}
+priv fn error(mut c: Conn, status: str, msg: str) { answer(mut c, status, "content-type: application/json\r\n", "${boxery.js.obj([("error", boxery.js.s(msg))]).encode()}\n") }
+
+/// Stop C's upstream request, if any, and reap it.
+priv fn hang_up(mut c: Conn) needs { boxery.Sys } {
+	if c.pid > 0 { let _ = boxery.proc.kill(c.pid, 9); let _ = boxery.proc.wait(c.pid, false) }
+	release(mut c)
+}
+priv fn release(mut c: Conn) needs { boxery.Sys } {
+	for fd in [c.to, c.from, c.heads, c.errors] { boxery.proc.close_raw(fd) }
+	c.pid = -1; c.to = -1; c.from = -1; c.heads = -1; c.errors = -1
+	c.send = Queue {}
+}
+priv fn close(mut c: Conn) needs { boxery.Sys } { hang_up(mut c); boxery.proc.close_raw(c.fd); c.state = .Closed }
+priv fn took(c: Conn) -> str { "${boxery.mono_ms() - c.started}ms" }
+/// C's request failed: say why with a 502, or, once part of an answer went out, by cutting the connection.
+priv fn give_up(mut c: Conn, why: str) needs { boxery.Sys } {
+	log(if why == "client disconnected" { "${c.tag} closed-by-client ${c.what} ${took(c)} " } else { "${c.tag} ERROR ${c.what} ${took(c)} $why" })
+	hang_up(mut c)
+	if c.answered || why == "client disconnected" { return close(mut c) }
+	error(mut c, "502 Bad Gateway", why)
+}
+
+/// Start curl for C's request: METHOD URL with HEADERS.
+priv fn fetch(s: Settings, mut c: Conn, method: str, url: str, headers: Vec<(str, str)>) needs { boxery.Sys } fails { boxery.Fail } {
+	let sends = method != "GET" && method != "HEAD"
+	let conf: str = "silent\nshow-error\nno-buffer\ngloboff\npath-as-is\nhttp1.1\nnoproxy = \"*\"\nconnect-timeout = 30\ndump-header = \"/dev/fd/4\"\nurl = ${quote(url)}\n"
+	if method == "HEAD" { conf.push("head\noutput = \"/dev/null\"\n") } else { conf.push("request = ${quote(method)}\n") }
+	if sends { conf.push("upload-file = \"-\"\n") }
+	// curl's own defaults, unless the guest sent these.
+	for k in ["user-agent", "accept", "expect"] { if !headers.any({ h => h.0 == k }) { conf.push("header = \"$k:\"\n") } }
+	for (k, v) in headers { conf.push("header = ${quote(if v.len > 0 { "$k: $v" } else { "$k;" })}\n") }
+	let (r, w) = boxery.proc.pipe() ?? fail boxery.err("out of file descriptors")
+	defer { boxery.proc.close_raw(r); boxery.proc.close_raw(w) }
+	let (hr, hw) = boxery.proc.pipe() ?? fail boxery.err("out of file descriptors")
+	defer boxery.proc.close_raw(hw)
+	c.heads = hr
+	let (br, bw) = boxery.proc.pipe() ?? fail boxery.err("out of file descriptors")
+	defer boxery.proc.close_raw(br)
+	c.to = bw
+	let child = boxery.proc.start(.{ argv: ["curl", "-q", "-K", "/dev/fd/3"], env: curl_env(s), stdin: boxery.proc.In.Raw { fd: br }, stderr: boxery.proc.Out.Capture, fd3: r, fd4: hw }) ?? fail boxery.err("curl is not installed on the host")
+	c.pid = child.pid
+	c.from = child.stdout
+	c.errors = child.stderr
+	boxery.write_fd(w, conf)
+	let _ = std.os.Libc.fcntl(bw, 4, if std.os.linux() { 2048 } else { 4 }) ?? 0 // non-blocking
+	if !sends { boxery.proc.close_raw(c.to); c.to = -1 }
+	c.state = .Busy
+	c.answered = false
+	c.head = ""
+	c.deadline = c.started + s.max_ms
+}
+
+/// A request's head is in: answer it, or start its upstream request. BUSY: how many each VM has under way.
+priv fn handle(s: Settings, mut c: Conn, text: str, busy: [str]) needs { boxery.Sys } {
+	c.started = boxery.mono_ms()
+	c.answered = false
+	c.keep = false
+	c.bare = false
+	let parsed = try { let h = parse_head(text)?; let b = body_of(h)?; (h, b) }
+	let h = if parsed is .Ok((head, body)) { c.body = body.clone(); head.clone() } else { return answer(mut c, "400 Bad Request", "", "") }
+	c.minor = h.minor
+	c.bare = h.method == "HEAD"
+	let connection = std.text.ascii_lower_str(header(h.headers, "connection"))
+	c.keep = h.minor == 1 && !connection.contains("close")
+	// Refuse websocket upgrades so clients fall back to SSE.
+	if connection.contains("upgrade") && header(h.headers, "upgrade").len > 0 { c.keep = false; return answer(mut c, "426 Upgrade Required", "", "") }
+	if h.path == "/healthz" { return answer(mut c, "200 OK", "", "ok\n") }
+	let parts: Vec<str> = [p.clone() for p in std.text.split(h.path, "/")]
+	let route = parts[1].clone()
+	if route == "edge" { return handle_edge(s, mut c, h, parts, busy) }
+	if route_base(s, route).len == 0 { return answer(mut c, "404 Not Found", "", "unknown route\n") }
+	let .Some(who) = authenticate(s, h) else { log("401 ${h.method} ${h.path}"); return error(mut c, "401 Unauthorized", "invalid boxery token") }
+	if !llm_granted(s, who, route) { log("${who.tag} 403 not granted $route"); return error(mut c, "403 Forbidden", "llm:$route is not granted to this VM (boxery grant ${who.vm} llm:$route)") }
+	let sub: str = "/${std.text.join(split_from(h.path, "/", 2), "/")}"
+	if !allowed(route, h.method, sub) { log("${who.tag} 403 ${h.method} $route $sub"); return error(mut c, "403 Forbidden", "not an allowed inference endpoint: ${h.method} /$route$sub") }
+	if !admit(s, mut c, who, s.max_body, busy) { return }
+	c.what = "${h.method} $route $sub"
+	try {
+		let headers = route_auth(s, route)?
+		for (k, v) in h.headers { if !hop(k) && !guest_only(k) { headers.push((k.clone(), v.clone())) } }
+		fetch(s, mut c, h.method, "${route_base(s, route)}$sub${h.search}", headers)?
+	} catch { boxery.Fail { msg, .. } => return give_up(mut c, msg) }
+	welcome(mut c, h)
+}
+/// The body fits and VM has a free slot; answers and returns false otherwise.
+priv fn admit(s: Settings, mut c: Conn, who: Who, max_body: u64, busy: [str]) -> bool {
+	c.vm = who.vm.clone()
+	c.tag = who.tag.clone()
+	c.lease = who.lease.clone()
+	c.max_body = max_body
+	if !c.body.chunked && c.body.left > max_body { answer(mut c, "413 Payload Too Large", "", "request body too large\n"); return false }
+	let n: u64 = 0
+	for b in busy { if b == who.vm { n = n + 1 } }
+	if n >= s.per_vm { answer(mut c, "429 Too Many Requests", "retry-after: 2\r\n", "too many concurrent requests for this VM\n"); return false }
+	true
+}
+/// A client that asked first may send its body now.
+priv fn welcome(mut c: Conn, h: Head) { if !c.body.done && std.text.ascii_lower_str(header(h.headers, "expect")) == "100-continue" { put(mut c.output, "HTTP/1.1 100 Continue\r\n\r\n") } }
+
+/// Edge grants: per-VM credential injection for arbitrary HTTPS APIs. `boxery-host edge-set NAME` writes
+/// $CONF/edge/NAME.json: {"hosts": {"github.com": {"headers": {"authorization": "Basic …"}, "readonly": false}}}.
+/// The token rides in the path (git/npm can't add a header for a base URL); it is never logged.
+priv fn handle_edge(s: Settings, mut c: Conn, h: Head, parts: Vec<str>, busy: [str]) needs { boxery.Sys } {
+	let token = if parts.len() > 2 { parts[2].clone() } else { "" }
+	let host = if parts.len() > 3 { parts[3].clone() } else { "" }
+	let known = is_edge_host(host)
+	let shown = if known { host.clone() } else { "?" }
+	let .Some(who) = vm_for(s, unescape(token) ?? "") else { log("- EDGE 401 ${h.method} $shown invalid boxery token"); return error(mut c, "401 Unauthorized", "invalid boxery token") }
+	let refuse: (str, str) = ("", "")
+	let route = at(edge_routes(s, who), host)
+	let sub: str = "/${std.text.join(split_from(h.path, "/", 4), "/")}"
+	if !known { refuse = ("400 Bad Request", "bad host") }
+	else if !(route is .Object { .. }) { refuse = ("403 Forbidden", "$host is not granted to this VM (boxery grant ${who.vm} http:$host)") }
+	else if truthy(at(route, "readonly")) && !edge_read_allowed(h.method, sub, h.search) { refuse = ("403 Forbidden", "read-only grant: ${h.method} not allowed") }
+	else if !c.body.chunked && c.body.left > s.edge_max_body { refuse = ("413 Payload Too Large", "request body too large") }
+	if refuse.0.len > 0 { log("${who.tag} EDGE ${boxery.before(refuse.0, " ")} ${h.method} $shown ${refuse.1}"); return error(mut c, refuse.0, refuse.1) }
+	if !admit(s, mut c, who, s.edge_max_body, busy) { return }
+	c.what = "EDGE ${h.method} $host $sub"
+	c.token = token.clone()
+	c.host = host.clone()
+	c.path = sub.clone()
+	c.authority = header(h.headers, "host")
+	let headers: Vec<(str, str)> = []
+	let granted = at(route, "headers")
+	if granted is .Object { keys, values } {
+		for i in 0..keys.len() {
+			let k: str = std.text.ascii_lower_str(keys[i])
+			if values[i].as_str() is .Some(v) && is_token(k) && clean(v, true) { headers.push((k, v.clone())) }
+		}
+	}
+	let injected = headers.len()
+	for (k, v) in h.headers {
+		if hop(k) || edge_only(k) { continue }
+		let ours = false
+		for i in 0..injected { if headers[i].0 == k { ours = true } }
+		if !ours { headers.push((k.clone(), v.clone())) }
+	}
+	let base = or(boxery.env_get(s.env, "BOXERY_EDGE_UPSTREAM"), "https://$host") // tests send every edge request elsewhere
+	try { fetch(s, mut c, h.method, "$base$sub${h.search}", headers)? } catch { boxery.Fail { msg, .. } => return give_up(mut c, msg) }
+	welcome(mut c, h)
+}
+priv fn truthy(v: std.json.Value) -> bool { match v { .Null => false, .Bool { value } => value, .Str { value } => value.len > 0, _ => (v.as_i64() ?? 1) != 0 } }
+
+/// Redirects aren't followed (credentials must not travel to another host). One to another granted host goes
+/// back through the edge; anything else goes to the client untouched.
+priv fn redirect(s: Settings, c: Conn, to: str) -> str needs { boxery.Sys } {
+	let (host, rest): (str, str) = (c.host.clone(), to.clone())
+	let lower: str = std.text.ascii_lower_str(to)
+	if lower.starts_with("https://") || to.starts_with("//") {
+		let after: str = boxery.after(to, "//")
+		let end = after.len
+		for i in 0..after.len { let b = after.byte(i); if b == 47 || b == 63 || b == 35 || b == 92 { end = i; break } }
+		host = std.text.ascii_lower_str(after[0..end].clone())
+		if host.ends_with(":443") { host = host[0..host.len - 4].clone() }
+		rest = after[end..after.len].clone()
+		if !rest.starts_with("/") { rest = "/$rest" }
+	} else if boxery.before(boxery.before(to, "/"), "?").contains(":") { return to.clone() } // another scheme
+	else if !to.starts_with("/") {
+		let dir = if to.starts_with("?") || to.len == 0 { c.path.clone() } else { c.path[0..(c.path.rfind("/") ?? 0) + 1].clone() }
+		rest = "$dir$to"
+	}
+	if !is_edge_host(host) || at(edge_routes(s, Who { vm: c.vm.clone(), lease: c.lease.clone(), tag: "" }), host).is_null() { return to.clone() }
+	let .Some((path, search)) = parse_target(rest) else { return to.clone() }
+	"http://${or(c.authority, "127.0.0.1:8088")}/edge/${c.token}/$host$path$search"
+}
+
+/// The upstream's response headers are in: pass them on.
+priv fn relay_head(s: Settings, mut c: Conn) needs { boxery.Sys } {
+	let lines: Vec<str> = [l.trim() for l in std.text.split(c.head, "\n")]
+	let after: str = boxery.after(lines[0], " ")
+	c.status = boxery.before(after, " ")
+	let none = c.status == "204" || c.status == "304"
+	let out: str = "HTTP/1.1 ${c.status} ${boxery.after(after, " ")}\r\n"
+	let sized = false
+	for i in 1..lines.len() {
+		let at = lines[i].find(":") ?? continue
+		let k: str = std.text.ascii_lower_str(lines[i][0..at].clone())
+		let v: str = lines[i][at + 1..lines[i].len].trim()
+		if k == "content-length" && !none { sized = true } else if hop(k) || (c.host.len > 0 && k == "set-cookie") { continue }
+		if k == "location" && c.host.len > 0 { v = redirect(s, c, v) }
+		out.push("$k: $v\r\n")
+	}
+	c.chunked = !sized && !none && !c.bare && c.minor == 1
+	if !sized && !none && !c.bare && c.minor == 0 { c.keep = false }
+	if c.chunked { out.push("transfer-encoding: chunked\r\n") }
+	out.push("connection: ${if c.keep { "keep-alive" } else { "close" }}\r\n\r\n")
+	put(mut c.output, out)
+	c.answered = true
+}
+/// Read more of the response's headers (blocking when WAIT: curl writes them before any of the body).
+priv fn read_heads(s: Settings, mut c: Conn, wait: bool, mut chunk: buf<u8>) needs { boxery.Sys } {
+	while !c.answered && c.heads >= 0 {
+		let n: i64 = std.os.Libc.read(c.heads, mut chunk.view_of_mut()) ?? 0
+		if n <= 0 { boxery.proc.close_raw(c.heads); c.heads = -1; return }
+		c.head.push(std.text.from_utf8_lossy(chunk.view_of()[0..n.to_u64()]))
+		loop {
+			let end = c.head.find("\r\n\r\n") ?? break
+			// Interim (1xx) heads come first; skip them.
+			if boxery.after(c.head, " ").starts_with("1") { c.head = c.head[end + 4..c.head.len].clone(); continue }
+			c.head = c.head[0..end].clone()
+			relay_head(s, mut c)
+			break
+		}
+		if !wait { return }
+	}
+}
+/// The response body has more, or ended.
+priv fn read_body(s: Settings, mut c: Conn, mut chunk: buf<u8>) needs { boxery.Sys } {
+	let n: i64 = std.os.Libc.read(c.from, mut chunk.view_of_mut()) ?? 0
+	if !c.answered { read_heads(s, mut c, true, mut chunk2()) }
+	if n > 0 {
+		if !c.answered { return give_up(mut c, "fetch failed: no response headers") }
+		if c.chunked { put(mut c.output, "${hex(n.to_u64())}\r\n") }
+		put(mut c.output, chunk.view_of()[0..n.to_u64()])
+		if c.chunked { put(mut c.output, "\r\n") }
+		return
+	}
+	let ended = boxery.proc.wait(c.pid, false)
+	c.pid = -1
+	let code = if ended is .Some(e) { if e.signal != 0 { 1 } else { e.code } } else { 1 }
+	if code != 0 || !c.answered {
+		let why: str = boxery.read_fd(c.errors, 4096, false).trim()
+		return give_up(mut c, "fetch failed${if why.len > 0 { ": $why" } else { "" }}")
+	}
+	if c.chunked { put(mut c.output, "0\r\n\r\n") }
+	log("${c.tag} ${c.what} ${c.status} ${took(c)}")
+	release(mut c)
+	c.state = .Replied
+	c.deadline = boxery.mono_ms() + 30000
+}
+priv fn chunk2() -> buf<u8> { std.buf.filled<u8>(16384, 0u8) }
+priv fn hex(n: u64) -> str {
+	let out: str = ""
+	let left = n
+	loop { let d = left % 16; out = "${"0123456789abcdef"[d..d + 1]}$out"; left = left / 16; if left == 0 { return out }; continue }
+}
+
+/// Move what has arrived of the request's body to curl, or drop it once the request is answered.
+priv fn move_body(mut c: Conn) needs { boxery.Sys } {
+	while !c.body.done && size(c.input) > 0 {
+		if c.state == .Busy && size(c.send) >= HIGH { return }
+		let have = c.input.data.view_of()[c.input.at..c.input.data.len()]
+		if c.body.chunked && c.body.phase != 1 {
+			let at = std.bytes.find_byte(have, 0, have.len, 10)
+			if at == have.len { if at > 1024 { bad_body(mut c) }; return }
+			let line: str = std.text.from_utf8_lossy(have[0..at]).trim()
+			skip(mut c.input, at + 1)
+			if c.body.phase == 2 { if line.len > 0 { return bad_body(mut c) }; c.body.phase = 0; continue }
+			if c.body.phase == 3 { if line.len == 0 { c.body.done = true }; continue }
+			let digits: str = boxery.before(line, ";").trim()
+			let good = digits.len > 0 && digits.len <= 12
+			for i in 0..digits.len { let d = digits.byte(i); if !((d >= 48 && d <= 57) || (d >= 65 && d <= 70) || (d >= 97 && d <= 102)) { good = false } }
+			if !good { return bad_body(mut c) }
+			c.body.left = boxery.hex_value(digits)
+			c.body.phase = if c.body.left == 0 { 3 } else { 1 }
+			continue
+		}
+		let n = if have.len < c.body.left { have.len } else { c.body.left }
+		if n > 65536 { n = 65536 }
+		c.body.seen = c.body.seen + n
+		if c.state == .Busy && c.body.seen > c.max_body { c.keep = false; return give_up(mut c, "request body too large") }
+		if c.state == .Busy && c.to >= 0 { put(mut c.send, have[0..n]) }
+		skip(mut c.input, n)
+		c.body.left = c.body.left - n
+		if c.body.left == 0 { if c.body.chunked { c.body.phase = 2 } else { c.body.done = true } }
+	}
+	if c.state == .Busy && c.to >= 0 && c.body.done && size(c.send) == 0 { boxery.proc.close_raw(c.to); c.to = -1 }
+}
+/// Nothing after a broken chunk can be trusted to be a request.
+priv fn bad_body(mut c: Conn) needs { boxery.Sys } {
+	c.keep = false
+	c.body.done = true
+	c.input = Queue {}
+	if c.state != .Busy { return }
+	log("${c.tag} ERROR ${c.what} ${took(c)} bad request body")
+	hang_up(mut c)
+	if c.answered { close(mut c) } else { answer(mut c, "400 Bad Request", "", "") }
+}
+/// Write what a queue holds; false when the other end is gone.
+priv fn flush(fd: i32, mut q: Queue) -> bool needs { boxery.Sys } {
+	while size(q) > 0 {
+		match try std.os.Libc.write(fd, q.data.view_of()[q.at..q.data.len()]) {
+			.Ok(n) => skip(mut q, n.to_u64()),
+			.Err(e) => { if e.code == 4 { continue }; return e.code == std.os.EAGAIN },
+		}
+	}
+	true
+}
+/// Where the blank line after a head starts (BYTES.len when it isn't in yet).
+priv fn head_end(bytes: [u8]) -> u64 {
+	let i: u64 = 0
+	loop {
+		i = std.bytes.find_byte(bytes, i, bytes.len, 13)
+		if i + 3 >= bytes.len { return bytes.len }
+		if bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 { return i }
+		i = i + 1
+		continue
+	}
+}
+/// Take C as far as it goes without waiting.
+priv fn advance(s: Settings, mut c: Conn, busy: [str]) needs { boxery.Sys } {
+	loop {
+		if c.state == .Closed { return }
+		if c.eof && c.state == .Busy { return give_up(mut c, "client disconnected") }
+		move_body(mut c)
+		if c.state == .Closed { return }
+		if c.to >= 0 && size(c.send) > 0 {
+			// Not writable any more: curl has its answer already and stopped reading. Skip the rest.
+			if !flush(c.to, mut c.send) { boxery.proc.close_raw(c.to); c.to = -1; c.send = Queue {} }
+			// Room again for what already arrived, which no poll would report.
+			if size(c.send) < HIGH && size(c.input) > 0 && !c.body.done { continue }
+		}
+		if c.to >= 0 && c.body.done && size(c.send) == 0 { boxery.proc.close_raw(c.to); c.to = -1 }
+		if !flush(c.fd, mut c.output) { if c.state == .Busy { return give_up(mut c, "client disconnected") }; return close(mut c) }
+		if c.state == .Replied {
+			if size(c.output) > 0 || (!c.body.done && !c.eof) { return }
+			if !c.keep || c.eof { return close(mut c) }
+			c.state = .Reading
+			c.host = ""
+			c.deadline = boxery.mono_ms() + IDLE_MS
+		}
+		if c.state != .Reading { return }
+		// A blank line before a request is allowed, and ignored.
+		while size(c.input) > 0 && (c.input.data[c.input.at] == 13 || c.input.data[c.input.at] == 10) { skip(mut c.input, 1) }
+		let have = c.input.data.view_of()[c.input.at..c.input.data.len()]
+		let end = head_end(have)
+		if end == have.len {
+			if c.eof { return close(mut c) }
+			if have.len > MAX_HEAD { c.keep = false; c.body = Body {}; c.input = Queue {}; answer(mut c, "431 Request Header Fields Too Large", "", ""); continue }
+			return
+		}
+		let text = std.text.from_utf8_lossy(have[0..end])
+		skip(mut c.input, end + 4)
+		handle(s, mut c, text, busy)
+		continue
+	}
+}
+
+/// `boxery proxy`: serve until killed.
+pub fn serve() -> u8 needs { boxery.Sys } {
+	std.sys.Process.ignore_sigpipe()
+	let s = settings()
+	let bound: Option<std.os.Fd> = try { std.sys.Net.listen(std.sys.SocketAddr.parse_ip(s.bind, s.port)?, std.sys.ListenOptions {})? }
+	let listener = match move bound { .Some(fd) => fd, .None => { log("cannot listen on ${s.bind}:${s.port} (is it in use, or not an address of this machine?)"); return 1 } }
+	defer std.sys.Net.close_quiet(move listener)
+	let _ = try std.sys.Net.set_nonblocking(listener, true)
+	log("boxery-proxy on http://${s.bind}:${s.port}")
+	let listening = std.os.Fd.borrow(listener).raw_fd()
+	let conns: Vec<Conn> = []
+	let chunk = std.buf.filled<u8>(65536, 0u8)
+	loop {
+		let set = boxery.PollSet { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 1024] }
+		// Four descriptors a connection; past what fits, new ones wait in the listen queue.
+		set.items[0] = std.os.PollFd { fd: if conns.len() < 250 { listening } else { -1 }, events: std.os.POLLIN, revents: 0 }
+		let now = boxery.mono_ms()
+		let wait: i64 = -1
+		for i in 0..conns.len() {
+			let c = conns[i]
+			let k = 1 + i * 4
+			let want: i16 = 0
+			if !c.eof && size(c.input) < HIGH { want = want | std.os.POLLIN }
+			if size(c.output) > 0 { want = want | std.os.POLLOUT }
+			set.items[k] = std.os.PollFd { fd: c.fd, events: want, revents: 0 }
+			if c.to >= 0 && size(c.send) > 0 { set.items[k + 1] = std.os.PollFd { fd: c.to, events: std.os.POLLOUT, revents: 0 } }
+			if c.from >= 0 && size(c.output) < HIGH { set.items[k + 2] = std.os.PollFd { fd: c.from, events: std.os.POLLIN, revents: 0 } }
+			if c.heads >= 0 && !c.answered { set.items[k + 3] = std.os.PollFd { fd: c.heads, events: std.os.POLLIN, revents: 0 } }
+			let left: i64 = if c.deadline > now { (c.deadline - now).to_i64() + 1 } else { 0 }
+			if wait < 0 || left < wait { wait = left }
+		}
+		if (try boxery.CSys.poll_set(mut set, std.ffi.CNfds.from_u64(1 + conns.len() * 4), if wait > 60000 { 60000 } else { wait.to_i32() })) is .Err(e) {
+			if e.code != 4 { log("poll failed (errno ${e.code})"); return 1 }
+			continue
+		}
+		let after = boxery.mono_ms()
+		let n = conns.len()
+		for i in 0..n {
+			let k = 1 + i * 4
+			let late = after >= conns[i].deadline
+			if !late && set.items[k].revents == 0 && set.items[k + 1].revents == 0 && set.items[k + 2].revents == 0 && set.items[k + 3].revents == 0 { continue }
+			if late {
+				if conns[i].state == .Busy { give_up(mut conns[i], "request exceeded time limit") } else { close(mut conns[i]) }
+			} else {
+				if set.items[k + 3].revents != 0 { read_heads(s, mut conns[i], false, mut chunk) }
+				if set.items[k + 2].revents != 0 && conns[i].from >= 0 { read_body(s, mut conns[i], mut chunk) }
+				if set.items[k].revents != 0 && conns[i].state != .Closed && !conns[i].eof { receive(mut conns[i], mut chunk) }
+			}
+			let busy: Vec<str> = [c.vm.clone() for c in conns if c.state == .Busy]
+			advance(s, mut conns[i], busy)
+		}
+		let j: u64 = 0
+		while j < conns.len() { if conns[j].state == .Closed { let _ = try conns.swap_remove(j) } else { j = j + 1 } }
+		if set.items[0].revents != 0 {
+			while conns.len() < 250 {
+				let fd = (try std.sys.Net.accept_nonblocking(listener)).ok() ?? break
+				conns.push(Conn { fd: std.os.into_raw(move fd), deadline: boxery.mono_ms() + IDLE_MS })
+			}
+		}
+		continue
+	}
+	0
+}
+priv fn receive(mut c: Conn, mut chunk: buf<u8>) needs { boxery.Sys } {
+	match try std.os.Libc.read(c.fd, mut chunk.view_of_mut()) {
+		.Ok(n) => { if n <= 0 { c.eof = true } else { put(mut c.input, chunk.view_of()[0..n.to_u64()]) } },
+		.Err(e) => { if e.code != std.os.EAGAIN && e.code != 4 { c.eof = true } },
+	}
+}

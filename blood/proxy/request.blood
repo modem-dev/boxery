@@ -1,0 +1,164 @@
+/// The proxy's view of a request: its head, its URL (normalised as WHATWG's URL parser does, since the
+/// allowlist and the grants are checked against the path) and its body's framing.
+namespace boxery.proxy
+
+pub struct Head { method: str, path: str, search: str, minor: i64, headers: Vec<(str, str)> }
+/// How a request's body is delimited. `left`: bytes of the body, or of the current chunk, still to come.
+/// phase (chunked only): 0 size line, 1 data, 2 the line end after data, 3 trailers.
+pub struct Body { chunked: bool = false, left: u64 = 0, phase: u8 = 0, done: bool = true, seen: u64 = 0 }
+
+/// ^[token chars]+$, what a header name or method may be.
+pub fn is_token(s: str) -> bool {
+	for i in 0..s.len { let c = s.byte(i); if !std.text.is_ascii_alnum(c) && !"!#$$%&'*+-.^_`|~".contains(std.text.from_utf8_lossy([c])) { return false } }
+	s.len > 0
+}
+priv fn clean(s: str, spaces: bool) -> bool {
+	for i in 0..s.len { let c = s.byte(i); if c == 127 || (c < 32 && c != 9) || (c <= 32 && !spaces) { return false } }
+	true
+}
+/// Header NAME (lower case); repeats joined as Node joins them. "" when absent.
+pub fn header(h: [(str, str)], name: str) -> str {
+	let out: str = ""
+	let any = false
+	for (k, v) in h {
+		if k != name { continue }
+		if !any { out = v.clone() } else if name != "authorization" && name != "host" { out.push(", $v") } // Node keeps the first of those
+		any = true
+	}
+	out
+}
+/// The head of a request, given everything before its blank line; an Err says what is wrong with it.
+pub fn parse_head(text: str) -> Head fails { boxery.Fail } {
+	let lines: Vec<str> = [l.clone() for l in std.text.split(text, "\r\n")]
+	let words: Vec<str> = [w.clone() for w in std.text.split(lines[0], " ")]
+	if words.len() != 3 || !is_token(words[0]) || (words[2] != "HTTP/1.1" && words[2] != "HTTP/1.0") || !clean(words[1], false) { fail boxery.err("bad request line") }
+	let headers: Vec<(str, str)> = []
+	for i in 1..lines.len() {
+		let l = lines[i].clone()
+		let at = l.find(":") ?? fail boxery.err("bad header")
+		let name: str = std.text.ascii_lower_str(l[0..at].clone())
+		let value: str = l[at + 1..l.len].trim()
+		// A name must be a token: no folded lines, and nothing curl would read as one of its own forms.
+		if !is_token(name) || !clean(value, true) { fail boxery.err("bad header") }
+		headers.push((name, value))
+	}
+	let (path, search) = parse_target(words[1]) ?? fail boxery.err("bad request target")
+	Head { method: words[0].clone(), path, search, minor: if words[2] == "HTTP/1.1" { 1 } else { 0 }, headers }
+}
+/// The body H announces. Both framings at once, or two lengths, are how requests are smuggled: refused.
+pub fn body_of(h: Head) -> Body fails { boxery.Fail } {
+	let (lengths, codings): (u64, u64) = (0, 0)
+	for (k, _) in h.headers { if k == "content-length" { lengths = lengths + 1 } else if k == "transfer-encoding" { codings = codings + 1 } }
+	if codings > 0 {
+		if lengths > 0 || codings > 1 || h.minor == 0 || std.text.ascii_lower_str(header(h.headers, "transfer-encoding")) != "chunked" { fail boxery.err("bad body framing") }
+		return Body { chunked: true, done: false }
+	}
+	if lengths == 0 { return Body {} }
+	let n = header(h.headers, "content-length")
+	if lengths > 1 || !boxery.is_digits(n) || n.len > 15 { fail boxery.err("bad body framing") }
+	let left = (try std.text.parse_u64(n)).ok() ?? 0
+	Body { left, done: left == 0 }
+}
+
+priv fn percent(c: u8) -> str { let d = "0123456789ABCDEF"; let (hi, lo) = ((c >> 4).to_u64(), (c & 15).to_u64()); "%${d[hi..hi + 1]}${d[lo..lo + 1]}" }
+/// S with the bytes in EXTRA, controls, spaces and non-ASCII percent-encoded.
+priv fn escape(s: str, extra: str) -> str {
+	let out: Vec<u8> = []
+	for i in 0..s.len {
+		let c = s.byte(i)
+		if c <= 32 || c >= 127 || extra.contains(std.text.from_utf8_lossy([c])) { out.push_bytes(percent(c)) } else { out.push(c) }
+	}
+	boxery.utf8(out)
+}
+/// new URL(TARGET, "http://x"): its pathname and search. Dot segments are resolved here, encoded ones too, so
+/// a path that passes the allowlist can't mean another one upstream.
+pub fn parse_target(target: str) -> Option<(str, str)> {
+	let t: str = boxery.before(target, "#")
+	let mark = t.find("?") ?? t.len
+	let query: str = if mark < t.len { t[mark + 1..t.len].clone() } else { "" }
+	let p: str = t[0..mark].clone()
+	p = p.replace("\\", "/")
+	let lower: str = std.text.ascii_lower_str(p)
+	if lower.starts_with("http://") { p = p[5..p.len].clone() } else if !p.starts_with("/") { return .None }
+	if p.starts_with("//") { let rest: str = p[2..p.len].clone(); p = "/${boxery.after(rest, "/")}" } // an authority: the path is what follows
+	(.Some((normalise(p), if query.len > 0 { "?${escape(query, "\"<>'")}" } else { "" })))
+}
+/// An absolute path with its dot segments resolved and its odd characters encoded.
+pub fn normalise(p: str) -> str {
+	let segs: Vec<str> = []
+	let parts = split_from(p, "/", 1)
+	for i in 0..parts.len() {
+		let last = i + 1 == parts.len()
+		let plain: str = std.text.ascii_lower_str(parts[i]).replace("%2e", ".")
+		if plain == ".." { if segs.len() > 0 { segs.truncate(segs.len() - 1) }; if last { segs.push("") } }
+		else if plain == "." { if last { segs.push("") } }
+		else { segs.push(escape(parts[i], "\"#<>?^`{}")) }
+	}
+	"/${std.text.join(segs, "/")}"
+}
+/// S's parts between SEPs, without the first N.
+pub fn split_from(s: str, sep: str, n: u64) -> Vec<str> {
+	let out: Vec<str> = []
+	let i: u64 = 0
+	for x in std.text.split(s, sep) { if i >= n { out.push(x.clone()) }; i = i + 1 }
+	out
+}
+/// decodeURIComponent, or None when it isn't valid.
+pub fn unescape(s: str) -> Option<str> {
+	let out: Vec<u8> = []
+	let i: u64 = 0
+	while i < s.len {
+		let c = s.byte(i)
+		if c != 37 { out.push(c); i = i + 1; continue }
+		if i + 3 > s.len { return .None }
+		let hex: str = s[i + 1..i + 3].clone()
+		for k in 0..2u64 { let d = hex.byte(k); if !((d >= 48 && d <= 57) || (d >= 65 && d <= 70) || (d >= 97 && d <= 102)) { return .None } }
+		out.push(boxery.hex_value(hex).to_u8())
+		i = i + 3
+	}
+	.Some(boxery.utf8(out))
+}
+
+/// The value of path P after PREFIX is one or more of [\w.:-] (and "/" with SLASH).
+priv fn model(p: str, slash: bool) -> bool {
+	if p == "/v1/models" { return true }
+	if !p.starts_with("/v1/models/") { return false }
+	let m: str = p[11..p.len].clone()
+	for i in 0..m.len { let c = m.byte(i); if !std.text.is_ascii_alnum(c) && c != 95 && c != 46 && c != 58 && c != 45 && !(slash && c == 47) { return false } }
+	m.len > 0
+}
+/// Per-route allowlist (P = the path after the route prefix). Requests outside it are refused before
+/// credentials are attached: VMs get inference, not account administration.
+pub fn allowed(route: str, method: str, p: str) -> bool {
+	let get = method == "GET"
+	if !get && method != "POST" { return false }
+	match route {
+		"chatgpt" => !get && p == "/backend-api/codex/responses",
+		"openai" => if get { model(p, false) } else { p == "/v1/responses" || p == "/v1/chat/completions" || p == "/v1/completions" || p == "/v1/embeddings" },
+		"anthropic" => if get { model(p, false) } else { p == "/v1/messages" || p == "/v1/messages/count_tokens" },
+		"ollama" => if get { model(p, true) || p == "/api/tags" || p == "/api/version" } else {
+			p == "/v1/chat/completions" || p == "/v1/completions" || p == "/v1/embeddings" || p == "/api/chat" || p == "/api/generate" || p == "/api/embed" || p == "/api/embeddings" || p == "/api/show"
+		},
+		_ => false,
+	}
+}
+/// Read-only routes allow fetching (incl. git clone/fetch) but nothing that changes state.
+pub fn edge_read_allowed(method: str, p: str, search: str) -> bool {
+	if method == "GET" || method == "HEAD" {
+		for part in std.text.split(search.replace("?", "&"), "&") { if part == "service=git-receive-pack" { return false } }
+		return true
+	}
+	method == "POST" && p.ends_with("/git-upload-pack")
+}
+/// A DNS name of lower-case labels with an alphabetic top-level domain.
+pub fn is_edge_host(h: str) -> bool {
+	if h.len == 0 || h.len > 253 { return false }
+	let labels: Vec<str> = [l.clone() for l in std.text.split(h, ".")]
+	for l in labels {
+		if l.len == 0 || l.len > 63 || l.starts_with("-") || l.ends_with("-") { return false }
+		for i in 0..l.len { let c = l.byte(i); if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) { return false } }
+	}
+	let top = labels[labels.len() - 1].clone()
+	for i in 0..top.len { let c = top.byte(i); if c < 97 || c > 122 { return false } }
+	labels.len() > 1 && top.len > 1
+}
