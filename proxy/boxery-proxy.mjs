@@ -136,7 +136,8 @@ async function codexCreds() {
 	return refreshing;
 }
 
-const HOP = new Set(["host", "connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection", "te", "trailer", "content-length"]);
+// "expect" too: curl sends it with uploads over 1 MB, Node has already answered it, and fetch refuses to send it.
+const HOP = new Set(["expect", "host", "connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection", "te", "trailer", "content-length"]);
 // Guest headers that never reach a provider: credentials (the route sets its own), and OpenAI's billing
 // headers, which pick the organization/project a multi-org key charges. Only the host chooses those
 // (OPENAI_ORG_ID / OPENAI_PROJECT_ID in proxy.env); a guest can't send its spend somewhere else.
