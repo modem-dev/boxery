@@ -214,3 +214,9 @@ pub fn boxery.hex_value(s: str) -> u64 {
 }
 pub fn boxery.or_dash(v: Option<str>) -> str { if v is .Some(s) { s.clone() } else { "-" } }
 pub fn boxery.or_empty(v: Option<str>) -> str { if v is .Some(s) { s.clone() } else { "" } }
+/// S cut to at most N bytes, never inside a character.
+pub fn boxery.utf8_cut(s: str, n: u64) -> str {
+	let at = if n < s.len { n } else { s.len }
+	while at > 0 && at < s.len && s.byte(at) >= 128 && s.byte(at) < 192 { at = at - 1 }
+	s[0..at].clone()
+}

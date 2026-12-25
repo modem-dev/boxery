@@ -1,0 +1,643 @@
+/// GitHub Actions self-hosted runners on pool VMs: every job runs in a freshly reset VM (docs/github-runners.md).
+///
+/// The manager (`boxery-host runners run`) keeps `count` runners waiting, one process per slot
+/// (`__runner_slot`). A slot loops: lease a FREE runner VM (holder github-runner, renewed at a third of the
+/// TTL) → generate a just-in-time (JIT) runner config with GitHub's API → start the runner in the VM with it →
+/// poll until the runner exits → delete its registration → release the lease, which resets the VM. A JIT
+/// runner takes exactly one job, so a job never sees another job's VM.
+///
+/// Failure handling: no free VM → back off (5 s doubling to 60 s); GitHub API errors → keep the clean VM, back
+/// off (10 s doubling to 5 min, or as long as the rate limit says) and log the status, never the request; an
+/// unreachable VM → after a few polls the lease is released. On start the manager finds its leases by holder: a
+/// VM whose runner still runs is adopted, any other is released. It then deletes offline registrations with its
+/// name prefix that no adopted runner owns. `runners stop` makes it give back idle runners and leave busy ones
+/// for the next manager to adopt; any other SIGTERM is a restart (an upgrade's init) and leaves every lease as
+/// it is.
+///
+/// Local runners (`boxery runners once` on the controller, `runners __once` here) are the same slot run once.
+/// The controller registers the runner with its user's own gh login and sends only the JIT config, on stdin, so
+/// this side never sees a GitHub credential.
+///
+/// Between a manager and its slots: a slot's stdout carries its state as JSON lines; its stdin carries `stop
+/// release`, `stop keep` and `unusable VM`. Its end means the manager is gone, which leaves the lease alone.
+namespace boxery.host
+
+priv const HELPER: str = "/usr/local/sbin/boxery-runner"
+priv const NO_VM_MIN: u64 = 5000
+priv const NO_VM_MAX: u64 = 60000
+priv const API_MIN: u64 = 10000
+priv const API_MAX: u64 = 300000
+priv const RETRY: u64 = 30000
+priv const UNREACHABLE: i64 = 8
+/// A local runner's lease TTL: renewed at a third of it while this process runs, so a host process that dies
+/// mid-job holds the VM for at most this long before the reaper resets it.
+priv const ONCE_TTL: i64 = 300
+/// No word from the controller for this long (it sends a heartbeat every few seconds): it is gone.
+priv const HEARTBEAT: u64 = 120000
+
+/// A slot's lease of a runner VM and the runner in it. id: -1 when unknown.
+priv struct Slot { vm: str, lease: str, expires: i64, adopted: bool = false, id: i64 = -1, runner: str = "", lost: bool = false, exited: bool = false, renew_at: u64 = 0 }
+/// One slot's process: its configuration and what it hears on stdin.
+priv struct Work {
+	config: RunnerConfig, labels: Vec<str>, once: bool, index: i64, poll: u64, heartbeat: u64,
+	unusable: Vec<str> = Vec.new(),
+	buf: str = "", jit: Option<str> = .None, heard: u64 = 0, open: bool = true,
+	stopped: bool = false, release: bool = true, why: str = "", said_started: bool = false,
+}
+priv fn say(w: Work, m: str) needs { boxery.Sys } { boxery.log(if w.once { m.clone() } else { "runners: $m" }) }
+/// A line to the manager or controller; one that is gone stops a local runner.
+priv fn tell(mut w: Work, line: str) needs { boxery.Sys } { if !boxery.write_out("$line\n") && w.once { w.stopped = true } }
+priv fn phase(mut w: Work, vm: str, name: str, runner: str, id: i64) needs { boxery.Sys } {
+	if w.once { if name == "running" && !w.said_started { w.said_started = true; tell(mut w, "started") }; return }
+	tell(mut w, slot_state(w.index, vm, name, runner, id).encode())
+}
+priv fn slot_state(slot: i64, vm: str, name: str, runner: str, id: i64) -> std.json.Value needs { boxery.Sys } {
+	boxery.js.obj([("slot", boxery.js.n(slot)), ("vm", if vm.len > 0 { boxery.js.s(vm) } else { .Null }), ("phase", boxery.js.s(name)), ("runner", if runner.len > 0 { boxery.js.s(runner) } else { .Null }),
+		("runner_id", if id >= 0 { boxery.js.n(id) } else { .Null }), ("since", boxery.js.n(boxery.now_s()))])
+}
+
+/// The other end is gone (WHY): a local runner stops; a manager's slot leaves its lease for the next manager.
+priv fn gone(mut w: Work, why: str) needs { boxery.Sys } {
+	w.open = false
+	if w.stopped { return }
+	w.stopped = true
+	w.why = why.clone()
+	if w.once { boxery.log("$why: stopping the runner") } else { w.release = false }
+}
+/// Take in what stdin has, waiting at most WAIT_MS for it.
+priv fn listen(mut w: Work, wait_ms: u64) needs { boxery.Sys } {
+	if !w.open { return boxery.sleep_ms(wait_ms) }
+	let batch = std.os.poll_batch(0, std.os.POLLIN)
+	let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), wait_ms.to_i32()) ?? 0
+	if batch.items[0].revents != 0 {
+		let chunk = std.buf.filled<u8>(65536, 0u8)
+		let n: i64 = std.os.Libc.read(0, mut chunk.view_of_mut()) ?? 0
+		if n <= 0 { return gone(mut w, "the controller is gone") }
+		w.heard = boxery.mono_ms()
+		w.buf.push(std.text.from_utf8_lossy(chunk.view_of()[0..n.to_u64()]))
+		while w.buf.contains("\n") {
+			let line: str = boxery.before(w.buf, "\n").trim()
+			w.buf = boxery.after(w.buf, "\n")
+			if w.once { if line.len > 0 && w.jit is .None { w.jit = .Some(line) }; continue }
+			if line == "stop release" { w.stopped = true } else if line == "stop keep" { w.stopped = true; w.release = false }
+			else if line.starts_with("unusable ") { w.unusable.push(line[9..line.len].clone()) }
+		}
+		if w.buf.len > 65536 { gone(mut w, "the controller sent too long a line") }
+	} else if w.once && boxery.mono_ms() - w.heard >= w.heartbeat { gone(mut w, "no word from the controller for ${w.heartbeat / 1000}s") }
+}
+
+// ---------------------------------------------------------------- the pool and the guest
+/// Run boxery-host ARGS (this profile's); its stderr is passed on unless its exit status is QUIET.
+priv fn own(rt: Rt, args: Vec<str>, input: str, quiet: i32) -> (i32, str, str) needs { boxery.Sys } fails { boxery.Fail } {
+	let argv: Vec<str> = ["${rt.root}/host/boxery-host"]
+	argv.append_cloned(args)
+	let d = exec(.{ argv, env: boxery.env_list(boxery.env_vars()), stdin: boxery.proc.In.Text { text: input.clone() }, stderr: boxery.proc.Out.Capture, detached: true })?
+	let err = boxery.utf8(d.stderr)
+	if d.code != quiet { boxery.eprint(err) }
+	let last: str = ""
+	for l in boxery.lines(err) { last = l.clone() }
+	(d.code, boxery.utf8(d.stdout), last.replace("boxery-host: ", ""))
+}
+/// acquire/renew --json's reply; None if it isn't one.
+priv fn lease_reply(out: str) -> Option<(str, str, i64)> {
+	let r = boxery.js.parse(out) ?? return .None
+	let (name, id) = (boxery.js.str_of(r, "name"), boxery.js.str_of(r, "lease_id"))
+	let .Some(until) = boxery.js.int_of(r, "expires_at") else { return .None }
+	if boxery.is_name(name) && is_lease_id(id) { .Some((name, id, until)) } else { .None }
+}
+/// Lease one of ONLY; None when none is free. The lease key is the host's own management key: it is in every
+/// pool VM anyway, and nobody but the host needs to log in to a runner VM.
+priv fn lease_vm(rt: Rt, w: Work, only: Vec<str>) -> Option<Slot> needs { boxery.Sys } fails { boxery.Fail } {
+	let (code, out, last) = own(rt, ["acquire", "--holder", if w.once { LOCAL_HOLDER } else { HOLDER }, "--ttl", "${w.config.ttl}", "--only", std.text.join(only, ","), "--json"], "${host_pubkey(rt)?}\n", 4)?
+	if code == 4 { return .None }
+	if code == 0 && lease_reply(out) is .Some((vm, lease, expires)) { return .Some(Slot { vm: vm.clone(), lease: lease.clone(), expires, renew_at: boxery.mono_ms() + every(w) }) }
+	fail boxery.err(if last.len > 0 { last } else { "acquire exited $code" })
+}
+priv fn every(w: Work) -> u64 { (w.config.ttl * 1000 / 3).to_u64() }
+/// Release LEASE, saying so when it fails.
+priv fn release_vm(rt: Rt, w: Work, vm: str, lease: str, more: str) needs { boxery.Sys } {
+	let why: str = try { let (code, _, last) = own(rt, ["release", lease.clone()], "", 0)?; if code == 0 { return }; if last.len > 0 { last } else { "release exited $code" } } catch { boxery.Fail { msg, .. } => msg.clone() }
+	say(w, "$vm: release failed$more: $why")
+}
+/// Renew S's lease when a third of its TTL has passed; S.lost once it can't be renewed before it expires.
+priv fn keep_alive(rt: Rt, w: Work, mut s: Slot) needs { boxery.Sys } {
+	if s.lost || boxery.mono_ms() < s.renew_at { return }
+	let why: str = try {
+		let (code, out, last) = own(rt, ["renew", s.lease.clone(), "--ttl", "${w.config.ttl}", "--json"], "", 1)?
+		if code == 0 && lease_reply(out) is .Some((_, _, until)) { s.expires = until; s.renew_at = boxery.mono_ms() + every(w); return }
+		if last.len > 0 { last } else { "renew exited $code" }
+	} catch { boxery.Fail { msg, .. } => msg.clone() }
+	if boxery.now_s() >= s.expires { s.lost = true; return say(w, "${s.vm}: lease lost ($why)") }
+	say(w, "${s.vm}: renew failed, retrying: $why")
+	s.renew_at = boxery.mono_ms() + (if every(w) < RETRY { every(w) } else { RETRY })
+}
+/// Wait MS, or until told to stop.
+priv fn nap(mut w: Work, ms: u64) needs { boxery.Sys } {
+	let until = boxery.mono_ms() + ms
+	listen(mut w, 0)
+	while !w.stopped && boxery.mono_ms() < until { let left = until - boxery.mono_ms(); listen(mut w, if left < 1000 { left } else { 1000 }) }
+}
+/// The same while holding S, renewing its lease.
+priv fn nap_holding(rt: Rt, mut w: Work, mut s: Slot, ms: u64) needs { boxery.Sys } {
+	let until = boxery.mono_ms() + ms
+	listen(mut w, 0)
+	loop {
+		keep_alive(rt, w, mut s)
+		let now = boxery.mono_ms()
+		if w.stopped || s.lost || now >= until { return }
+		listen(mut w, if until - now < 1000 { until - now } else { 1000 })
+		continue
+	}
+}
+
+/// running | exited | none (never started) | missing (no runner layer) | unreachable.
+priv fn runner_status(rt: Rt, vm: str) -> str needs { boxery.Sys } {
+	let code = try { guest_quiet(rt, ssh_endpoint(rt, vm, true)?, "$HELPER status")? } catch { boxery.Fail { .. } => -1 }
+	if code == 0 { "running" } else if code == 1 { "exited" } else if code == 2 { "none" } else if code == 127 { "missing" } else { "unreachable" }
+}
+
+// ---------------------------------------------------------------- one slot
+/// Register a runner for S: a manager's with GitHub, a local one's through its controller.
+priv fn register(rt: Rt, mut w: Work, mut s: Slot) -> Jit needs { boxery.Sys } fails { GitHubError } {
+	let name = "${w.config.prefix}-${s.vm}-${boxery.random_hex(3) ?? "000000"}"
+	if !w.once { return github_jit(rt, w.config, name, w.labels)? }
+	tell(mut w, "register ${s.vm} $name ${std.text.join(w.labels, ",")}")
+	while w.jit is .None && !w.stopped && !s.lost { keep_alive(rt, w, mut s); listen(mut w, 1000) }
+	let .Some(line) = w.jit else { fail GitHubError { msg: if w.why.len > 0 { w.why.clone() } else { "stopped" } } }
+	let (id, encoded) = (boxery.before(line, " "), boxery.after(line, " "))
+	let ok = boxery.is_digits(id) && id.len <= 20 && encoded.len > 0 && encoded.len <= 60000
+	for i in 0..encoded.len { let c = encoded.byte(i); if !std.text.is_ascii_alnum(c) && c != 43 && c != 47 && c != 61 { ok = false } }
+	if !ok { fail GitHubError { msg: "the controller sent no runner configuration" } }
+	Jit { id: (try std.text.parse_i64(id)).ok() ?? 0, name, encoded }
+}
+/// Lease S is new: check the VM, get a JIT config (retrying API errors with the clean VM held), start the
+/// runner. False when the slot gave up.
+priv fn start_runner(rt: Rt, mut w: Work, mut s: Slot) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	let vm = s.vm.clone()
+	phase(mut w, vm, "checking", "", -1)
+	let status = runner_status(rt, vm)
+	if status == "missing" {
+		w.unusable.push(vm.clone())
+		if !w.once { tell(mut w, boxery.js.obj([("unusable", boxery.js.s(vm))]).encode()) }
+		say(w, "$vm: has no GitHub runner (make runner VMs with: ${hint("new NAME --headless --layers github-runner")}); not using it")
+		return false
+	}
+	if status != "none" { say(w, "$vm: not ready for a runner ($status)"); return false }
+	phase(mut w, vm, "registering", "", -1)
+	let backoff = API_MIN
+	let jit: Option<Jit> = .None
+	listen(mut w, 0)
+	while jit is .None && !w.stopped && !s.lost {
+		match try register(rt, mut w, mut s) {
+			.Ok(j) => { jit = .Some(j.clone()) },
+			.Err(e) => {
+				let why = e.msg.clone()
+				// A local runner's controller registers it, and retrying is its call: give up, on every VM.
+				if w.once { say(w, "$vm: $why"); w.stopped = true; break }
+				let asked: u64 = if e.retry_after > 3600 { 3600000 } else if e.retry_after >= 0 { e.retry_after.to_u64() * 1000 } else { backoff }
+				say(w, "$vm: GitHub API error, retrying in ${(asked + 500) / 1000}s: $why")
+				phase(mut w, vm, "GitHub API error (${if e.status > 0 { "${e.status}" } else { "network" }})", "", -1)
+				nap_holding(rt, mut w, mut s, asked)
+				backoff = if backoff * 2 < API_MAX { backoff * 2 } else { API_MAX }
+			},
+		}
+	}
+	let .Some(j) = jit else { return false }
+	s.id = j.id
+	s.runner = j.name.clone()
+	phase(mut w, vm, "starting", s.runner.clone(), s.id)
+	let why: str = try {
+		let code = guest_input(rt, ssh_endpoint(rt, vm, true)?, "$HELPER start", disable_updates(j.encoded))?
+		if code == 0 { say(w, "$vm: runner ${s.runner} waiting for a job"); return true }
+		"boxery-runner start exited $code"
+	} catch { boxery.Fail { msg, .. } => msg.clone() }
+	say(w, "$vm: could not start runner ${s.runner}: $why")
+	false
+}
+/// Register, start and wait for S's runner, until it exits or this slot stops.
+priv fn attend(rt: Rt, mut w: Work, mut s: Slot) needs { boxery.Sys } fails { boxery.Fail } {
+	if !s.adopted && !start_runner(rt, mut w, mut s)? { return }
+	phase(mut w, s.vm.clone(), "running", s.runner.clone(), s.id)
+	let misses: i64 = 0
+	listen(mut w, 0)
+	while !w.stopped && !s.lost {
+		let status = runner_status(rt, s.vm)
+		if status == "running" { misses = 0 }
+		else if status == "unreachable" {
+			misses = misses + 1
+			if misses >= UNREACHABLE { return say(w, "${s.vm}: unreachable for $misses polls; giving the VM back") }
+		} else { s.exited = true; return say(w, "${s.vm}: runner${if s.runner.len > 0 { " ${s.runner}" } else { "" }} finished") }
+		nap_holding(rt, mut w, mut s, w.poll)
+	}
+}
+/// On shutdown: is S's runner on a job? Then it keeps its VM. Unknown (API down, or adopted without a record)
+/// counts as busy: don't cut a job short.
+priv fn busy(rt: Rt, w: Work, s: Slot) -> bool needs { boxery.Sys } {
+	if s.id < 0 { return true }
+	try { github_busy(rt, w.config, s.id)? } catch { GitHubError { msg, .. } => { say(w, "${s.vm}: can't tell whether ${s.runner} is busy ($msg); leaving it"); true } }
+}
+/// Stop the runner if it still runs, delete its registration (normally gone already), release the lease.
+priv fn give_back(rt: Rt, mut w: Work, s: Slot) needs { boxery.Sys } {
+	phase(mut w, s.vm.clone(), "releasing", s.runner.clone(), s.id)
+	if !s.exited && s.runner.len > 0 { let _ = try { guest_quiet(rt, ssh_endpoint(rt, s.vm, true)?, "$HELPER stop")? } }
+	if s.id >= 0 && !w.once {
+		try { let _ = github_remove(rt, w.config, s.id)? } catch { GitHubError { msg, .. } => say(w, "${s.vm}: could not delete runner ${s.runner}: $msg (cleaned up on the next start)") }
+	}
+	if !s.lost { release_vm(rt, w, s.vm, s.lease, " (the reaper resets it when the lease expires)") }
+	phase(mut w, "", "idle", "", -1)
+}
+/// One lease, start to end.
+priv fn serve(rt: Rt, mut w: Work, mut s: Slot) needs { boxery.Sys } fails { boxery.Fail } {
+	let r = try attend(rt, mut w, mut s)
+	let until = "lease until ${boxery.iso(s.expires * 1000)}"
+	// A local runner always gives its VM back: nobody would adopt it.
+	if !w.once && r is .Ok(_) && w.stopped && w.release && !s.exited && !s.lost && busy(rt, w, s) { say(w, "${s.vm}: its runner is running a job; leaving it for the next manager ($until)") }
+	else if w.stopped && !w.release && !s.lost { say(w, "${s.vm}: restarting; left for the next manager ($until)") }
+	else { give_back(rt, mut w, s) }
+	r?
+}
+priv fn usable(w: Work) -> Vec<str> { [v.clone() for v in w.config.vms if !w.unusable.any({ u => u == v })] }
+
+/// `__runner_slot INDEX [VM LEASE EXPIRES ID RUNNER]`: serve an adopted VM, then lease, serve and release until
+/// told to stop. Slots past `count` (adopted beyond a lowered count) end after their job.
+pub fn runner_slot(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let config = load_runner_config(rt)?
+	let index = std.text.parse_i64(field(args, 0)) ?? 0
+	let w = Work { labels: runner_labels(config.labels, guest_arch(rt)), config, once: false, index, poll: poll_ms(rt), heartbeat: HEARTBEAT }
+	let first: Option<Slot> = if args.len() > 5 { .Some(Slot { vm: args[1].clone(), lease: args[2].clone(), expires: std.text.parse_i64(args[3]) ?? 0, adopted: true, id: std.text.parse_i64(args[4]) ?? -1, runner: args[5].clone() }) } else { .None }
+	let delay = NO_VM_MIN
+	phase(mut w, "", "idle", "", -1)
+	while !w.stopped {
+		let slot: Option<Slot> = first.clone()
+		first = .None
+		if slot is .None {
+			let only = usable(w)
+			if only.len() == 0 { phase(mut w, "", "no runner VMs", "", -1); nap(mut w, NO_VM_MAX); continue }
+			match try lease_vm(rt, w, only) {
+				.Err(e) => { say(w, "slot $index: acquire failed: ${e.msg}"); nap(mut w, RETRY); continue },
+				.Ok(got) => { slot = got.clone() },
+			}
+			tell(mut w, boxery.js.obj([("exhausted", boxery.js.b(slot is .None))]).encode())
+			if slot is .None {
+				phase(mut w, "", "waiting for a VM", "", -1)
+				nap(mut w, delay)
+				delay = if delay * 2 < NO_VM_MAX { delay * 2 } else { NO_VM_MAX }
+				continue
+			}
+			delay = NO_VM_MIN
+		}
+		if slot is .Some(got) {
+			let s = got.clone()
+			// Effects report their own failures; anything else must not end the slot.
+			if (try serve(rt, mut w, mut s)) is .Err(e) { say(w, "slot $index: ${e.msg}"); nap(mut w, RETRY) }
+			if index >= w.config.count { break }
+		}
+		listen(mut w, 0)
+	}
+}
+priv fn poll_ms(rt: Rt) -> u64 { seconds(rt, "BOXERY_RUNNERS_POLL", 15000) }
+/// Setting K, in seconds ("0.1" too), as milliseconds.
+priv fn seconds(rt: Rt, k: str, usual: u64) -> u64 {
+	let v = (try std.num.parse_f64(boxery.env_get(rt.env, k))).ok() ?? 0.0
+	if v > 0.0 { (v * 1000.0).to_u64() } else { usual }
+}
+
+// ---------------------------------------------------------------- the manager
+/// One manager per profile: $CONF/runners.lock holds its pid and process identity. Returns what it wrote.
+priv fn lock_manager(conf: str) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let file = "$conf/runners.lock"
+	let pid = boxery.CSys.getpid()
+	let me = "$pid ${identity(pid.to_i64())? ?? ""}\n"
+	for _ in 0..2 {
+		if boxery.fs.create_new(file, me)? { return me }
+		let held: str = (boxery.fs.read_opt(file)? ?? "").trim()
+		let owner = (try std.text.parse_i64(boxery.before(held, " "))).ok() ?? 0
+		if owner > 0 && identity(owner)? is .Some(start) && start == boxery.after(held, " ") { fail boxery.err("a runner manager is already running (pid $owner)") }
+		boxery.fs.remove(file)? // its process is gone
+	}
+	fail boxery.err("could not take the runner manager lock")
+}
+priv struct Child { index: i64, pid: i32, stdin: i32, stdout: i32, buf: str = "", state: std.json.Value = .Null }
+
+priv fn mlog(m: str) needs { boxery.Sys } { boxery.log("runners: $m") }
+/// Leases this holder still has from a previous manager: adopt the VMs whose runner still runs, release the rest.
+priv fn recover_leases(rt: Rt, config: RunnerConfig) -> Vec<Slot> needs { boxery.Sys } fails { boxery.Fail } {
+	let saved = saved_runners(rt.conf)
+	let w = Work { config: config.clone(), labels: Vec.new(), once: false, index: 0, poll: 0, heartbeat: 0 }
+	let adopted: Vec<Slot> = []
+	for r in with_db(rt, { mut db => held_by(mut db, HOLDER)? })? {
+		if r.state != "LEASED" { continue } // ACQUIRING/RESETTING rows: the pool's own recovery
+		let lease = boxery.or_empty(r.lease_id)
+		if lease.len == 0 { continue }
+		let status = runner_status(rt, r.name)
+		if status == "running" {
+			let was = get(saved, r.name)
+			let name = boxery.js.str_of(was, "runner")
+			mlog("${r.name}: adopting its running runner${if name.len > 0 { " $name" } else { "" }}")
+			adopted.push(Slot { vm: r.name.clone(), lease, expires: r.expires_at ?? 0, adopted: true, id: boxery.js.int_of(was, "runner_id") ?? -1, runner: name })
+		} else {
+			mlog("${r.name}: releasing a lease left by an earlier manager (runner $status)")
+			release_vm(rt, w, r.name, lease, "")
+		}
+	}
+	adopted
+}
+/// Delete registrations of ours that nothing runs (offline, idle, not adopted).
+priv fn clean_registrations(rt: Rt, config: RunnerConfig, adopted: Vec<Slot>) needs { boxery.Sys } {
+	let list = try { github_list(rt, config)? } catch { GitHubError { msg, .. } => return mlog("could not list runners to clean up: $msg") }
+	for r in list {
+		// Never a local runner's, whatever the prefix: its controller deletes it.
+		if !r.name.starts_with("${config.prefix}-") || is_local_name(r.name) || r.status != "offline" || r.busy || adopted.any({ s => s.id == r.id }) { continue }
+		try { if github_remove(rt, config, r.id)? { mlog("deleted stale runner registration ${r.name}") } } catch { GitHubError { msg, .. } => mlog("could not delete ${r.name}: $msg") }
+	}
+}
+/// The last manager's slots by VM ({VM: {runner, runner_id, phase}}).
+priv fn saved_runners(conf: str) -> std.json.Value needs { boxery.Sys } {
+	let text = boxery.fs.read_opt("$conf/runners-state.json") ?? .None
+	let v = boxery.js.parse(text ?? "{}") ?? .Null
+	let out: Vec<(str, std.json.Value)> = []
+	for s in items(get(v, "slots")) { let vm = boxery.js.str_of(s, "vm"); if vm.len > 0 { out.push((vm, s.clone())) } }
+	boxery.js.obj(out)
+}
+
+/// `runners run`: the manager, in the foreground until SIGTERM/SIGINT. BOXERY_RUNNERS_POLL (seconds) sets how
+/// often a runner is checked (default 15).
+priv fn run_manager(rt: Rt) needs { boxery.Sys } fails { boxery.Fail } {
+	let config = load_runner_config(rt)?
+	if read_github_token(rt.conf)? is .None { fail boxery.err("no GitHub token in ${rt.conf}/runners.env (${hint("runners token < FILE")})") }
+	let me = lock_manager(rt.conf)?
+	defer { if (boxery.fs.read_opt("${rt.conf}/runners.lock") ?? .None) == .Some(me.clone()) { let _ = try boxery.fs.remove("${rt.conf}/runners.lock") } }
+	let stop_file = "${rt.conf}/runners.stopping"
+	boxery.fs.remove(stop_file)? // from a `runners stop` that didn't finish
+	let watch = try { std.sys.Signals.open([.Term, .Int])? } catch { std.sys.IoError { .. } => fail boxery.err("cannot watch signals") }
+	defer { let _ = try std.sys.Signals.close(move watch) }
+	mlog("serving ${if config.repo.len > 0 { "repo ${config.repo}" } else { "org ${config.org}" }}: ${config.count} runner(s) on ${std.text.join(config.vms, ", ")} (labels ${std.text.join(runner_labels(config.labels, guest_arch(rt)), ",")})")
+	let adopted = recover_leases(rt, config)?
+	clean_registrations(rt, config, adopted)
+	let n = if adopted.len() > config.count.to_u64() { adopted.len() } else { config.count.to_u64() }
+	let children: Vec<Child> = []
+	for i in 0..n {
+		let argv: Vec<str> = [self_exe(), "host", "__runner_slot", "$i"]
+		if i < adopted.len() { let a = adopted[i].clone(); argv.append_move([a.vm.clone(), a.lease.clone(), "${a.expires}", "${a.id}", a.runner.clone()]) }
+		let (r, wr) = boxery.proc.pipe() ?? fail boxery.err("cannot make a pipe")
+		// Detached: a Ctrl-C reaches the manager only, which tells the slots.
+		let s = try { boxery.proc.start(.{ argv, env: boxery.env_list(boxery.env_vars()), stdin: boxery.proc.In.Raw { fd: r }, detached: true })? } catch { e => fail spawn_why(e) }
+		boxery.proc.close_raw(r)
+		children.push(Child { index: i.to_i64(), pid: s.pid, stdin: wr, stdout: s.stdout })
+	}
+	let exhausted = false
+	let chunk = std.buf.filled<u8>(65536, 0u8)
+	while children.any({ c => c.stdout >= 0 }) {
+		// std's poll batch holds a few descriptors at a time, so look at each slot's in turn, briefly.
+		for k in 0..children.len() {
+			if children[k].stdout < 0 { continue }
+			let batch = std.os.poll_batch(children[k].stdout, std.os.POLLIN)
+			let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), (200 / children.len() + 1).to_i32()) ?? 0
+			if batch.items[0].revents == 0 { continue }
+			let got: i64 = std.os.Libc.read(children[k].stdout, mut chunk.view_of_mut()) ?? 0
+			if got <= 0 {
+				boxery.proc.close_raw(children[k].stdout)
+				boxery.proc.close_raw(children[k].stdin)
+				children[k].stdout = -1
+				children[k].stdin = -1
+				children[k].state = .Null
+				let _ = boxery.proc.wait(children[k].pid, false)
+				save_state(rt.conf, children)
+				continue
+			}
+			let text: str = "${children[k].buf}${std.text.from_utf8_lossy(chunk.view_of()[0..got.to_u64()])}"
+			while text.contains("\n") {
+				let v = boxery.js.parse(boxery.before(text, "\n")) ?? .Null
+				text = boxery.after(text, "\n")
+				if get(v, "exhausted").as_bool() is .Some(now) {
+					if now && !exhausted { mlog("no free runner VM (${std.text.join(config.vms, ", ")}); waiting") }
+					exhausted = now
+				} else if boxery.js.str_of(v, "unusable").len > 0 {
+					for c in children { if c.index != children[k].index && c.stdin >= 0 { boxery.write_fd(c.stdin, "unusable ${boxery.js.str_of(v, "unusable")}\n") } }
+				} else if !v.is_null() { children[k].state = v; save_state(rt.conf, children) }
+			}
+			children[k].buf = text
+		}
+		if (try std.sys.Signals.try_recv(watch)) is .Ok(.Some(sig)) {
+			// SIGTERM from `runners stop` (it leaves STOP_FILE first) or Ctrl-C: give back idle runners. Any other SIGTERM
+			// is a restart (an upgrade's init, systemctl restart): leave every lease for the next manager.
+			let word = if sig is .Int || boxery.fs.exists(stop_file) { "stop release\n" } else { "stop keep\n" }
+			for c in children { if c.stdin >= 0 { boxery.write_fd(c.stdin, word) } }
+		}
+	}
+	mlog("stopped")
+}
+priv fn save_state(conf: str, children: Vec<Child>) needs { boxery.Sys } {
+	let slots: Vec<std.json.Value> = [c.state.clone() for c in children if !c.state.is_null()]
+	let text = boxery.js.obj([("pid", boxery.js.n(boxery.CSys.getpid().to_i64())), ("updated", boxery.js.n(boxery.now_s())), ("slots", boxery.js.list(slots))]).encode()
+	try { write_private("$conf/runners-state.json", "$text\n")? } catch { boxery.Fail { msg, .. } => mlog("could not save state: $msg") }
+}
+
+// ---------------------------------------------------------------- local runners
+priv fn split_list(s: str) -> Vec<str> { [x.clone() for x in std.text.split(s, ",") if x.len > 0] }
+/// `runners __once [--vms A,B] [--labels L,…]`: one local runner. Leases a pool VM as LOCAL_HOLDER (default
+/// VMs: the host runners' configured ones, else the whole pool), then talks to the controller:
+///   stdout: `register VM NAME LABEL,…` (answer: "ID JITCONFIG" on stdin), `started` once the runner waits for a
+///   job, and last the outcome: exited | stopped | lost | failed. Exit 0 only for exited; 4: no free VM.
+///   stdin: that answer, then heartbeats; its end or silence stops the runner and gives the VM back.
+priv fn local_runner(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let (vms_arg, labels_arg): (str, str) = ("", "")
+	let i: u64 = 0
+	while i < args.len() {
+		if (args[i] != "--vms" && args[i] != "--labels") || i + 1 >= args.len() { fail boxery.err("usage: runners __once [--vms NAME,…] [--labels L,…] (boxery runners once runs it)") }
+		if args[i] == "--vms" { vms_arg = args[i + 1].clone() } else { labels_arg = args[i + 1].clone() }
+		i = i + 2
+	}
+	let labels = split_list(labels_arg)
+	if labels.len() > 90 || !labels.all({ l => is_label(l) }) { fail boxery.err("labels are [A-Za-z0-9._-], at most 64 characters each") }
+	let pool = with_db(rt, { mut db => all_leases(mut db)? })?
+	if pool.len() == 0 { fail boxery.err("the pool is empty: make runner VMs (${hint("new NAME --headless --layers github-runner")}) and add them (${hint("pool add NAME")})") }
+	let wanted = split_list(vms_arg)
+	if wanted.len() == 0 { wanted = boxery.js.str_list(get(read_config(rt.conf)? ?? .Null, "vms")) }
+	if wanted.len() == 0 { wanted = [r.name.clone() for r in pool] }
+	let vms: Vec<str> = []
+	for v in wanted { if !vms.any({ x => x == v }) { vms.push(v.clone()) } }
+	let outside: Vec<str> = [v.clone() for v in vms if !pool.any({ r => r.name == v })]
+	if outside.len() > 0 { fail boxery.err("not pool VMs: ${std.text.join(outside, ", ")} (${hint("pool add NAME")})") }
+	// Skip free VMs without the runner (an agent's pool VM): leasing one only to give it back would reset it.
+	let missing: Vec<str> = []
+	for r in pool { if r.state == "FREE" && vms.any({ v => v == r.name }) && runner_status(rt, r.name) == "missing" { missing.push(r.name.clone()) } }
+
+	let watch = try { std.sys.Signals.open([.Term, .Int, .Hup])? } catch { std.sys.IoError { .. } => fail boxery.err("cannot watch signals") }
+	defer { let _ = try std.sys.Signals.close(move watch) }
+	let config = RunnerConfig { repo: "", org: "", vms: [v.clone() for v in vms if !missing.any({ m => m == v })], count: 1, labels: labels.clone(), group: 1, ttl: ONCE_TTL, api: "", prefix: LOCAL_PREFIX }
+	let w = Work { labels: runner_labels(labels, guest_arch(rt)), config, once: true, index: 0, poll: poll_ms(rt), heartbeat: seconds(rt, "BOXERY_RUNNERS_HEARTBEAT", HEARTBEAT), heard: boxery.mono_ms() }
+	let outcome = run_once(rt, mut w, watch)?
+	if outcome == "busy" || outcome == "unusable" {
+		let rows = [r.clone() for r in with_db(rt, { mut db => all_leases(mut db)? })? if vms.any({ v => v == r.name })]
+		let why: Vec<str> = []
+		for r in rows {
+			let none = missing.any({ m => m == r.name }) || w.unusable.any({ m => m == r.name })
+			why.push("${r.name}: ${if none { "no runner" } else if r.state == "LEASED" { "leased to ${boxery.or_empty(r.holder)}" } else { std.text.ascii_lower_str(r.state) }}")
+		}
+		let held = if rows.any({ r => boxery.or_empty(r.holder) == HOLDER }) { "; host runners keep their VMs while they run (${hint("runners stop")} frees them)" } else { "" }
+		fail boxery.err_code(if outcome == "busy" { "no free runner VM (${std.text.join(why, ", ")})$held. Try again when one is free, or pass --vms NAME,… with other pool VMs" }
+			else { "no pool VM here can run a runner (${std.text.join(why, ", ")}). Make runner VMs: ${hint("new NAME --headless --layers github-runner")}, then ${hint("pool add NAME")}" }, 4)
+	}
+	let _ = boxery.write_out("$outcome\n")
+	if outcome != "exited" { fail boxery.Fail { msg: outcome, code: 1, reported: true } }
+}
+/// Leases a free VM (one without the runner layer, or not fresh, is given back and the next one tried), serves
+/// it once. Never waits for a VM.
+priv fn run_once(rt: Rt, mut w: Work, watch: std.sys.SignalWatcher) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	loop {
+		if w.stopped { return "stopped" }
+		let only = usable(w)
+		if only.len() == 0 { return "unusable" }
+		let .Some(got) = lease_vm(rt, w, only)? else { return "busy" }
+		let s = got.clone()
+		if (try serve(rt, mut w, mut s)) is .Err(e) { say(w, "${s.vm}: ${e.msg}"); return "failed" }
+		if s.exited { return "exited" }
+		if s.lost { return "lost" }
+		if w.stopped { return "stopped" }
+		if s.runner.len > 0 { return "failed" } // registered but didn't start, or stopped answering
+		if !w.unusable.any({ u => u == s.vm }) { w.unusable.push(s.vm.clone()) }
+		continue
+	}
+}
+
+// ---------------------------------------------------------------- service and CLI
+priv fn unit_file(rt: Rt) -> ServiceFile needs { boxery.Sys } fails { boxery.Fail } {
+	for f in service_files(rt, node_path(rt), "127.0.0.1") { if f.is_runners { return f.clone() } }
+	fail boxery.err("no runner manager service for this platform")
+}
+/// active | inactive | failed | … (systemd), loaded | not loaded (launchd).
+priv fn service_state(rt: Rt) -> str needs { boxery.Sys } {
+	if !std.os.linux() { return if (tool(["launchctl", "print", "gui/${boxery.CSys.getuid()}/dev.${rt.runners_unit}"], true, true) ?? 1) == 0 { "loaded" } else { "not loaded" } }
+	let d = boxery.proc.run(.{ argv: ["systemctl", "--user", "is-active", "${rt.runners_unit}.service"], env: boxery.env_list(boxery.env_vars()), stderr: boxery.proc.Out.Null }) ?? return "unknown"
+	let s: str = boxery.utf8(d.stdout).trim()
+	if s.len > 0 { s } else { "unknown" }
+}
+priv fn service(rt: Rt, start: bool) needs { boxery.Sys } fails { boxery.Fail } {
+	if start {
+		let _ = load_runner_config(rt)?
+		if read_github_token(rt.conf)? is .None { fail boxery.err("no GitHub token yet: ${hint("runners token < FILE")}") }
+	}
+	let unit = unit_file(rt)?
+	// A stop gives back idle runners: the manager reads this file when SIGTERM comes.
+	let stop_file = "${rt.conf}/runners.stopping"
+	if !start { write_private(stop_file, "stop\n")? }
+	defer { let _ = try boxery.fs.remove(stop_file) }
+	if start {
+		boxery.fs.mkdirs(std.path.parent(unit.path) ?? "/", 493)?
+		if !std.os.linux() { boxery.fs.mkdirs("${home()}/Library/Logs", 493)? }
+		boxery.fs.write(unit.path, unit.text, 420)?
+	}
+	if !std.os.linux() {
+		let domain = "gui/${boxery.CSys.getuid()}"
+		if start { reload_agent(domain, "dev.${rt.runners_unit}", unit.path)? } // waits out a job launchd is still removing (#132)
+		else {
+			let _ = tool(["launchctl", "bootout", "$domain/dev.${rt.runners_unit}"], true, true)? // not loaded is fine
+			boxery.fs.remove(unit.path)?
+		}
+	} else if start {
+		for a in [["daemon-reload", "", ""], ["enable", "--now", "${rt.runners_unit}.service"]] {
+			let argv: Vec<str> = ["systemctl", "--user"]
+			for x in a { if x.len > 0 { argv.push(x.clone()) } }
+			if tool(argv, true, true)? != 0 { fail boxery.err("${std.text.join(argv, " ")} failed") }
+		}
+	} else { let _ = tool(["systemctl", "--user", "disable", "--now", "${rt.runners_unit}.service"], true, true)? } // waits for the manager to exit
+	boxery.log("runner manager ${if start { "started" } else { "stopped" }} (${rt.runners_unit}; logs: ${if std.os.linux() { "journalctl --user -u ${rt.runners_unit}" } else { "~/Library/Logs/${rt.runners_unit}.log" }})")
+}
+
+/// runners config FLAGS: change and save the configuration (no flags: print it).
+priv fn configure(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let c: Map<str, std.json.Value> = Map.new()
+	for (k, v) in entries(read_config(rt.conf)? ?? .Null) { c.insert(k.clone(), v.clone()) }
+	let i: u64 = 0
+	while i < args.len() {
+		let f = args[i].clone()
+		let known: Vec<str> = ["--repo", "--org", "--vms", "--labels", "--api", "--prefix", "--count", "--group", "--ttl"]
+		if !known.any({ x => x == f }) { fail boxery.err("unknown flag $f\n${usage("runners").msg}") }
+		if i + 1 >= args.len() { fail boxery.err("$f needs a value") }
+		let v = args[i + 1].clone()
+		let key: str = f[2..f.len].clone()
+		if key == "repo" { let _ = c.remove("org") }
+		if key == "org" { let _ = c.remove("repo") }
+		let value = if key == "vms" || key == "labels" { boxery.js.strs(split_list(v)) } else if key == "count" || key == "group" || key == "ttl" { boxery.js.n(if boxery.is_digits(v) { std.text.parse_i64(v) ?? -1 } else { -1 }) } else { boxery.js.s(v) }
+		if key == "vms" && c.lookup_str("count") is .Some(n) && (n.as_i64() ?? 0) > value.len().to_i64() { let _ = c.remove("count") }
+		c.insert(key, value)
+		i = i + 2
+	}
+	if !c.contains_str("prefix") { c.insert("prefix", boxery.js.s(default_prefix(rt.profile, hostname()))) }
+	let fields: Vec<(str, std.json.Value)> = []
+	c.for_each { k, v => fields.push((k.clone(), v.clone())) }
+	let checked = match check_config(boxery.js.obj(fields)) { .Ok(x) => x.clone(), .Err(why) => fail boxery.err(why) }
+	let outside: Vec<str> = []
+	for v in checked.vms { if (try pool_row(rt, v)) is .Ok(.None) { outside.push(v.clone()) } }
+	if outside.len() > 0 { boxery.log("warning: not in the pool yet: ${std.text.join(outside, ", ")} (the manager leases pool VMs only: ${hint("pool add NAME")})") }
+	let text = boxery.js.pretty(boxery.js.obj(config_fields(checked)), 0)
+	if args.len() > 0 {
+		boxery.fs.mkdirs(rt.conf, 448)?
+		write_private("${rt.conf}/runners.json", "$text\n")?
+		boxery.log("runner configuration saved${if boxery.fs.exists("${rt.conf}/runners-state.json") { " (a running manager picks it up when restarted: ${hint("runners stop")} && ${hint("runners start")})" } else { "" }}")
+	}
+	boxery.print(text)
+}
+
+priv fn runners_status(rt: Rt, arg: str) needs { boxery.Sys } fails { boxery.Fail } {
+	if arg.len > 0 && arg != "--json" { fail usage("runners") }
+	let checked: Option<RunnerConfig> = .None
+	let problem: str = ""
+	if read_config(rt.conf)? is .Some(raw) { match check_config(raw) { .Ok(c) => { checked = .Some(c.clone()) }, .Err(why) => { problem = why.clone() } } }
+	let token_problem: str = ""
+	let token = try { read_github_token(rt.conf)? is .Some(_) } catch { boxery.Fail { msg, .. } => { token_problem = msg.clone(); false } }
+	let state = saved_runners(rt.conf)
+	let t = now()
+	let (held, local) = try { with_db(rt, { mut db => (held_by(mut db, HOLDER)?, held_by(mut db, LOCAL_HOLDER)?) })? } catch { boxery.Fail { .. } => fail boxery.err("lease store error") }
+	let service_now = service_state(rt)
+	let (jheld, jlocal): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
+	let rows: Vec<Vec<str>> = [["NAME", "LEASE", "EXPIRES", "RUNNER", "PHASE"]]
+	for r in held {
+		let was = get(state, r.name)
+		let left = lease_left(r, t)
+		jheld.push(boxery.js.obj([("name", boxery.js.s(r.name)), ("lease", boxery.js.s(std.text.ascii_lower_str(r.state))), ("expires_in", boxery.js.nopt(left)), ("runner", get(was, "runner")), ("runner_id", get(was, "runner_id")), ("phase", get(was, "phase"))]))
+		rows.push([r.name.clone(), std.text.ascii_lower_str(r.state), if left is .Some(s) { "${s}s" } else { "-" }, or(boxery.js.str_of(was, "runner"), "-"), or(boxery.js.str_of(was, "phase"), "-")])
+	}
+	// Local runners (boxery runners once): their controllers know the rest.
+	for r in local {
+		let left = lease_left(r, t)
+		jlocal.push(boxery.js.obj([("name", boxery.js.s(r.name)), ("lease", boxery.js.s(std.text.ascii_lower_str(r.state))), ("expires_in", boxery.js.nopt(left))]))
+		rows.push([r.name.clone(), std.text.ascii_lower_str(r.state), if left is .Some(s) { "${s}s" } else { "-" }, "$LOCAL_PREFIX-${r.name}-…", "local runner (boxery runners once)"])
+	}
+	if arg == "--json" {
+		let f: Vec<(str, std.json.Value)> = [("configured", boxery.js.b(checked is .Some(_)))]
+		if problem.len > 0 { f.push(("error", boxery.js.s(problem))) }
+		if checked is .Some(c) { f.append_move(config_fields(c)) }
+		f.push(("token", boxery.js.b(token)))
+		if token_problem.len > 0 { f.push(("token_error", boxery.js.s(token_problem))) }
+		f.append_move([("service", boxery.js.obj([("unit", boxery.js.s(rt.runners_unit)), ("state", boxery.js.s(service_now))])), ("vms_leased", boxery.js.list(jheld)), ("local_runners", boxery.js.list(jlocal))])
+		return boxery.print(boxery.js.obj(f).encode())
+	}
+	let out: Vec<Vec<str>> = []
+	if checked is .Some(c) {
+		out.push(["config", "${if c.repo.len > 0 { "repo ${c.repo}" } else { "org ${c.org}" }}, ${c.count} runner(s) on ${std.text.join(c.vms, " ")}"])
+		out.push(["labels", std.text.join(runner_labels(c.labels, guest_arch(rt)), " ")])
+		out.push(["names", "${c.prefix}-VM-…, group ${c.group}, lease ttl ${c.ttl}s, ${c.api}"])
+	} else { out.push(["config", if problem.len > 0 { "invalid: $problem" } else { "not configured (${hint("runners config …")})" }]) }
+	out.push(["token", if token_problem.len > 0 { token_problem } else if token { "set (${rt.conf}/runners.env)" } else { "not set (${hint("runners token < FILE")})" }])
+	out.push(["service", "${rt.runners_unit}: $service_now"])
+	boxery.print(boxery.table([10], out))
+	if rows.len() > 1 { boxery.print(""); boxery.print(boxery.table([16, 10, 10, 34], rows)) }
+}
+priv fn lease_left(r: Lease, t: i64) -> Option<i64> { if r.state == "LEASED" && r.expires_at is .Some(e) { .Some(e - t) } else { .None } }
+
+/// boxery-host runners …
+pub fn runners(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let sub: str = if args.len() > 0 { args[0].clone() } else { "status" }
+	let more = rest(args, 1)
+	if sub == "status" { return runners_status(rt, field(more, 0))? }
+	if sub == "config" { return configure(rt, more)? }
+	if sub == "__once" { return local_runner(rt, more)? } // a local runner: `boxery runners once` on the controller
+	if more.len() > 0 { fail usage("runners") }
+	match sub {
+		"token" => { write_github_token(rt.conf, boxery.read_fd(0, 4096, false))?; boxery.log("GitHub token saved in ${rt.conf}/runners.env (0600)") },
+		"start" => service(rt, true)?, "stop" => service(rt, false)?, "run" => run_manager(rt)?,
+		_ => fail usage("runners"),
+	}
+}

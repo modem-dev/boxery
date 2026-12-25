@@ -100,7 +100,7 @@ pub fn check_backend(rt: Rt) needs { boxery.Sys } fails { boxery.Fail } {
 	if !r.tested { boxery.log("warning: $b on ${r.os}/${r.arch} with ${r.runtime} is supported but not recorded as Boxery-tested") }
 	if boxery.js.str_of(d, "stability") != "stable" { boxery.log("warning: $b is ${boxery.js.str_of(d, "stability")}") }
 	let missing: str = ""
-	for q in r.requirements { if get(q, "setup").as_bool() ?? false && boxery.js.str_of(q, "status") == "missing" { missing.push("\n  ${boxery.js.str_of(q, "id")}: ${boxery.js.str_of(q, "description")}") } }
+	for q in r.requirements { if (get(q, "setup").as_bool() ?? false) && boxery.js.str_of(q, "status") == "missing" { missing.push("\n  ${boxery.js.str_of(q, "id")}: ${boxery.js.str_of(q, "description")}") } }
 	if missing.len > 0 { fail boxery.err("$b requirements not met:$missing") }
 	for q in r.requirements { if boxery.js.str_of(q, "status") == "unknown" { boxery.log("verify $b: ${boxery.js.str_of(q, "description")}") } }
 }

@@ -42,6 +42,8 @@ priv fn command(rt: Rt, c: str, args: Vec<str>) needs { boxery.Sys } fails { box
 		"patch" => patch_all(rt, args)?, // patch NAME runs supervised; --all supervises one VM at a time
 		"proxy-log" => proxy_log(rt, args)?, "backend" => boxery.print(rt.backend),
 		"acquire" => acquire(rt, args)?, "renew" => renew(rt, args)?, "release" => release(rt, args)?, "reap" => reap(rt)?, "reconcile" => reclaim(rt)?,
+		// Not supervised: the manager is a lease holder like any other; its leases go through acquire/release.
+		"runners" => runners(rt, args)?,
 		_ => fail boxery.err(boxery.help.unknown_command(host_cli(), c)),
 	}
 }
@@ -86,6 +88,7 @@ priv fn dispatch(argv: Vec<str>) -> i32 needs { boxery.Sys } fails { boxery.Fail
 	} else if c == "__call" { callback(rt, sub, rest(args, 1))? }
 	else if c == "__recover" { replay_intents(rt)? }
 	else if c == "__fork_one" { fork_one(rt, args)? }
+	else if c == "__runner_slot" { runner_slot(rt, args)? }
 	else {
 		check_operation(rt.backend, c, args)?
 		if supervised(c, args) {

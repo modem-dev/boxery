@@ -91,3 +91,16 @@ pub fn open_append(path: str, mode: u32) -> i32 needs { boxery.Sys } {
 	let flags: i32 = if std.os.linux() { 1 | 64 | 1024 | 524288 } else { 1 | 512 | 8 | 16777216 }
 	std.os.Libc.open(path, flags, mode) ?? -1
 }
+/// PATH's permission bits; None if it isn't there.
+pub fn mode(path: str) -> Option<u32> needs { std.sys.Fs } {
+	if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(s) { .Some(s.mode.to_u32() & 4095) } else { .None }
+}
+/// Make PATH (0600) with TEXT; false if something is there already.
+pub fn create_new(path: str, text: str) -> bool needs { std.sys.Fs } fails { boxery.Fail } {
+	try {
+		let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+		defer std.sys.Fs.close_quiet(move fd)
+		std.sys.Fs.write_all(fd, text)?
+		true
+	} catch { std.sys.IoError { kind: .Exists, .. } => false, e => fail why(e) }
+}

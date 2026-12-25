@@ -1,0 +1,228 @@
+/// GitHub Actions runners: configuration, token, GitHub's REST API and the JIT config (docs/github-runners.md).
+/// The GitHub token stays on the host, in $CONF/runners.env (0600): only the single-use JIT config enters a
+/// guest, over ssh stdin, never argv or a log line.
+namespace boxery.host
+
+pub const HOLDER: str = "github-runner"
+/// Local runners (`boxery runners once`): never adopted, never cleaned up by a manager.
+pub const LOCAL_HOLDER: str = "github-runner-local"
+pub const LOCAL_PREFIX: str = "boxery-local"
+/// GitHub's REST API version these calls were written against.
+priv const API_VERSION: str = "2026-03-10"
+
+/// `runners.json`. One of repo ("OWNER/REPO") or org. vms: the pool VMs that carry the runner layer. count:
+/// runners kept waiting. prefix: every runner is named PREFIX-VM-RANDOM, and only offline ones with this prefix
+/// are ever deleted.
+pub struct RunnerConfig { repo: str, org: str, vms: Vec<str>, count: i64, labels: Vec<str>, group: i64, ttl: i64, api: str, prefix: str }
+
+priv fn chars_ok(s: str, max: u64, extra: str) -> bool {
+	if s.len == 0 || s.len > max { return false }
+	for i in 0..s.len { let c = s.byte(i); if !std.text.is_ascii_alnum(c) && !extra.contains(s[i..i + 1]) { return false } }
+	true
+}
+pub fn is_local_name(n: str) -> bool { n == LOCAL_PREFIX || n.starts_with("$LOCAL_PREFIX-") }
+pub fn is_label(l: str) -> bool { chars_ok(l, 64, "._-") }
+priv fn is_repo(s: str) -> bool { s.contains("/") && chars_ok(boxery.before(s, "/"), 39, "-") && chars_ok(boxery.after(s, "/"), 100, "._-") }
+priv fn is_prefix(s: str) -> bool { chars_ok(s, 24, "._-") && s == std.text.ascii_lower_str(s) && std.text.is_ascii_alnum(s.byte(0)) }
+/// https://HOST[:PORT][/PATH], or http:// on loopback.
+priv fn is_api(s: str) -> bool {
+	let https = s.starts_with("https://")
+	if !https && !s.starts_with("http://") { return false }
+	let rest = boxery.after(s, "://")
+	let path = boxery.after(rest, "/")
+	let authority = boxery.before(rest, "/")
+	let v6 = authority.starts_with("[::1]")
+	let host: str = if v6 { "[::1]" } else { boxery.before(authority, ":") }
+	let port: str = authority[host.len..authority.len].clone()
+	if port.len > 0 && !(port.starts_with(":") && boxery.is_digits(port[1..port.len])) { return false }
+	if https { chars_ok(host, 255, ".-") && (path.len == 0 || chars_ok(path, 1000, "._/-")) } else { (host == "127.0.0.1" || host == "localhost" || v6) && !rest.contains("/") }
+}
+/// The default runner name prefix: boxery-HOST(-PROFILE), lowercase, at most 24 characters.
+pub fn default_prefix(profile: str, host: str) -> str {
+	let low = std.text.ascii_lower_str(boxery.before(host, "."))
+	let h: str = ""
+	for i in 0..low.len { let c = low.byte(i); h.push(if std.text.is_ascii_alnum(c) || c == 45 { low[i..i + 1] } else { "-" }) }
+	while h.starts_with("-") { h = h[1..h.len].clone() }
+	while h.ends_with("-") { h = h[0..h.len - 1].clone() }
+	if h.len == 0 { h = "host" }
+	if is_local_name("boxery-$h") { h = "host-$h" } // boxery-local-… names are local runners'
+	let p: str = "boxery-$h${if profile.len > 0 { "-$profile" } else { "" }}"
+	if p.len > 24 { p = p[0..24].clone() }
+	while p.ends_with("-") || p.ends_with(".") { p = p[0..p.len - 1].clone() }
+	p
+}
+
+/// C's integer KEY: USUAL without one, -1 if it isn't one.
+priv fn whole(c: std.json.Value, key: str, usual: i64) -> i64 { let v = get(c, key); if v.is_null() { usual } else { v.as_i64() ?? -1 } }
+/// A complete, checked configuration from the JSON object C, or an error message.
+pub fn check_config(c: std.json.Value) -> Result<RunnerConfig, str> {
+	let (repo, org) = (boxery.js.str_of(c, "repo"), boxery.js.str_of(c, "org"))
+	if (repo.len == 0) == (org.len == 0) { return .Err("set one of --repo OWNER/REPO or --org ORG") }
+	if repo.len > 0 && !is_repo(repo) { return .Err("invalid repository '$repo' (OWNER/REPO)") }
+	if org.len > 0 && !chars_ok(org, 39, "-") { return .Err("invalid organization '$org'") }
+	let given = boxery.js.str_list(get(c, "vms"))
+	if given.len() == 0 || !given.all({ v => boxery.is_name(v) }) { return .Err("set the runner VMs: --vms NAME,… (pool VMs made with --layers github-runner)") }
+	let vms: Vec<str> = []
+	for v in given { if !vms.any({ x => x == v }) { vms.push(v.clone()) } }
+	let count = whole(c, "count", vms.len().to_i64())
+	if count < 1 || count > vms.len().to_i64() { return .Err("--count must be 1..${vms.len()} (one runner per VM at a time)") }
+	let lv = get(c, "labels")
+	let labels = boxery.js.str_list(lv)
+	if (!lv.is_null() && (!(lv is .List { .. }) || lv.len() != labels.len())) || labels.len() > 90 || !labels.all({ l => is_label(l) }) { return .Err("labels are [A-Za-z0-9._-], at most 64 characters each") }
+	let group = whole(c, "group", 1)
+	if group < 1 { return .Err("--group must be a runner group id (1 = Default)") }
+	let ttl = whole(c, "ttl", 1800)
+	if ttl < TTL_MIN || ttl > TTL_MAX { return .Err("--ttl must be $TTL_MIN..$TTL_MAX seconds") }
+	let av = get(c, "api")
+	let api: str = if av.is_null() { "https://api.github.com" } else { av.as_str() ?? av.encode() }
+	while api.ends_with("/") { api = api[0..api.len - 1].clone() }
+	if !is_api(api) { return .Err("invalid --api '$api' (https://…, or http:// on loopback)") }
+	let prefix = boxery.js.str_of(c, "prefix")
+	if !is_prefix(prefix) { return .Err("invalid --prefix ([a-z0-9][a-z0-9._-], at most 24 characters)") }
+	if is_local_name(prefix) { return .Err("--prefix $prefix is taken: $LOCAL_PREFIX-… names are local runners' (boxery runners once)") }
+	.Ok(RunnerConfig { repo, org, vms, count, labels, group, ttl, api, prefix })
+}
+pub fn config_fields(c: RunnerConfig) -> Vec<(str, std.json.Value)> {
+	[(if c.repo.len > 0 { "repo" } else { "org" }, boxery.js.s(if c.repo.len > 0 { c.repo.clone() } else { c.org.clone() })), ("vms", boxery.js.strs(c.vms)), ("count", boxery.js.n(c.count)),
+		("labels", boxery.js.strs(c.labels)), ("group", boxery.js.n(c.group)), ("ttl", boxery.js.n(c.ttl)), ("api", boxery.js.s(c.api)), ("prefix", boxery.js.s(c.prefix))]
+}
+/// The saved configuration, unchecked; None without one.
+pub fn read_config(conf: str) -> Option<std.json.Value> needs { boxery.Sys } fails { boxery.Fail } {
+	if boxery.fs.read_opt("$conf/runners.json")? is .Some(t) { .Some(boxery.js.parse(t)?) } else { .None }
+}
+pub fn load_runner_config(rt: Rt) -> RunnerConfig needs { boxery.Sys } fails { boxery.Fail } {
+	let .Some(raw) = read_config(rt.conf)? else { fail boxery.err("runners are not configured (${hint("runners config --repo OWNER/REPO --vms NAME,…")})") }
+	match check_config(raw) { .Ok(c) => c.clone(), .Err(why) => fail boxery.err("${rt.conf}/runners.json: $why") }
+}
+/// Write FILE for this account only, atomically.
+pub fn write_private(file: str, text: str) needs { boxery.Sys } fails { boxery.Fail } { boxery.fs.write_atomic(file, "$file.${boxery.random_hex(4)?}.tmp", text)? }
+
+/// The token from runners.env, None if none is set. Refuses a file others can read.
+pub fn read_github_token(conf: str) -> Option<str> needs { boxery.Sys } fails { boxery.Fail } {
+	let file = "$conf/runners.env"
+	let .Some(mode) = boxery.fs.mode(file) else { return .None }
+	if mode & 63 != 0 { fail boxery.err("$file is readable by other users; chmod 600 it") }
+	for l in boxery.lines(boxery.fs.read(file)?) {
+		if l.starts_with("GITHUB_TOKEN=") { let t: str = l[13..l.len].trim(); return if t.len > 0 { .Some(t) } else { .None } }
+	}
+	.None
+}
+/// Store TEXT's first line as the token (0600, atomic).
+pub fn write_github_token(conf: str, text: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let token: str = ""
+	for l in boxery.lines(text) { if token.len == 0 { token = l.trim() } }
+	if token.len < 20 || !chars_ok(token, 255, "_") { fail boxery.err("expected a GitHub token on stdin (one line: ghp_…, github_pat_…)") }
+	boxery.fs.mkdirs(conf, 448)?
+	write_private("$conf/runners.env", "${RUNNERS_TOKEN_TEMPLATE.replace("#GITHUB_TOKEN=\n", "")}GITHUB_TOKEN=$token\n")?
+}
+
+// ---------------------------------------------------------------- GitHub REST API
+/// status: 0 when there was no answer. retry_after: seconds GitHub asks to wait, -1 when it doesn't say.
+pub struct GitHubError { msg: str, status: i64 = 0, retry_after: i64 = -1 }
+pub struct Jit { id: i64, name: str, encoded: str }
+pub struct Registered { id: i64, name: str, status: str, busy: bool }
+
+/// S as a quoted value in a curl config file.
+pub fn curl_quote(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+/// The runners endpoint of a repository or organization. The token is read per request (rotation needs no
+/// restart). curl does the request: its TLS is the system's, and its config comes on stdin, so the token is on
+/// no command line and in no error message.
+priv fn request(rt: Rt, c: RunnerConfig, method: str, sub: str, body: str) -> std.json.Value needs { boxery.Sys } fails { GitHubError } {
+	let scope: str = if c.repo.len > 0 { "repos/${c.repo}" } else { "orgs/${c.org}" }
+	let what = "$method $scope/actions/runners${boxery.before(sub, "?")}"
+	let found = try { read_github_token(rt.conf)? } catch { boxery.Fail { msg, .. } => fail GitHubError { msg } }
+	let .Some(token) = found else { fail GitHubError { msg: "no GitHub token (${hint("runners token < FILE")})" } }
+	let conf: str = "url = ${curl_quote("${c.api}/$scope/actions/runners$sub")}\nrequest = ${curl_quote(method)}\nmax-time = 30\nsilent\ninclude\nproto = \"=http,https\"\n"
+	for h in ["Accept: application/vnd.github+json", "Authorization: Bearer $token", "X-GitHub-Api-Version: $API_VERSION", "User-Agent: boxery-runners", "Expect:"] { conf.push("header = ${curl_quote(h)}\n") }
+	if body.len > 0 { conf.push("header = \"Content-Type: application/json\"\ndata-binary = ${curl_quote(body)}\n") }
+	let ran = try boxery.proc.run(.{ argv: ["curl", "-q", "-K", "-"], env: boxery.env_list(boxery.env_vars()), stdin: boxery.proc.In.Text { text: conf }, stderr: boxery.proc.Out.Null })
+	let .Ok(d) = ran else { fail GitHubError { msg: "$what: unreachable (curl is not installed)" } }
+	if d.code != 0 { fail GitHubError { msg: "$what: ${if d.code == 28 { "timed out" } else { "unreachable (curl exit ${d.code})" }}" } }
+	// Interim and proxy replies come first; the last header block is GitHub's.
+	let text = boxery.utf8(d.stdout)
+	let head: str = ""
+	while text.starts_with("HTTP/") {
+		head = boxery.before(text, "\r\n\r\n")
+		text = boxery.after(text, "\r\n\r\n")
+	}
+	let status = (try std.text.parse_i64(field(words(boxery.before(head, "\r\n")), 1))).ok() ?? 0
+	let value = boxery.js.parse(text) ?? .Null
+	if status >= 200 && status < 300 { return value }
+	let message: str = ""
+	let raw = boxery.js.str_of(value, "message")
+	for i in 0..raw.len { message.push(if raw.byte(i) < 32 || raw.byte(i) == 127 { " " } else { raw[i..i + 1] }) }
+	if message.len > 200 { message = boxery.utf8_cut(message, 200) }
+	fail GitHubError { msg: "$what: $status${if message.len > 0 { " $message" } else { "" }}", status, retry_after: retry_after(head, boxery.now_s()) }
+}
+priv fn digits(h: Map<str, str>, k: str) -> i64 { let v = boxery.env_get(h, k); if boxery.is_digits(v) { std.text.parse_i64(v) ?? -1 } else { -1 } }
+/// Seconds to wait before retrying, from a response's rate-limit headers (-1: nothing said).
+pub fn retry_after(head: str, now: i64) -> i64 {
+	let h: Map<str, str> = Map.new()
+	for l in std.text.split(head, "\r\n") { h.insert(std.text.ascii_lower_str(boxery.before(l, ":")), boxery.after(l, ":").trim()) }
+	if digits(h, "retry-after") >= 0 { return digits(h, "retry-after") }
+	let reset = digits(h, "x-ratelimit-reset")
+	if boxery.env_get(h, "x-ratelimit-remaining") == "0" && reset >= 0 { return if reset - now > 1 { reset - now } else { 1 } }
+	-1
+}
+/// A single-use runner registration.
+pub fn github_jit(rt: Rt, c: RunnerConfig, name: str, labels: Vec<str>) -> Jit needs { boxery.Sys } fails { GitHubError } {
+	let r = request(rt, c, "POST", "/generate-jitconfig", boxery.js.obj([("name", boxery.js.s(name)), ("runner_group_id", boxery.js.n(c.group)), ("labels", boxery.js.strs(labels)), ("work_folder", boxery.js.s("_work"))]).encode())?
+	let runner = get(r, "runner")
+	let encoded = boxery.js.str_of(r, "encoded_jit_config")
+	let .Some(id) = boxery.js.int_of(runner, "id") else { fail GitHubError { msg: "generate-jitconfig: unexpected response" } }
+	if encoded.len == 0 { fail GitHubError { msg: "generate-jitconfig: unexpected response" } }
+	let given = boxery.js.str_of(runner, "name")
+	Jit { id, name: if given.len > 0 { given } else { name.clone() }, encoded }
+}
+/// Every registered runner (all pages).
+pub fn github_list(rt: Rt, c: RunnerConfig) -> Vec<Registered> needs { boxery.Sys } fails { GitHubError } {
+	let out: Vec<Registered> = []
+	for page in 1..51 {
+		let r = request(rt, c, "GET", "?per_page=100&page=$page", "")?
+		let list = items(get(r, "runners"))
+		for x in list { out.push(Registered { id: boxery.js.int_of(x, "id") ?? 0, name: boxery.js.str_of(x, "name"), status: boxery.js.str_of(x, "status"), busy: get(x, "busy").as_bool() ?? false }) }
+		if list.len() < 100 || out.len().to_i64() >= (boxery.js.int_of(r, "total_count") ?? 0) { break }
+	}
+	out
+}
+/// Whether runner ID is on a job; false if there is no such runner.
+pub fn github_busy(rt: Rt, c: RunnerConfig, id: i64) -> bool needs { boxery.Sys } fails { GitHubError } {
+	try { get(request(rt, c, "GET", "/$id", "")?, "busy").as_bool() ?? false } catch { GitHubError { msg, status, retry_after } => { if status == 404 { return false }; fail GitHubError { msg, status, retry_after } } }
+}
+/// Delete runner ID; false if it was gone already.
+pub fn github_remove(rt: Rt, c: RunnerConfig, id: i64) -> bool needs { boxery.Sys } fails { GitHubError } {
+	try { let _ = request(rt, c, "DELETE", "/$id", "")?; true } catch { GitHubError { msg, status, retry_after } => { if status == 404 { return false }; fail GitHubError { msg, status, retry_after } } }
+}
+
+/// The JIT config with the runner's self-update turned off. The runner takes no --disableupdate with
+/// --jitconfig: it runs with the settings in .runner, so DisableUpdate is set there. The image is the source of
+/// truth for the runner's version, and an update would be lost with the next reset anyway. A config in a shape
+/// this doesn't know is passed on unchanged.
+pub fn disable_updates(encoded: str) -> str {
+	let text = boxery.utf8(boxery.unb64(encoded) ?? return encoded.clone())
+	let files = boxery.js.parse(text) ?? return encoded.clone()
+	let inner = boxery.js.str_of(files, ".runner")
+	if inner.len == 0 { return encoded.clone() }
+	let raw = boxery.utf8(boxery.unb64(inner) ?? return encoded.clone())
+	if raw.starts_with("\u{feff}") { raw = raw[3..raw.len].clone() }
+	let settings = boxery.js.parse(raw) ?? return encoded.clone()
+	if !(settings is .Object { .. }) { return encoded.clone() }
+	let fields: Vec<(str, std.json.Value)> = [(k.clone(), v.clone()) for (k, v) in entries(settings) if !std.text.eq_ignore_ascii_case(k, "disableupdate")]
+	fields.push(("DisableUpdate", boxery.js.b(true)))
+	let patched = boxery.b64(boxery.js.obj(fields).encode())
+	let out: Vec<(str, std.json.Value)> = [(k.clone(), if k == ".runner" { boxery.js.s(patched) } else { v.clone() }) for (k, v) in entries(files)]
+	boxery.b64(boxery.js.obj(out).encode())
+}
+/// The labels every runner gets: self-hosted, linux, the VM's architecture, boxery, then the configured ones
+/// (case-insensitively unique, like GitHub's).
+pub fn runner_labels(extra: Vec<str>, arch: str) -> Vec<str> {
+	let out: Vec<str> = ["self-hosted", "linux", arch.clone(), "boxery"]
+	for l in extra { if !out.any({ o => std.text.eq_ignore_ascii_case(o, l) }) { out.push(l.clone()) } }
+	out
+}
+/// GitHub's name for the VMs' architecture: the host's, or Lima's emulated one (BOXERY_LIMA_ARCH).
+pub fn guest_arch(rt: Rt) -> str needs { boxery.Sys } {
+	let lima: str = if boxery.env_get(rt.env, "BOXERY_BACKEND") == "lima" { boxery.env_get(rt.env, "BOXERY_LIMA_ARCH") } else { "" }
+	let arch = if lima.len > 0 { lima } else { arch_name() }
+	if arch == "arm64" || arch == "aarch64" { "arm64" } else { "x64" }
+}
