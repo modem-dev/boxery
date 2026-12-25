@@ -1,0 +1,117 @@
+/// What each VM is: one row per VM in the host's store (vm_records), written when the VM is made and deleted
+/// with it. kind and os are fixed for the VM's life. auto_delete_days: remove the VM once it has been stopped
+/// this long (autodelete.blood). No row (made outside boxery, or before any record): desktop, linux, no size.
+/// When a VM was last connected to isn't a row: `connect` (host/backend.sh) writes $CONF/last-connected/NAME.
+namespace boxery.host
+
+pub struct Record {
+	kind: str = "desktop", os: str = DEFAULT_OS, size: Option<SizeRecord> = .None,
+	created_at: Option<i64> = .None, created_by: Option<str> = .None,
+	auto_delete_days: Option<i64> = .None, stopped_since: Option<i64> = .None,
+}
+
+priv const COLS: str = "name, kind, os, shape, cpus, mem, disk, created_at, created_by, auto_delete_days, stopped_since"
+priv const UPSERT_SIZE: str = "INSERT INTO vm_records (name, kind, os, shape, cpus, mem, disk) VALUES (?, 'desktop', 'linux', ?, ?, ?, ?)
+	ON CONFLICT (name) DO UPDATE SET shape = excluded.shape, cpus = excluded.cpus, mem = excluded.mem, disk = excluded.disk"
+
+priv fn to_record(r: bsqlite.RowSet, i: u64) -> Record {
+	let size: Option<SizeRecord> = .None
+	if boxery.sql.int(r, i, 4) is .Some(cpus) {
+		size = .Some(SizeRecord { shape: boxery.sql.text(r, i, 3), size: Size { cpus, mem: boxery.sql.int(r, i, 5) ?? 0, disk: boxery.sql.int(r, i, 6) ?? 0 } })
+	}
+	Record { kind: boxery.sql.text(r, i, 1) ?? "desktop", os: boxery.sql.text(r, i, 2) ?? DEFAULT_OS, size, created_at: boxery.sql.int(r, i, 7),
+		created_by: boxery.sql.text(r, i, 8), auto_delete_days: boxery.sql.int(r, i, 9), stopped_since: boxery.sql.int(r, i, 10) }
+}
+priv fn size_params(name: str, s: Option<SizeRecord>) -> Vec<bsqlite.OwnedVal> {
+	let p: Vec<bsqlite.OwnedVal> = [boxery.sql.t(name)]
+	if s is .Some(x) { p.append_move([boxery.sql.topt(x.shape), boxery.sql.n(x.size.cpus), boxery.sql.n(x.size.mem), boxery.sql.n(x.size.disk)]) }
+	else { p.append_move([boxery.sql.null(), boxery.sql.null(), boxery.sql.null(), boxery.sql.null()]) }
+	p
+}
+priv fn known_os(os: str) fails { boxery.Fail } { if os != DEFAULT_OS { fail boxery.err("unknown guest OS: $os (known: $DEFAULT_OS)") } }
+
+/// NAME's record (the defaults without one).
+pub fn vm_record(rt: Rt, name: str) -> Record needs { boxery.Sys } fails { boxery.Fail } {
+	with_db(rt, { mut db =>
+		let r = boxery.sql.rows(mut db, "SELECT $COLS FROM vm_records WHERE name = ?", [boxery.sql.t(name)])?
+		if r.len() > 0 { to_record(r, 0) } else { Record {} }
+	})?
+}
+/// Every VM with a row.
+pub fn vm_records(mut db: bsqlite.Database) -> Map<str, Record> needs { boxery.Sys } fails { boxery.Fail } {
+	let r = boxery.sql.rows(mut db, "SELECT $COLS FROM vm_records ORDER BY name", [])?
+	let out: Map<str, Record> = Map.new()
+	for i in 0..r.len() { out.insert(boxery.sql.text(r, i, 0) ?? "", to_record(r, i)) }
+	out
+}
+/// The kind a VM made from IMAGE (VM@LABEL, or a VM's name) inherits: VM's. Fails if this boxery doesn't know
+/// that VM's OS.
+pub fn inherited_kind(rt: Rt, image: str) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let r = vm_record(rt, boxery.before(image, "@"))?
+	known_os(r.os)?
+	r.kind.clone()
+}
+/// A new VM's record, replacing any (ls may have recorded a size while the VM was being made).
+pub fn create_record(rt: Rt, name: str, kind: str, size: Option<SizeRecord>, created_by: Option<str>, auto_delete_days: Option<i64>) needs { boxery.Sys } fails { boxery.Fail } {
+	let p: Vec<bsqlite.OwnedVal> = [boxery.sql.t(name), boxery.sql.t(kind), boxery.sql.t(DEFAULT_OS)]
+	let s = size_params(name, size)
+	for i in 1..s.len() { p.push(s[i].clone()) }
+	p.append_move([boxery.sql.n(boxery.now_s()), boxery.sql.topt(created_by), boxery.sql.nopt(auto_delete_days)])
+	with_db(rt, { mut db => let _ = boxery.sql.run(mut db, "INSERT OR REPLACE INTO vm_records (name, kind, os, shape, cpus, mem, disk, created_at, created_by, auto_delete_days) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", p)? })?
+}
+/// Turn NAME's auto-delete on (DAYS) or off (None). Its time starts over.
+pub fn set_auto_delete(rt: Rt, name: str, days: Option<i64>) needs { boxery.Sys } fails { boxery.Fail } {
+	with_db(rt, { mut db => let _ = boxery.sql.run(mut db, "INSERT INTO vm_records (name, kind, os, auto_delete_days) VALUES (?, 'desktop', 'linux', ?)
+		ON CONFLICT (name) DO UPDATE SET auto_delete_days = excluded.auto_delete_days, stopped_since = NULL, stopped_seen = NULL", [boxery.sql.t(name), boxery.sql.nopt(days)])? })?
+}
+/// The reaper sees NAME stopped at AT. It looks every minute. A longer gap since it last saw the VM stopped
+/// (the host was off, the clock jumped) is time nobody could have used the VM in, or that never passed: not counted.
+pub fn note_stopped(mut db: bsqlite.Database, name: str, at: i64) needs { boxery.Sys } fails { boxery.Fail } {
+	let t = "$at"
+	let _ = boxery.sql.run(mut db, "UPDATE vm_records SET stopped_seen = $t, stopped_since = CASE WHEN stopped_since IS NULL OR stopped_seen IS NULL THEN $t
+		WHEN $t - stopped_seen NOT BETWEEN 0 AND 3600 THEN stopped_since + ($t - stopped_seen) ELSE stopped_since END WHERE name = ?", [boxery.sql.t(name)])?
+}
+/// NAME isn't stopped, or was just used: its auto-delete time starts over.
+pub fn clear_stopped(mut db: bsqlite.Database, name: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let _ = boxery.sql.run(mut db, "UPDATE vm_records SET stopped_since = NULL, stopped_seen = NULL WHERE name = ? AND stopped_since IS NOT NULL", [boxery.sql.t(name)])?
+}
+/// When a VM is due to be deleted, or None: kept, or not seen stopped.
+pub fn auto_delete_at(r: Record) -> Option<i64> { if r.auto_delete_days is .Some(d) && r.stopped_since is .Some(s) { .Some(s + d * 86400) } else { .None } }
+/// Who is making a VM, from the controller's BOXERY_BY: no control characters, at most 100, or None. A label
+/// for people to read, not an identity: anyone who can run boxery-host can set it.
+pub fn creator(by: str) -> Option<str> {
+	let clean: str = ""
+	for c in std.text.chars(by) { if !(c < 32 || (c >= 127 && c < 160)) && !is_format(c) { std.text.push_char(mut clean, c) } }
+	let s: str = clean.trim()
+	let out: str = ""
+	let n: u64 = 0
+	for c in std.text.chars(s) {
+		n = n + (if c > 65535 { 2 } else { 1 })
+		if n > 100 { break }
+		std.text.push_char(mut out, c)
+	}
+	if out.len > 0 { .Some(out) } else { .None }
+}
+/// Unicode category Cf: invisible marks that could reorder or hide what a person reads.
+priv fn is_format(c: std.text.Char) -> bool {
+	c == 173 || (c >= 1536 && c <= 1541) || c == 1564 || c == 1757 || c == 1807 || c == 6158 || (c >= 8203 && c <= 8207) || (c >= 8234 && c <= 8238)
+		|| (c >= 8288 && c <= 8303 && c != 8293) || c == 65279 || (c >= 65529 && c <= 65531) || (c >= 917504 && c <= 917631)
+}
+/// NAME's size changed.
+pub fn set_vm_size(rt: Rt, name: str, size: Size) needs { boxery.Sys } fails { boxery.Fail } {
+	with_db(rt, { mut db => let _ = boxery.sql.run(mut db, UPSERT_SIZE, size_params(name, .Some(SizeRecord { shape: .None, size: size.clone() })))? })?
+}
+/// Record NAME's size only if it has none yet, for callers that hold no VM lock (ls), so a concurrent
+/// new/resize always wins.
+pub fn add_vm_size(mut db: bsqlite.Database, name: str, size: Size) needs { boxery.Sys } fails { boxery.Fail } {
+	let _ = boxery.sql.run(mut db, "$UPSERT_SIZE WHERE vm_records.cpus IS NULL", size_params(name, .Some(SizeRecord { shape: .None, size: size.clone() })))?
+}
+pub fn delete_record(rt: Rt, name: str) needs { boxery.Sys } fails { boxery.Fail } {
+	with_db(rt, { mut db => let _ = boxery.sql.run(mut db, "DELETE FROM vm_records WHERE name = ?", [boxery.sql.t(name)])? })?
+}
+/// When NAME last got a new ssh connection, or None: never since this was recorded, or only before
+/// CREATED_AT (an earlier VM of the same name).
+pub fn last_connected(rt: Rt, name: str, created_at: Option<i64>) -> Option<i64> needs { boxery.Sys } {
+	let .Some(ms) = boxery.fs.mtime_ms("${rt.conf}/last-connected/$name") else { return .None }
+	if created_at is .Some(c) && ms / 1000 < c { .None } else { .Some(ms / 1000) }
+}

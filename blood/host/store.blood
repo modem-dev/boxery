@@ -1,0 +1,141 @@
+/// The host's SQLite store ($BOXERY_CONF/leases.db): its schema, version and migrations, and the copy an
+/// upgrade takes and restores. The same file and schema as the Node host's, which may have it open too.
+namespace boxery.host
+
+/// PRAGMA user_version. A store newer than this is refused rather than misread.
+pub const SCHEMA_VERSION: i64 = 4
+
+priv const SCHEMA_V1: [str; 4] = [
+	"CREATE TABLE IF NOT EXISTS vms (
+		name TEXT PRIMARY KEY,
+		state TEXT NOT NULL CHECK (state IN ('FREE','ACQUIRING','LEASED','RESETTING','BROKEN')),
+		gen INTEGER NOT NULL DEFAULT 0,
+		lease_id TEXT UNIQUE,
+		holder TEXT, pubkey TEXT,
+		acquired_at INTEGER, expires_at INTEGER, boot_id TEXT,
+		updated_at INTEGER NOT NULL, epoch TEXT
+	)",
+	"CREATE TABLE IF NOT EXISTS operations (
+		id TEXT PRIMARY KEY, command TEXT NOT NULL, resources TEXT NOT NULL, env TEXT NOT NULL,
+		owner INTEGER NOT NULL, owner_start TEXT NOT NULL, boot TEXT NOT NULL,
+		child INTEGER, child_start TEXT, created_at INTEGER NOT NULL
+	)",
+	"CREATE TABLE IF NOT EXISTS operation_locks (resource TEXT PRIMARY KEY, operation_id TEXT NOT NULL)",
+	"CREATE TABLE IF NOT EXISTS operation_intents (
+		seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+		operation_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL
+	)",
+]
+// v2: what each VM is (vm_records.blood). A size is all there or not at all.
+priv const SCHEMA_V2: str = "CREATE TABLE IF NOT EXISTS vm_records (
+		name TEXT PRIMARY KEY,
+		kind TEXT NOT NULL CHECK (kind IN ('desktop','headless')),
+		os TEXT NOT NULL,
+		shape TEXT, cpus INTEGER, mem INTEGER, disk INTEGER,
+		CHECK ((cpus IS NULL AND mem IS NULL AND disk IS NULL AND shape IS NULL) OR (cpus IS NOT NULL AND mem IS NOT NULL AND disk IS NOT NULL))
+	)"
+// v3: when each VM was made and by whom. v4: auto-delete. Only missing columns are added.
+priv const NEW_COLUMNS: [(i64, str, str); 5] = [
+	(3, "created_at", "INTEGER"), (3, "created_by", "TEXT"),
+	(4, "auto_delete_days", "INTEGER"), (4, "stopped_since", "INTEGER"), (4, "stopped_seen", "INTEGER"),
+]
+
+pub fn schema_version(mut db: bsqlite.Database) -> i64 needs { boxery.Sys } fails { boxery.Fail } {
+	let r = boxery.sql.rows(mut db, "PRAGMA user_version", [])?
+	boxery.sql.int(r, 0, 0) ?? 0
+}
+priv fn check_version(file: str, v: i64) fails { boxery.Fail } {
+	if v <= SCHEMA_VERSION { return }
+	fail boxery.err("$file has schema version $v, newer than this boxery understands ($SCHEMA_VERSION): a newer release wrote it. Upgrade boxery, or restore the copy taken before the upgrade (see Upgrading in docs/install.md)")
+}
+
+/// v1 → v2: the record files next to the store (vm-kind/NAME, vm-os/NAME, vm-shapes/NAME.json) become rows.
+/// A file that can't be read counts as missing: one bad file must not keep the store from opening.
+priv fn import_record_files(mut db: bsqlite.Database, conf: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let names: Vec<str> = []
+	for (dir, ext) in [("vm-kind", ""), ("vm-os", ""), ("vm-shapes", ".json")] {
+		for f in boxery.fs.names("$conf/$dir") {
+			if !f.ends_with(ext) { continue }
+			let name: str = f[0..f.len - ext.len].clone()
+			if boxery.is_name(name) && !names.contains(name) { names.push(name) }
+		}
+	}
+	for name in names {
+		let kind = (boxery.fs.read("$conf/vm-kind/$name") ?? "").trim()
+		let os = (boxery.fs.read("$conf/vm-os/$name") ?? "").trim()
+		let size: Vec<bsqlite.OwnedVal> = [boxery.sql.null(), boxery.sql.null(), boxery.sql.null(), boxery.sql.null()]
+		if (try std.json.Value.parse(boxery.fs.read("$conf/vm-shapes/$name.json") ?? "")) is .Ok(r) {
+			let (c, m, d) = (boxery.js.count(r, "cpus"), boxery.js.count(r, "mem"), boxery.js.count(r, "disk"))
+			if c is .Some(cpus) && m is .Some(mem) && d is .Some(disk) {
+				let shape = boxery.js.str_of(r, "shape")
+				size = [if shape.len > 0 { boxery.sql.t(shape) } else { boxery.sql.null() }, boxery.sql.n(cpus), boxery.sql.n(mem), boxery.sql.n(disk)]
+			}
+		}
+		let p: Vec<bsqlite.OwnedVal> = [boxery.sql.t(name), boxery.sql.t(if kind == "headless" { "headless" } else { "desktop" }), boxery.sql.t(if os.len > 0 { os } else { DEFAULT_OS })]
+		p.append_move(move size)
+		let _ = boxery.sql.run(mut db, "INSERT OR IGNORE INTO vm_records (name, kind, os, shape, cpus, mem, disk) VALUES (?, ?, ?, ?, ?, ?, ?)", p)?
+	}
+}
+/// After the import has committed: DIR → DIR.imported, so the files can't be imported again. Best effort.
+priv fn retire_record_files(conf: str) needs { boxery.Sys } {
+	for d in ["vm-kind", "vm-os", "vm-shapes"] {
+		let from = "$conf/$d"
+		if !boxery.fs.exists(from) { continue }
+		let _ = try boxery.fs.remove("$from.imported")
+		let _ = try boxery.fs.rename(from, "$from.imported")
+	}
+}
+
+/// Under the write lock: another opener may have migrated it by now. True if it imported the record files.
+priv fn migrate(mut db: bsqlite.Database, file: str) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	let v = schema_version(mut db)?
+	check_version(file, v)?
+	if v < 1 { for s in SCHEMA_V1 { boxery.sql.exec(mut db, s)? } }
+	if v < 2 {
+		boxery.sql.exec(mut db, SCHEMA_V2)?
+		import_record_files(mut db, std.path.parent(file) ?? ".")?
+	}
+	if v < SCHEMA_VERSION {
+		let info = boxery.sql.rows(mut db, "PRAGMA table_info(vm_records)", [])?
+		let have = [boxery.sql.text(info, i, 1) ?? "" for i in 0..info.len()]
+		for (since, col, kind) in NEW_COLUMNS {
+			if v < since && !have.contains(col) { boxery.sql.exec(mut db, "ALTER TABLE vm_records ADD COLUMN $col $kind")? }
+		}
+		boxery.sql.exec(mut db, "PRAGMA user_version = $SCHEMA_VERSION")?
+	}
+	v < 2
+}
+
+/// Open the store, making or migrating it as needed. The caller closes it.
+pub fn open_store(file: str) -> bsqlite.Database needs { boxery.Sys } fails { boxery.Fail } {
+	let db = open_file(file)?
+	errdefer bsqlite.Database.close(move db)
+	db.set_busy_timeout(std.time.millis(15000))
+	retry_busy(mut db, "PRAGMA journal_mode = WAL")?
+	let v = schema_version(mut db)?
+	check_version(file, v)?
+	// Only the opener whose migration imported retires the files, and only once that has committed.
+	if v == SCHEMA_VERSION { return db }
+	let imported = boxery.sql.tx(mut db, { mut d => migrate(mut d, file)? })?
+	if imported { retire_record_files(std.path.parent(file) ?? ".") }
+	db
+}
+priv fn open_file(file: str) -> bsqlite.Database needs { boxery.Sys } fails { boxery.Fail } {
+	for _ in 0..200 {
+		try { return bsqlite.Database.open_rw(file)? } catch {
+			bsqlite.Error.Busy => boxery.sleep_ms(40),
+			e => fail boxery.err("cannot open $file: $e"),
+		}
+	}
+	fail boxery.err("database is locked")
+}
+/// Changing journal mode can answer busy at once, without the busy timeout.
+priv fn retry_busy(mut db: bsqlite.Database, sql: str) needs { boxery.Sys } fails { boxery.Fail } {
+	for _ in 0..200 {
+		try { let _ = db.exec(sql)?; return } catch {
+			bsqlite.Error.Busy => boxery.sleep_ms(40),
+			e => fail boxery.sql.why(e, sql),
+		}
+	}
+	fail boxery.err("database is locked")
+}

@@ -1,0 +1,11 @@
+/// boxery in Blood: an experimental port of the Node host, controller and MCP server.
+Package {
+    name: "boxery"
+    src: "."
+    entry: "boxery.host.main"
+    toolchain: "0.0.22"
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    ffi: Ffi { symbols: ["fchmod", "posix_spawn_file_actions_addclose", "isatty", "getuid", "getpid", "setpriority"] }
+}

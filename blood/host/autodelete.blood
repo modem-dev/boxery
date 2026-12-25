@@ -1,0 +1,63 @@
+/// Auto-delete: a VM whose owner opted in is removed once it has been stopped for that many days. Never a
+/// running VM, a pool VM, or one with snapshots. The reaper (every minute) notes when it first sees such a VM
+/// stopped, forgets that when it sees it in any other state, and removes it when the time is up. Any command that
+/// changes or copies the VM starts the time over too. The removal checks everything again under the VM's
+/// lifecycle lock, so a command that got there first wins.
+namespace boxery.host
+
+/// auto-delete NAME [DAYS|off]
+pub fn auto_delete(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	if field(args, 0).len == 0 || args.len() > 2 { fail usage("auto-delete") }
+	let name = boxery.valid_name(args[0])?
+	let value = if args.len() > 1 { args[1].clone() } else { "$AUTO_DELETE_DAYS" }
+	let days: Option<i64> = .None
+	if value != "off" {
+		let n = if value.len <= 3 && boxery.is_digits(value) { std.text.parse_i64(value) ?? 0 } else { 0 }
+		if n < 1 || n > 365 { fail boxery.err("auto-delete takes a number of days from 1 to 365, or off") }
+		days = .Some(n)
+	}
+	existing(rt, name)?
+	if days is .Some(d) {
+		if pool_row(rt, name)? is .Some(_) { fail boxery.err("$name is a pool VM: it is reset after each lease, not deleted") }
+		set_auto_delete(rt, name, days)? // the time starts now, even for a VM stopped long ago
+		boxery.log("$name will be deleted once it has been stopped for $d day(s); keep it with: ${hint("auto-delete $name off")}")
+	} else {
+		set_auto_delete(rt, name, .None)?
+		boxery.log("$name is kept until you remove it")
+	}
+}
+priv fn is_due(rt: Rt, name: str) -> bool needs { boxery.Sys } fails { boxery.Fail } { if auto_delete_at(vm_record(rt, name)?) is .Some(at) { at <= now() } else { false } }
+priv fn has_images(images: Vec<Image>, name: str) -> bool { images.any({ i => i.image.starts_with("$name@") }) }
+
+/// One reaper pass. One VM's failure doesn't stop the others.
+pub fn sweep_auto_delete(rt: Rt) needs { boxery.Sys } fails { boxery.Fail } {
+	let opted: Vec<str> = []
+	with_db(rt, { mut db => vm_records(mut db)? })?.for_each { name, r => if r.auto_delete_days is .Some(_) { opted.push(name.clone()) } }
+	if opted.len() == 0 { return } // the usual case costs no backend call
+	let vms = list_vms(rt, false)?
+	let due: Vec<str> = []
+	for name in opted {
+		let .Some(vm) = find_vm(vms, name) else { continue } // gone from the backend: drift repair's
+		if stopped_as(rt, vm.state).len == 0 || pool_row(rt, name)? is .Some(_) { with_db(rt, { mut db => clear_stopped(mut db, name)? })?; continue }
+		with_db(rt, { mut db => note_stopped(mut db, name, now())? })?
+		if is_due(rt, name)? { due.push(name.clone()) }
+	}
+	if due.len() == 0 { return }
+	let images = list_images(rt, false)?
+	for name in due {
+		if has_images(images, name) { continue } // kept while it has snapshots
+		// In use by another operation: that starts its time over, and waiting for it would hold up the reaper.
+		if with_db(rt, { mut db => boxery.sql.rows(mut db, "SELECT 1 FROM operation_locks WHERE resource IN (?, '*')", [boxery.sql.t(name)])?.len() })? > 0 { continue }
+		try { lock(rt, name, "_auto_delete", [name.clone()])? } catch { boxery.Fail { msg, .. } => boxery.log("auto-delete of $name failed: $msg; the next run looks again") }
+	}
+}
+/// Held-lock callback: remove NAME if it is still due.
+pub fn auto_delete_held(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = field(args, 0)
+	require_lock(rt, name)?
+	if !is_due(rt, name)? || pool_row(rt, name)? is .Some(_) { return }
+	let .Some(vm) = find_vm(list_vms(rt, false)?, name) else { return }
+	if stopped_as(rt, vm.state).len == 0 || has_images(list_images(rt, false)?, name) { return }
+	boxery.log("$name has been stopped for ${vm_record(rt, name)?.auto_delete_days ?? 0} day(s): deleting it (auto-delete)")
+	remove_vm(rt, name, "auto-delete")?
+}

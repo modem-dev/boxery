@@ -1,0 +1,182 @@
+/// Which pool VM is held by whom, until when: one row per pool VM in `vms`.
+///
+/// Every change is one BEGIN IMMEDIATE transaction and bumps the row's generation. Side effects (installing
+/// a lease key, reverting the VM) happen between transactions, and their outcome is committed only if the
+/// generation is still the one the caller saw, so a racing acquire/release/reap has one winner.
+///
+///   FREE → ACQUIRING → LEASED → RESETTING → FREE (or BROKEN)
+namespace boxery.host
+
+pub const TTL_MIN: i64 = 60
+pub const TTL_MAX: i64 = 28800
+/// An ACQUIRING or RESETTING row older than this many seconds is taken as abandoned.
+pub const STALE_SECS: i64 = 300
+
+pub struct Lease {
+	name: str, state: str, gen: i64, lease_id: Option<str>, holder: Option<str>, pubkey: Option<str>,
+	acquired_at: Option<i64>, expires_at: Option<i64>, boot_id: Option<str>, updated_at: i64, epoch: str,
+}
+/// What an acquirer gets (its row is ACQUIRING at GEN).
+pub struct Claim { name: str, gen: i64, epoch: str, lease_id: str, expires_at: i64 }
+/// A row moved to RESETTING at GEN; finish_lease it with that gen.
+pub struct Ticket { name: str, gen: i64, epoch: str, reason: str = "" }
+
+priv const LEASE_COLS: str = "name, state, gen, lease_id, holder, pubkey, acquired_at, expires_at, boot_id, updated_at, epoch"
+priv fn lease_rows(mut db: bsqlite.Database, tail: str, move params: Vec<bsqlite.OwnedVal>) -> Vec<Lease> needs { boxery.Sys } fails { boxery.Fail } {
+	let r = boxery.sql.rows(mut db, "SELECT $LEASE_COLS FROM vms $tail", params)?
+	[Lease {
+		name: boxery.sql.text(r, i, 0) ?? "", state: boxery.sql.text(r, i, 1) ?? "", gen: boxery.sql.int(r, i, 2) ?? 0,
+		lease_id: boxery.sql.text(r, i, 3), holder: boxery.sql.text(r, i, 4), pubkey: boxery.sql.text(r, i, 5),
+		acquired_at: boxery.sql.int(r, i, 6), expires_at: boxery.sql.int(r, i, 7), boot_id: boxery.sql.text(r, i, 8),
+		updated_at: boxery.sql.int(r, i, 9) ?? 0, epoch: boxery.sql.text(r, i, 10) ?? "",
+	} for i in 0..r.len()]
+}
+priv fn first(rows: Vec<Lease>) -> Option<Lease> { if rows.len() > 0 { .Some(rows[0].clone()) } else { .None } }
+
+pub fn add_lease(mut db: bsqlite.Database, name: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let _ = boxery.sql.run(mut db, "INSERT INTO vms (name, state, gen, updated_at, epoch) VALUES (?, 'FREE', 0, ?, ?)",
+		[boxery.sql.t(name), boxery.sql.n(now()), boxery.sql.t(boxery.random_hex(16)?)])?
+}
+/// NAME's row, or None when it isn't in the pool.
+pub fn get_lease(mut db: bsqlite.Database, name: str) -> Option<Lease> needs { boxery.Sys } fails { boxery.Fail } {
+	first(lease_rows(mut db, "WHERE name = ?", [boxery.sql.t(name)])?)
+}
+pub fn find_lease(mut db: bsqlite.Database, lease: str) -> Option<Lease> needs { boxery.Sys } fails { boxery.Fail } {
+	first(lease_rows(mut db, "WHERE lease_id = ?", [boxery.sql.t(lease)])?)
+}
+pub fn all_leases(mut db: bsqlite.Database) -> Vec<Lease> needs { boxery.Sys } fails { boxery.Fail } { lease_rows(mut db, "ORDER BY name", [])? }
+
+pub fn remove_lease(mut db: bsqlite.Database, name: str, force: bool) needs { boxery.Sys } fails { boxery.Fail } {
+	boxery.sql.tx(mut db, { mut d =>
+		let .Some(r) = get_lease(mut d, name)? else { fail boxery.err("$name is not a pool VM") }
+		if !force && r.state != "FREE" && r.state != "BROKEN" { fail boxery.err("$name is ${r.state}; release it first (or --force)") }
+		let _ = boxery.sql.run(mut d, "DELETE FROM vms WHERE name = ?", [boxery.sql.t(name)])?
+	})?
+}
+/// Every row HOLDER has, in any state: what a restarted holder still owns.
+pub fn held_by(mut db: bsqlite.Database, holder: str) -> Vec<Lease> needs { boxery.Sys } fails { boxery.Fail } {
+	lease_rows(mut db, "WHERE holder = ? ORDER BY name", [boxery.sql.t(holder)])?
+}
+
+pub fn clamp_ttl(ttl: i64) -> i64 { if ttl < TTL_MIN { TTL_MIN } else if ttl > TTL_MAX { TTL_MAX } else { ttl } }
+/// ^[A-Za-z0-9._@:/+-]{1,128}$
+pub fn is_holder(s: str) -> bool {
+	if s.len == 0 || s.len > 128 { return false }
+	for i in 0..s.len { if !std.text.is_ascii_alnum(s.byte(i)) && !"._@:/+-".contains(s[i..i + 1]) { return false } }
+	true
+}
+/// An ssh public key line: a known type, 20 or more base64 characters, and an optional comment.
+pub fn is_pubkey(s: str) -> bool {
+	let kind = boxery.before(s, " ")
+	let known: Vec<str> = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa"]
+	if !known.any({ k => k == kind }) { return false }
+	let rest = boxery.after(s, " ")
+	let n: u64 = 0
+	while n < rest.len && (std.text.is_ascii_alnum(rest.byte(n)) || rest.byte(n) == 43 || rest.byte(n) == 47 || rest.byte(n) == 61) { n = n + 1 }
+	if n < 20 || rest.contains("\n") { return false }
+	let spare = if n < rest.len && rest.byte(n) == 32 { n + 1 } else { n }
+	boxery.js_len(rest[spare..rest.len]) <= 200
+}
+
+/// FREE → ACQUIRING for the least recently used free VM; None when the pool is exhausted. ONLY: one of these
+/// VMs and no other.
+pub fn claim(mut db: bsqlite.Database, holder: str, ttl: i64, pubkey: str, only: Option<Vec<str>>) -> Option<Claim> needs { boxery.Sys } fails { boxery.Fail } {
+	if !is_holder(holder) { fail boxery.err("invalid holder \"$holder\"") }
+	if !is_pubkey(pubkey) { fail boxery.err("invalid ssh public key") }
+	let which: str = ""
+	let params: Vec<bsqlite.OwnedVal> = []
+	if only is .Some(names) {
+		if names.len() == 0 || !names.all({ n => boxery.is_name(n) }) { fail boxery.err("invalid VM list") }
+		which = "AND name IN (${std.text.repeat("?,", names.len() - 1)}?)"
+		for n in names { params.push(boxery.sql.t(n)) }
+	}
+	let t = now()
+	let exp = t + clamp_ttl(ttl)
+	let boot = boot_id()?
+	let lease = "l-${boxery.random_hex(16)?}"
+	boxery.sql.tx(mut db, { mut d =>
+		let r = boxery.sql.rows(mut d, "SELECT name, gen, epoch FROM vms WHERE state = 'FREE' AND NOT EXISTS (SELECT 1 FROM operation_locks WHERE resource = vms.name) $which ORDER BY updated_at, name LIMIT 1", params)?
+		if r.len() == 0 { Option<Claim>.None } else {
+			let name = boxery.sql.text(r, 0, 0) ?? ""
+			let gen = boxery.sql.int(r, 0, 1) ?? 0
+			let _ = boxery.sql.run(mut d, "UPDATE vms SET state='ACQUIRING', gen=gen+1, lease_id=?, holder=?, pubkey=?, acquired_at=?, expires_at=?, boot_id=?, updated_at=? WHERE name=? AND gen=? AND state='FREE'",
+				[boxery.sql.t(lease), boxery.sql.t(holder), boxery.sql.t(pubkey), boxery.sql.n(t), boxery.sql.n(exp), boxery.sql.t(boot), boxery.sql.n(t), boxery.sql.t(name), boxery.sql.n(gen)])?
+			.Some(Claim { name, gen: gen + 1, epoch: boxery.sql.text(r, 0, 2) ?? "", lease_id: lease.clone(), expires_at: exp })
+		}
+	})?
+}
+/// ACQUIRING(gen) → LEASED. False if someone else moved the row on.
+pub fn commit_lease(mut db: bsqlite.Database, name: str, gen: i64) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	boxery.sql.run(mut db, "UPDATE vms SET state='LEASED', gen=gen+1, updated_at=? WHERE name=? AND gen=? AND state='ACQUIRING' AND expires_at>? AND boot_id=?",
+		[boxery.sql.n(now()), boxery.sql.t(name), boxery.sql.n(gen), boxery.sql.n(now()), boxery.sql.t(boot_id()?)])? == 1
+}
+/// Extend a live lease; its VM's name and new expiry.
+pub fn renew_lease(mut db: bsqlite.Database, lease: str, ttl: i64) -> (str, i64) needs { boxery.Sys } fails { boxery.Fail } {
+	let t = now()
+	let boot = boot_id()?
+	boxery.sql.tx(mut db, { mut d =>
+		let .Some(r) = find_lease(mut d, lease)? else { fail boxery.err("unknown lease (released, expired and reset, or never existed)") }
+		if r.state != "LEASED" { fail boxery.err("lease is ${r.state}") }
+		if (r.expires_at ?? 0) <= t { fail boxery.err("lease expired") }
+		if (r.boot_id ?? "") != boot { fail boxery.err("host rebooted; lease is void") }
+		let exp = t + clamp_ttl(ttl)
+		let _ = boxery.sql.run(mut d, "UPDATE vms SET expires_at=?, updated_at=? WHERE name=?", [boxery.sql.n(exp), boxery.sql.n(t), boxery.sql.t(r.name)])?
+		(r.name.clone(), exp)
+	})?
+}
+priv fn to_resetting(mut db: bsqlite.Database, name: str, gen: i64) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	boxery.sql.run(mut db, "UPDATE vms SET state='RESETTING', gen=gen+1, lease_id=NULL, pubkey=NULL, expires_at=NULL, updated_at=? WHERE name=? AND gen=?",
+		[boxery.sql.n(now()), boxery.sql.t(name), boxery.sql.n(gen)])? == 1
+}
+/// Release: this lease's row → RESETTING. The lease id stops working at once.
+pub fn begin_reset(mut db: bsqlite.Database, lease: str) -> Ticket needs { boxery.Sys } fails { boxery.Fail } {
+	boxery.sql.tx(mut db, { mut d =>
+		let .Some(r) = find_lease(mut d, lease)? else { fail boxery.err("unknown or inactive lease") }
+		if r.state != "LEASED" && r.state != "ACQUIRING" { fail boxery.err("unknown or inactive lease") }
+		let _ = to_resetting(mut d, r.name, r.gen)?
+		Ticket { name: r.name.clone(), gen: r.gen + 1, epoch: r.epoch.clone() }
+	})?
+}
+/// After a failed acquire: ACQUIRING(gen) → RESETTING, only if nobody else touched the row.
+pub fn begin_reset_name(mut db: bsqlite.Database, name: str, gen: i64) -> Ticket needs { boxery.Sys } fails { boxery.Fail } {
+	boxery.sql.tx(mut db, { mut d =>
+		let .Some(r) = get_lease(mut d, name)? else { fail boxery.err("fenced: row changed") }
+		if r.gen != gen || r.state != "ACQUIRING" { fail boxery.err("fenced: row changed") }
+		let _ = to_resetting(mut d, name, gen)?
+		Ticket { name: name.clone(), gen: gen + 1, epoch: r.epoch.clone() }
+	})?
+}
+priv fn reset_reason(r: Lease, t: i64, boot: str) -> Option<str> {
+	if r.state == "LEASED" && (r.expires_at ?? 0) <= t { return .Some("expired") }
+	if r.state == "LEASED" && (r.boot_id ?? "") != boot { return .Some("host rebooted") }
+	if (r.state == "ACQUIRING" || r.state == "RESETTING") && r.updated_at < t - STALE_SECS { return .Some("stale ${r.state}") }
+	.None
+}
+/// Rows that look due for a reset. Observation only: take the VM's lock, then claim_due.
+pub fn candidates(mut db: bsqlite.Database) -> Vec<Lease> needs { boxery.Sys } fails { boxery.Fail } {
+	let boot = boot_id()?
+	let t = now()
+	[r.clone() for r in lease_rows(mut db, "", [])? if reset_reason(r, t, boot) is .Some(_)]
+}
+/// Claim NAME's reset, checking its generation, incarnation and deadline again under the lock.
+pub fn claim_due(mut db: bsqlite.Database, name: str, gen: i64, epoch: str) -> Option<Ticket> needs { boxery.Sys } fails { boxery.Fail } {
+	let boot = boot_id()?
+	boxery.sql.tx(mut db, { mut d =>
+		let found: Option<Ticket> = .None
+		if get_lease(mut d, name)? is .Some(r) && r.gen == gen && r.epoch == epoch && reset_reason(r, now(), boot) is .Some(reason) {
+			if to_resetting(mut d, name, gen)? { found = .Some(Ticket { name: name.clone(), gen: gen + 1, epoch: epoch.clone(), reason }) }
+		}
+		found
+	})?
+}
+/// RESETTING(gen) → FREE or BROKEN. False if fenced (a newer reset took over).
+pub fn finish_lease(mut db: bsqlite.Database, name: str, gen: i64, state: str) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	if state != "FREE" && state != "BROKEN" { fail boxery.err("finish: state must be FREE or BROKEN") }
+	boxery.sql.run(mut db, "UPDATE vms SET state=?, gen=gen+1, lease_id=NULL, holder=NULL, pubkey=NULL, acquired_at=NULL, expires_at=NULL, boot_id=NULL, updated_at=? WHERE name=? AND gen=? AND state='RESETTING'",
+		[boxery.sql.t(state), boxery.sql.n(now()), boxery.sql.t(name), boxery.sql.n(gen)])? == 1
+}
+/// The VM vanished from the backend: fence its row (any lease ends) until someone repairs it.
+pub fn mark_missing(mut db: bsqlite.Database, name: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let _ = boxery.sql.run(mut db, "UPDATE vms SET state='BROKEN', gen=gen+1, lease_id=NULL, holder=NULL, pubkey=NULL, acquired_at=NULL, expires_at=NULL, boot_id=NULL, updated_at=? WHERE name=? AND state!='BROKEN'",
+		[boxery.sql.n(now()), boxery.sql.t(name)])?
+}

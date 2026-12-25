@@ -1,0 +1,158 @@
+/// Read-only discovery and early setup validation. Local probes only: never source a backend, create
+/// directories, contact a provider, start services, or infer account entitlements from credentials.
+namespace boxery.host
+
+pub fn os_name() -> str { if std.os.linux() { "linux" } else { "darwin" } }
+/// This machine's CPU as Node spells it.
+pub fn arch_name() -> str needs { boxery.Sys } {
+	let name = std.os.UtsName { bytes: [0; 1536] }
+	let _ = std.os.UnameSys.uname(mut name)
+	match std.os.uts_arch(name) { .Some(.X86_64) => "x64", .Some(.Aarch64) => "arm64", _ => "unknown" }
+}
+pub fn declarations() -> std.json.Value { boxery.js.parse(DECLARATIONS) ?? .Null }
+/// BACKEND's declaration. Out-of-tree backends (a .sh file in host/backends/) have none; they run unchecked.
+pub fn declaration(backend: str) -> Option<std.json.Value> { if declarations().get_view(backend) is .Some(d) { .Some(d.to_owned()) } else { .None } }
+
+pub fn get(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null } }
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> {
+	let out: Vec<std.json.Value> = []
+	if v is .List { .. } { for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.to_owned()) } } }
+	out
+}
+pub fn entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+	let out: Vec<(str, std.json.Value)> = []
+	if v is .Object { keys, values } { for i in 0..std.buf.len(keys) { out.push((keys[i].clone(), values[i].clone())) } }
+	out
+}
+priv fn matches(p: std.json.Value, os: str, arch: str) -> bool {
+	let (a, b) = (boxery.js.str_of(p, "os"), boxery.js.str_of(p, "arch"))
+	(a == "*" || a == os) && (b == "*" || b == arch)
+}
+priv fn platforms(v: std.json.Value) -> str { std.text.join(["${boxery.js.str_of(p, "os")}/${boxery.js.str_of(p, "arch")}" for p in items(v)], ", ") }
+
+/// Whether REQUIREMENT is there; None when only a person can tell.
+priv fn probe(env: Map<str, str>, node: str, r: std.json.Value) -> Option<bool> needs { boxery.Sys } {
+	let (kind, id) = (boxery.js.str_of(r, "kind"), boxery.js.str_of(r, "id"))
+	// Backend helpers use the host's pinned Node, not whichever node happens to be on PATH.
+	if kind == "tool" && id == "node" { return .Some(boxery.fs.executable(node)) }
+	if kind == "tool" { return .Some(on_path(env, id)) }
+	if kind == "device" { // readable and writable
+		let fd = std.os.Libc.open(id, 2, 0u32) ?? return .Some(false)
+		boxery.proc.close_raw(fd)
+		return .Some(true)
+	}
+	.None
+}
+/// The PATH backend.sh runs with: on macOS it appends Homebrew, which sshd's bare PATH lacks (#143).
+pub fn on_path(env: Map<str, str>, tool: str) -> bool needs { boxery.Sys } {
+	let dirs = [d.clone() for d in std.text.split(boxery.env_get(env, "PATH"), ":")]
+	if !std.os.linux() { dirs.append_move(["/opt/homebrew/bin", "/usr/local/bin"]) }
+	for d in dirs { if boxery.fs.executable("${if d.len > 0 { d.clone() } else { "." }}/$tool") { return true } }
+	false
+}
+
+pub struct Report { backend: std.json.Value, os: str, arch: str, runtime: str, supported: bool, tested: bool, requirements: Vec<std.json.Value>, capabilities: Vec<(str, std.json.Value)> }
+pub fn assess(rt: Rt, d: std.json.Value) -> Report needs { boxery.Sys } {
+	let (os, arch) = (os_name(), arch_name())
+	let rd = get(d, "runtime")
+	let default = boxery.js.str_of(rd, "default")
+	let vmtype = boxery.env_get(rt.env, "BOXERY_LIMA_VMTYPE")
+	let runtime: str = if default != "platform" { default } else if vmtype.len > 0 { vmtype } else if os == "darwin" { "vz" } else { "qemu" }
+	let options = boxery.js.str_list(get(rd, "options"))
+	let limits = get(get(rd, "platforms"), runtime)
+	let supported = items(get(d, "supported")).any({ p => matches(p, os, arch) }) && options.any({ o => o == runtime }) && (limits is .Null || items(limits).any({ p => matches(p, os, arch) }))
+	let tested = items(get(d, "tested")).any({ t => matches(get(t, "host"), os, arch) && boxery.js.str_of(t, "runtime") == runtime })
+	let node = node_path(rt)
+	let requirements: Vec<std.json.Value> = []
+	let facts: Map<str, bool> = Map.new()
+	for r in items(get(d, "requirements")) {
+		let when = get(r, "when")
+		let applicable = when is .Null || matches(when, os, arch)
+		let found: Option<bool> = if applicable && supported { probe(rt.env, node, r) } else { .None }
+		let fields = entries(r)
+		fields.push(("status", boxery.js.s(if !applicable { "not-applicable" } else if found is .Some(f) { if f { "met" } else { "missing" } } else { "unknown" })))
+		if applicable && found is .Some(f) { facts.insert(boxery.js.str_of(r, "id"), f) }
+		requirements.push(boxery.js.obj(fields))
+	}
+	let capabilities: Vec<(str, std.json.Value)> = []
+	for (id, c) in entries(get(d, "capabilities")) {
+		// Unknown prerequisites must never become unconditional true (or false).
+		let (missing, unknown): (Vec<str>, Vec<str>) = ([], [])
+		for q in boxery.js.str_list(get(c, "requires")) { if facts.lookup_str(q) is .Some(f) { if !f { missing.push(q.clone()) } } else { unknown.push(q.clone()) } }
+		let fields = entries(c)
+		fields.push(("availability", boxery.js.s(if boxery.js.str_of(c, "status") == "unsupported" || missing.len() > 0 { "unavailable" } else if unknown.len() > 0 { "unknown" } else { "available" })))
+		fields.push(("missing", boxery.js.strs(missing)))
+		fields.push(("unknown", boxery.js.strs(unknown)))
+		capabilities.push((id.clone(), boxery.js.obj(fields)))
+	}
+	Report { backend: d.clone(), os, arch, runtime, supported, tested, requirements, capabilities }
+}
+
+/// Fail before changes, while still explaining configurations not validated by Boxery.
+pub fn check_backend(rt: Rt) needs { boxery.Sys } fails { boxery.Fail } {
+	let b = rt.backend.clone()
+	if b == "fake" { return } // internal test fixture, not a user-facing backend
+	let .Some(d) = declaration(b) else { return boxery.log("warning: $b has no declaration in backends/index.mjs; skipping its preflight") }
+	let r = assess(rt, d)
+	let options = boxery.js.str_list(get(get(d, "runtime"), "options"))
+	if !options.any({ o => o == r.runtime }) { fail boxery.err("$b: unsupported runtime '${r.runtime}'; use ${std.text.join(options, " or ")}") }
+	if !r.supported { fail boxery.err("$b does not support boxery-host configuration ${r.os}/${r.arch} with ${r.runtime}. Supported host platforms: ${platforms(get(d, "supported"))}. Run boxery-host on a supported machine (a remote host is fine; the controller OS does not constrain it).") }
+	if !r.tested { boxery.log("warning: $b on ${r.os}/${r.arch} with ${r.runtime} is supported but not recorded as Boxery-tested") }
+	if boxery.js.str_of(d, "stability") != "stable" { boxery.log("warning: $b is ${boxery.js.str_of(d, "stability")}") }
+	let missing: str = ""
+	for q in r.requirements { if get(q, "setup").as_bool() ?? false && boxery.js.str_of(q, "status") == "missing" { missing.push("\n  ${boxery.js.str_of(q, "id")}: ${boxery.js.str_of(q, "description")}") } }
+	if missing.len > 0 { fail boxery.err("$b requirements not met:$missing") }
+	for q in r.requirements { if boxery.js.str_of(q, "status") == "unknown" { boxery.log("verify $b: ${boxery.js.str_of(q, "description")}") } }
+}
+
+pub fn capabilities(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	if args.len() == 1 && args[0] == "--check" { return check_backend(rt)? }
+	let json = args.len() == 1 && args[0] == "--json"
+	if args.len() > 0 && !json { fail usage("capabilities") }
+	let .Some(d) = declaration(rt.backend) else {
+		boxery.print(if json { boxery.js.obj([("schemaVersion", boxery.js.n(1)), ("backend", boxery.js.obj([("id", boxery.js.s(rt.backend)), ("declared", boxery.js.b(false))]))]).encode() }
+			else { "${rt.backend}: no declaration in backends/index.mjs; its platforms, requirements and capabilities are unknown" })
+		return
+	}
+	let r = assess(rt, d)
+	if json {
+		return boxery.print(boxery.js.obj([("schemaVersion", boxery.js.n(1)), ("backend", d.clone()),
+			("configuration", boxery.js.obj([("host", boxery.js.obj([("os", boxery.js.s(r.os)), ("arch", boxery.js.s(r.arch))])), ("runtime", boxery.js.s(r.runtime))])),
+			("platform", boxery.js.obj([("supported", boxery.js.b(r.supported)), ("tested", boxery.js.b(r.tested))])),
+			("requirements", boxery.js.list(r.requirements)), ("capabilities", boxery.js.obj(r.capabilities))]).encode())
+	}
+	boxery.print("${rt.backend}: ${boxery.js.str_of(d, "stability")}; boxery-host ${r.os}/${r.arch}; runtime ${r.runtime} (${boxery.js.str_of(get(d, "runtime"), "location")})\nsupported: ${r.supported}; tested: ${r.tested}")
+	for (id, c) in r.capabilities {
+		let note = boxery.js.str_of(c, "note")
+		let needed = boxery.js.str_list(get(c, "requires"))
+		boxery.print("$id: ${boxery.js.str_of(c, "availability")}${if note.len > 0 { " — $note" } else { "" }}${if needed.len() > 0 { "; requires: ${std.text.join(needed, ", ")}" } else { "" }}")
+	}
+	for q in r.requirements { boxery.print("${boxery.js.str_of(q, "id")}: ${boxery.js.str_of(q, "status")} — ${boxery.js.str_of(q, "description")}") }
+}
+pub fn backends(_rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let json = args.len() == 1 && args[0] == "--json"
+	if args.len() > 0 && !json { fail usage("backends") }
+	let all: Vec<std.json.Value> = [d.clone() for (_, d) in entries(declarations())]
+	if json { return boxery.print(boxery.js.obj([("schemaVersion", boxery.js.n(1)), ("backends", boxery.js.list(all))]).encode()) }
+	for d in all { boxery.print("${boxery.js.str_of(d, "id")}\t${boxery.js.str_of(d, "stability")}\t${platforms(get(d, "supported"))}\t${boxery.js.str_of(get(d, "runtime"), "location")} compute") }
+}
+
+/// Reject known-unavailable operations before supervision opens a journal or takes locks. Unknown provider
+/// entitlements remain advisory; the provider is authoritative at execution time.
+pub fn check_operation(backend: str, command: str, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	if backend == "fake" { return }
+	let feature: str = match command {
+		"new" => if args.any({ a => a == "--headless" }) { "headless" } else { "desktop" },
+		"snap" | "snap-rm" => "diskSnapshots", "fork" => "fork", "revert" => "restore", "resize" => "resize", "auto-delete" => "autoDelete",
+		"acquire" => "leases", "build-base" => "desktop",
+		_ => if command == "pool" && field(args, 0) == "add" { "pools" } else { "" },
+	}
+	if feature.len == 0 { return }
+	let .Some(d) = declaration(backend) else { return }
+	let wanted: Vec<str> = [feature]
+	if command == "new" && args.any({ a => a == "--auto-delete" }) { wanted.push("autoDelete") }
+	for f in wanted {
+		let c = get(get(d, "capabilities"), f)
+		if boxery.js.str_of(c, "status") == "unsupported" { fail boxery.err("$backend: $f is unavailable. ${boxery.js.str_of(c, "note")}. Discover alternatives with ${hint("backends --json")}.") }
+	}
+}

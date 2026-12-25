@@ -1,0 +1,67 @@
+/// Small HTTP requests to services on this machine.
+namespace boxery.net
+
+/// GET a loopback URL ("http://127.0.0.1:PORT/PATH"): its status and body, or None if nothing answers in time.
+pub fn get(url: str, timeout_ms: u64) -> Option<(u16, str)> needs { boxery.Sys } {
+	let rest: str = boxery.after(url, "://")
+	let authority = boxery.before(rest, "/")
+	let path = "/${boxery.after(rest, "/")}"
+	let port = (try std.text.parse_u64(boxery.after(authority, ":"))).ok() ?? 80
+	let fd = connect_loopback(port.to_u16())
+	if fd < 0 { return .None }
+	defer boxery.proc.close_raw(fd)
+	boxery.write_fd(fd, "GET $path HTTP/1.1\r\nHost: $authority\r\nConnection: close\r\n\r\n")
+	let deadline = boxery.mono_ms() + timeout_ms
+	let got: Vec<u8> = []
+	let chunk = std.buf.filled<u8>(65536, 0u8)
+	loop {
+		let now = boxery.mono_ms()
+		if now >= deadline { return .None }
+		let batch = std.os.poll_batch(fd, std.os.POLLIN)
+		let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), (deadline - now).to_i32()) ?? 0
+		if batch.items[0].revents == 0 { continue }
+		let n: i64 = std.os.Libc.read(fd, mut chunk.view_of_mut()) ?? 0
+		if n <= 0 { break }
+		got.push_bytes(chunk.view_of()[0..n.to_u64()])
+		continue
+	}
+	parse_reply(got)
+}
+/// A whole reply's status and body, chunked or not.
+pub fn parse_reply(got: Vec<u8>) -> Option<(u16, str)> {
+	let text = boxery.utf8(got)
+	let end = text.find("\r\n\r\n") ?? return .None
+	let head: str = text[0..end].clone()
+	if !head.starts_with("HTTP/1.") { return .None }
+	let status = (try std.text.parse_u64(field_after(head))).ok() ?? return .None
+	let body: str = text[end + 4..text.len].clone()
+	if !std.text.ascii_lower_str(head).contains("transfer-encoding: chunked") { return .Some((status.to_u16(), body)) }
+	let out: str = ""
+	let at: u64 = 0
+	loop {
+		let line_end = body.find_from("\r\n", at) ?? break
+		let size = boxery.hex_value(boxery.before(body[at..line_end].clone(), ";"))
+		if size == 0 || line_end + 2 + size > body.len { break }
+		out.push(body[line_end + 2..line_end + 2 + size])
+		at = line_end + 4 + size
+		continue
+	}
+	.Some((status.to_u16(), out))
+}
+priv fn field_after(head: str) -> str { let rest = boxery.after(head, " "); boxery.before(boxery.before(rest, "\r\n"), " ") }
+
+/// A connected socket to 127.0.0.1:PORT, or -1.
+pub fn connect_loopback(port: u16) -> i32 needs { boxery.Sys } {
+	let fd = std.os.Libc.socket(2, 1, 0) ?? return -1
+	let _ = std.os.Libc.fcntl(fd, 2, 1) ?? 0 // close-on-exec
+	let swapped = (port >> 8) | ((port & 255) << 8)
+	if (try std.os.Libc.connect(fd, std.os.sockaddr_in(swapped, 16777343u32), 16u32)) is .Ok(_) { fd } else { boxery.proc.close_raw(fd); -1 }
+}
+
+priv fn loopback(port: u16) -> std.os.SockAddrIn { std.os.sockaddr_in((port >> 8) | ((port & 255) << 8), 16777343u32) }
+/// Whether nothing listens on 127.0.0.1:PORT.
+pub fn port_free(port: u16) -> bool needs { boxery.Sys } {
+	let fd = std.os.Libc.socket(2, 1, 0) ?? return false
+	defer boxery.proc.close_raw(fd)
+	(try std.os.Libc.bind(fd, loopback(port), 16u32)) is .Ok(_) && (try std.os.Libc.listen(fd, 1)) is .Ok(_)
+}

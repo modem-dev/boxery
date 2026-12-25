@@ -1,0 +1,123 @@
+/// Build records: what a VM's guest software was built with (/etc/boxery/build-info), kept on the host so
+/// `ls`, `snaps` and `images` can say what is outdated without reaching into guests. One JSON file per VM and
+/// per image in $CONF/build-info/ (NAME, NAME@LABEL). The host refreshes a VM's record whenever it reaches the
+/// guest anyway and on `ls --refresh`; an image gets its VM's record when it is captured.
+namespace boxery.host
+
+/// Default for BOXERY_STALE_DAYS.
+pub const STALE_DAYS: i64 = 30
+priv const LAYERS: [str; 4] = ["plumbing", "devtools", "desktop", "github-runner"]
+pub const READ_BUILD: str = "cat /etc/boxery/build-info 2>/dev/null; test -e /var/run/reboot-required && echo reboot_required=1; true"
+
+pub struct Build {
+	built_at: Option<str>, layers: Vec<str>, layers_hash: Option<str>, kernel: Option<str>, chrome: Option<str>,
+	playwright_core: Option<str>, reboot_required: bool, checked_at: str,
+}
+/// What listings show (docs/cli.md, `guest`).
+pub struct GuestStatus { status: str, reasons: Vec<str>, json: std.json.Value, checked: bool }
+
+/// The layers hash a VM built from this host's image/layers would have (the same manifest of per-file hashes
+/// as layers_hash in lib.sh).
+pub fn layers_hash(root: str, layers: Vec<str>) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let files: Vec<(str, str)> = [("lib.sh", "lib"), ("provision.sh", "provision")]
+	for l in LAYERS { if layers.any({ x => x == l }) { files.push(("$l.sh", l.clone())) } }
+	let manifest: str = ""
+	for (file, name) in files { manifest.push("${boxery.sha256_hex(boxery.fs.read("$root/image/layers/$file")?)}  $name\n") }
+	boxery.sha256_hex(manifest)
+}
+priv fn filled(m: Map<str, str>, k: str) -> Option<str> { let v = boxery.env_get(m, k); if v.len > 0 { .Some(v) } else { .None } }
+/// The guest's key=value lines as a record. A guest without build-info gives one with built_at None.
+pub fn parse_build(text: str, now_ms: i64) -> Build {
+	let kv: Map<str, str> = Map.new()
+	for l in boxery.lines(text) {
+		let k = boxery.before(l, "=")
+		if k.len == 0 || k.len == l.len { continue }
+		let plain = true
+		for i in 0..k.len { if !std.text.is_ascii_lower(k.byte(i)) && k.byte(i) != 95 { plain = false } }
+		if plain { kv.insert(k, boxery.after(l, "=").trim()) }
+	}
+	Build { built_at: filled(kv, "built_at"), layers: [l.clone() for l in std.text.split(boxery.env_get(kv, "layers"), " ") if l.len > 0], layers_hash: filled(kv, "layers_hash"),
+		kernel: filled(kv, "kernel"), chrome: filled(kv, "chrome"), playwright_core: filled(kv, "playwright_core"),
+		reboot_required: boxery.env_get(kv, "reboot_required") == "1", checked_at: boxery.iso_s(now_ms) }
+}
+priv fn build_file(rt: Rt, name: str) -> str { "${rt.conf}/build-info/$name" }
+priv fn opt_str(v: std.json.Value, k: str) -> Option<str> { let s = boxery.js.str_of(v, k); if s.len > 0 { .Some(s) } else { .None } }
+/// NAME's (or image NAME@LABEL's) record, None if there is none or it can't be read.
+pub fn build_record(rt: Rt, name: str) -> Option<Build> needs { boxery.Sys } {
+	let v = boxery.js.parse(boxery.fs.read(build_file(rt, name)) ?? return .None) ?? return .None
+	if !(v is .Object { .. }) { return .None }
+	.Some(Build { built_at: opt_str(v, "built_at"), layers: if v.get_view("layers") is .Some(l) { boxery.js.str_list(l.to_owned()) } else { [] }, layers_hash: opt_str(v, "layers_hash"),
+		kernel: opt_str(v, "kernel"), chrome: opt_str(v, "chrome"), playwright_core: opt_str(v, "playwright_core"),
+		reboot_required: v.get_view("reboot_required") is .Some(b) && (b.as_bool() ?? false), checked_at: boxery.js.str_of(v, "checked_at") })
+}
+pub fn set_build(rt: Rt, name: str, b: Build) needs { boxery.Sys } fails { boxery.Fail } {
+	boxery.fs.mkdirs("${rt.conf}/build-info", 493)?
+	let v = boxery.js.obj([("built_at", boxery.js.sopt(b.built_at)), ("layers", boxery.js.strs(b.layers)), ("layers_hash", boxery.js.sopt(b.layers_hash)), ("kernel", boxery.js.sopt(b.kernel)),
+		("chrome", boxery.js.sopt(b.chrome)), ("playwright_core", boxery.js.sopt(b.playwright_core)), ("reboot_required", boxery.js.b(b.reboot_required)), ("checked_at", boxery.js.s(b.checked_at))])
+	let f = build_file(rt, name)
+	boxery.fs.write("$f.tmp", "${v.encode()}\n", 420)?
+	boxery.fs.rename("$f.tmp", f)?
+}
+/// FROM's record becomes TO's (none if FROM has none): a capture, a reset or a revert.
+pub fn copy_build(rt: Rt, from: str, to: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let (f, t) = (build_file(rt, from), build_file(rt, to))
+	let text = boxery.fs.read(f) ?? { boxery.fs.remove(t)?; return }
+	boxery.fs.write("$t.tmp", text, 420)?
+	boxery.fs.rename("$t.tmp", t)?
+}
+/// Remove NAME's record; with IMAGES, also those of NAME's images (NAME@…).
+pub fn delete_build(rt: Rt, name: str, images: bool) needs { boxery.Sys } fails { boxery.Fail } {
+	boxery.fs.remove(build_file(rt, name))?
+	if !images { return }
+	for f in boxery.fs.names("${rt.conf}/build-info") { if f.starts_with("$name@") { boxery.fs.remove(build_file(rt, f))? } }
+}
+/// Read running VM NAME's build-info and reboot flag over ssh, and keep it. Best effort: None (and the old
+/// record kept) if the guest can't be reached.
+pub fn refresh_build(rt: Rt, name: str, ep: Endpoint) -> Option<Build> needs { boxery.Sys } {
+	try {
+		let (code, out) = guest_output(rt, ep, READ_BUILD)?
+		if code != 0 { return .None }
+		let b = parse_build(out, boxery.now_ms())
+		set_build(rt, name, b)?
+		.Some(b)
+	} catch { boxery.Fail { .. } => .None }
+}
+
+/// Days since an ISO-ish time (backends print local ones), None if it can't be read.
+pub fn age_days(t: Option<str>, now_ms: i64) -> Option<i64> needs { boxery.Sys } {
+	let .Some(text) = t else { return .None }
+	let .Some(ms) = boxery.parse_time(text) else { return .None }
+	.Some(if ms >= now_ms { 0 } else { (now_ms - ms) / 86400000 })
+}
+priv fn epoch(t: Option<str>) -> std.json.Value needs { boxery.Sys } {
+	if t is .Some(x) && boxery.parse_time(x) is .Some(ms) { boxery.js.n(ms / 1000) } else { .Null }
+}
+
+/// Staleness: a record is outdated when its layers hash isn't what this host's layers give, when it was built
+/// more than BOXERY_STALE_DAYS days ago, or (VMs only) when the guest asks for a reboot. No record, or a guest
+/// that predates build-info: unknown. HASHES caches the host's hashes over a listing.
+pub fn guest_status(rt: Rt, build: Option<Build>, image: bool, mut hashes: Map<str, str>) -> GuestStatus needs { boxery.Sys } {
+	let status: str = "unknown"
+	let reasons: Vec<str> = []
+	let age: Option<i64> = .None
+	let facts: [std.json.Value; 6] = [.Null, .Null, .Null, .Null, .Null, .Null]
+	let checked = false
+	if build is .Some(b) {
+		age = age_days(b.built_at, boxery.now_ms())
+		if b.built_at is .None { reasons.push("no build record") } else {
+			let key = std.text.join(b.layers, " ")
+			if !hashes.contains_str(key) { hashes.insert(key.clone(), layers_hash(rt.root, b.layers) ?? "") }
+			let want = boxery.env_get(hashes, key)
+			if want.len > 0 && (b.layers_hash ?? "") != want { reasons.push("layers changed") }
+			let given = std.text.parse_i64(boxery.env_get(rt.env, "BOXERY_STALE_DAYS")) ?? 0
+			if age is .Some(a) && a > (if given > 0 { given } else { STALE_DAYS }) { reasons.push("built $a days ago") }
+		}
+		if !image && b.reboot_required { reasons.push("reboot required") }
+		if b.built_at is .Some(_) { status = if reasons.len() > 0 { "outdated" } else { "current" } }
+		checked = b.checked_at.len > 0
+		facts = [epoch(b.built_at), boxery.js.sopt(b.kernel), boxery.js.sopt(b.chrome), boxery.js.sopt(b.playwright_core), if image { .Null } else { boxery.js.b(b.reboot_required) }, epoch(.Some(b.checked_at.clone()))]
+	} else { reasons.push("not checked") }
+	let json = boxery.js.obj([("status", boxery.js.s(status)), ("reasons", boxery.js.strs(reasons)), ("built_at", facts[0].clone()), ("age_days", boxery.js.nopt(age)),
+		("kernel", facts[1].clone()), ("chrome", facts[2].clone()), ("playwright_core", facts[3].clone()), ("reboot_required", facts[4].clone()), ("checked_at", facts[5].clone())])
+	GuestStatus { status, reasons, json, checked }
+}

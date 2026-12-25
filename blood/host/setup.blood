@@ -1,0 +1,131 @@
+/// One-time host setup: init (state directory, settings, proxy and reaper services), build-base and add-key.
+/// Administrative: these run outside the lifecycle lock protocol (docs/lifecycle.md).
+namespace boxery.host
+
+priv const PROXY_ENV: str = "# Optional upstream API keys for the boxery LLM proxy (stay on the host).
+# ChatGPT/Codex OAuth is read from ~/.pi/agent/auth.json automatically.
+# A VM can use a provider only after it's granted: boxery grant VM llm:chatgpt|openai|anthropic|ollama
+#OPENAI_API_KEY=
+# For a key in several OpenAI orgs/projects: which one VMs bill (VMs can't choose it themselves).
+#OPENAI_ORG_ID=
+#OPENAI_PROJECT_ID=
+#ANTHROPIC_API_KEY=
+"
+/// runners.env: the GitHub runner manager's token (never sent to a VM).
+pub const RUNNERS_TOKEN_TEMPLATE: str = "# GitHub token for boxery's runner manager (boxery-host runners; docs/github-runners.md). Stays on the host.
+# A fine-grained token: repository \"Administration: read and write\" for a repo's runners, or
+# organization \"Self-hosted runners: read and write\" for an org's. Set it with: boxery-host runners token < FILE
+#GITHUB_TOKEN=
+"
+
+/// host.env: the settings later commands use when the environment doesn't set them.
+pub fn host_env(rt: Rt, node: str) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	// BOXERY_NODE: nvm/fnm shims are often missing from PATH over ssh, and backends run this node.
+	let out: str = "BOXERY_BACKEND=${rt.backend}\nBOXERY_PROXY_PORT=${rt.proxy_port}\nBOXERY_PROXY_UNIT=${rt.proxy_unit}\nBOXERY_NODE=$node\n"
+	for k in host_env_names(rt.root)? {
+		if k == "BOXERY_BACKEND" || k == "BOXERY_PROXY_PORT" || k == "BOXERY_PROXY_UNIT" { continue }
+		let .Some(v) = rt.env.lookup_str(k) else { continue }
+		if v.len > 0 || k == "BOXERY_CH_SUDO" { out.push("$k=$v\n") } // CH_SUDO "" (run as root) is a real value
+	}
+	out
+}
+priv fn need(cmd: str) needs { boxery.Sys } fails { boxery.Fail } { if boxery.proc.lookup(cmd, boxery.env_list(boxery.env_vars())) is .None { fail boxery.err("missing dependency: $cmd") } }
+
+/// launchd's gui/<uid> domain and systemd's user manager belong to the account, not to $HOME. With HOME pointed
+/// elsewhere (a test's temp dir), loading this profile's services would replace the account's real ones of the
+/// same name with a job whose files are elsewhere. Tests that stub the managers set BOXERY_STUB_SERVICES=1.
+priv fn check_service_home() needs { boxery.Sys } fails { boxery.Fail } {
+	if boxery.env("BOXERY_STUB_SERVICES") == "1" { return }
+	let d = boxery.proc.run(.{ argv: ["sh", "-c", "eval echo \"~$$(id -un)\""], env: boxery.env_list(boxery.env_vars()), stderr: boxery.proc.Out.Null }) ?? return
+	let account: str = boxery.utf8(d.stdout).trim()
+	if d.code != 0 || !account.starts_with("/") { return } // no passwd entry (some containers): nothing to compare
+	if boxery.fs.real(home()) != boxery.fs.real(account) { fail boxery.err("HOME=${home()} is not this account's home ($account): init installs services for the account, so run it with HOME=$account") }
+}
+
+/// VMs made before host keys were pinned (#70) have no record, and every ssh to them is refused. Pin the running
+/// ones through a channel their network can't spoof; say which are left for `boxery pin`. Best effort.
+priv fn pin_existing(rt: Rt) needs { boxery.Sys } {
+	let vms = list_vms(rt, true) ?? return
+	let left: Vec<str> = []
+	for vm in vms {
+		let pinned = (try host_key(rt.conf, vm.name)) is .Ok(.Some(_))
+		if pinned && !(has(rt, "backend_platform_host_key") ?? false) { continue }
+		if vm.state != "running" { if !pinned { left.push(vm.name.clone()) }; continue }
+		let ok = try { ensure_host_key(rt, vm.name, ssh_endpoint(rt, vm.name, true)?)? is .None } catch { boxery.Fail { .. } => false }
+		if !ok { left.push(vm.name.clone()) }
+	}
+	if left.len() > 0 { boxery.log("${left.len()} VM(s) have no pinned ssh host key yet (${std.text.join(left, ", ")}): ${hint("start NAME")} pins a stopped one; for a running one run ${hint("pin NAME")}") }
+}
+
+pub fn init(rt: Rt) needs { boxery.Sys } fails { boxery.Fail } {
+	let others: Vec<Profile> = []
+	for p in host_profiles(rt.root)? { if boxery.fs.absolute(p.conf) != rt.conf { others.push(p.clone()) } }
+	if rt.profile.len > 0 && boxery.env_get(rt.env, "BOXERY_PROXY_PORT").len == 0 {
+		// First init of a named profile (later ones read the port back from its host.env).
+		let env = boxery.env_vars()
+		env.insert("BOXERY_BACKEND", rt.backend.clone())
+		env.insert("BOXERY_PROXY_PORT", pick_proxy_port(others)?)
+		return init_profile(create_runtime(env)?, others)?
+	}
+	init_profile(rt, others)?
+}
+/// FILE with TEXT unless it exists; readable by this account only either way.
+priv fn secret_file(file: str, text: str) needs { boxery.Sys } fails { boxery.Fail } {
+	if !boxery.fs.exists(file) { boxery.fs.write(file, text, 384)? }
+	boxery.fs.chmod(file, 384)?
+}
+priv fn init_profile(rt: Rt, others: Vec<Profile>) needs { boxery.Sys } fails { boxery.Fail } {
+	check_service_home()?
+	// Only a profile's first init: re-running init (or an upgrade) never fails over an existing setup.
+	// backend_check below still runs every time; it's the authority on what's installed.
+	if !boxery.fs.exists("${rt.conf}/host.env") { check_profiles(rt, others)?; check_backend(rt)? }
+	need("nc")?
+	need("ps")?
+	call(rt, "backend_check", [])?
+	boxery.fs.mkdirs(rt.conf, 448)?
+	boxery.fs.chmod(rt.conf, 448)?
+	secret_file("${rt.conf}/tokens.json", "{}\n")?
+	secret_file("${rt.conf}/authorized_keys", "")?
+	let _ = host_pubkey(rt)?
+	secret_file("${rt.conf}/proxy.env", PROXY_ENV)?
+	secret_file("${rt.conf}/runners.env", RUNNERS_TOKEN_TEMPLATE)?
+	boxery.fs.write("${rt.conf}/host.env", host_env(rt, node_path(rt))?, 420)?
+	call(rt, "backend_init", [])?
+	pin_existing(rt)
+	let bin = "${home()}/.local/bin"
+	boxery.fs.mkdirs(bin, 493)?
+	if boxery.env("BOXERY_CONF").len == 0 {
+		for (link, target) in [("boxery-host", "host/boxery-host"), ("boxery", "controller/boxery")] {
+			boxery.fs.remove("$bin/$link")?
+			must(["ln", "-s", "${rt.root}/$target", "$bin/$link"], false)?
+		}
+	}
+	if rt.backend != "openshell" { start_services(rt, boxery.env("BOXERY_NO_SERVICES").len == 0)? }
+	if rt.profile.len > 0 { boxery.log("profile ${rt.profile}: ${rt.backend} backend, ${rt.conf}, proxy port ${rt.proxy_port}, services ${rt.proxy_unit}/${rt.reaper_unit}") }
+	boxery.log("init done. Next: boxery-host ${if rt.profile.len > 0 { "--profile ${rt.profile} " } else { "" }}${if rt.backend == "openshell" { "new demo --headless" } else { "build-base" }}")
+}
+
+pub fn build_base(rt: Rt) needs { boxery.Sys } fails { boxery.Fail } {
+	call(rt, "backend_check", [])?
+	// The desktop build's cloud-config: image/base-user-data.yaml with the layers filled in.
+	let file = "${rt.cache}/base-user-data.yaml"
+	boxery.fs.mkdirs(rt.cache, 493)?
+	// A per-process temp name: concurrent build-bases share the cache, and a fixed one races the rename.
+	let tmp = "$file.${boxery.CSys.getpid()}.tmp"
+	boxery.fs.write(tmp, base_userdata(rt.root, layer_files(rt)?)?, 420)?
+	boxery.fs.rename(tmp, file)?
+	let _ = call_env(rt, "backend_build_base", [], false, [("BASE_USERDATA", file)])?
+}
+
+/// Authorize a controller's ssh key (stdin) for VMs created from now on.
+pub fn add_key(rt: Rt) needs { boxery.Sys } fails { boxery.Fail } {
+	let key = boxery.read_fd(0, boxery.NO_LIMIT, false)
+	while key.ends_with("\n") { key = key[0..key.len - 1].clone() }
+	if !key.starts_with("ssh-") && !key.starts_with("ecdsa-") { fail boxery.err("expected an ssh public key on stdin") }
+	boxery.fs.mkdirs(rt.conf, 448)?
+	let file = "${rt.conf}/authorized_keys"
+	let text = boxery.fs.read_opt(file)? ?? ""
+	if !boxery.lines(text).any({ l => l == key }) { text = "$text${if text.len > 0 && !text.ends_with("\n") { "\n" } else { "" }}$key\n" }
+	boxery.fs.write(file, text, 420)?
+	boxery.log("key registered (${text.count("\n")} total)")
+}

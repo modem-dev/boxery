@@ -1,0 +1,146 @@
+/// How busy this machine is right now (`boxery-host stats`): CPU, memory, and the disk VMs are stored on.
+/// Read when asked: no daemon, no history, no VM inventory and no guest. CPU use needs two reads of the
+/// kernel's counters; the process sleeps in between.
+namespace boxery.host
+
+priv const SAMPLE_MS: u64 = 500
+priv const MIB: i64 = 1048576
+priv const GIB: i64 = 1073741824
+
+/// Cumulative CPU time over all CPUs, in any one unit.
+pub struct CpuTimes { count: i64, busy: i64, total: i64 }
+/// Loads and disk sizes are in hundredths and tenths, so what is printed is exact.
+pub struct Load { count: i64, used: i64, load: Vec<i64> }
+pub struct Memory { total: i64, available: i64 }
+pub struct Disk { path: str, total10: i64, free10: i64 }
+
+priv fn num(s: str) -> i64 { (try std.text.parse_i64(s)).ok() ?? 0 }
+/// S split at runs of spaces and tabs.
+pub fn words(s: str) -> Vec<str> { [w.clone() for w in std.text.split(s.replace("\t", " "), " ") if w.len > 0] }
+priv fn round_div(a: i64, b: i64) -> i64 { (a + b / 2) / b }
+
+/// /proc/stat → CPU times. Guest time is already part of user time; waiting for IO is idle.
+pub fn parse_proc_stat(text: str) -> CpuTimes {
+	let t = CpuTimes { count: 0, busy: 0, total: 0 }
+	for l in boxery.lines(text) {
+		if l.starts_with("cpu ") {
+			let f = [num(w) for w in words(l[4..l.len].clone())]
+			while f.len() < 8 { f.push(0) }
+			t.busy = f[0] + f[1] + f[2] + f[5] + f[6] + f[7]
+			t.total = t.busy + f[3] + f[4]
+		} else if l.starts_with("cpu") { t.count = t.count + 1 }
+	}
+	t
+}
+/// KEY's kB value in /proc/meminfo, in bytes.
+pub fn meminfo(text: str, key: str) -> Option<i64> {
+	for l in boxery.lines(text) { if l.starts_with("$key:") && l.ends_with(" kB") { return .Some(num(boxery.after(l, ":").trim().replace(" kB", "")) * 1024) } }
+	.None
+}
+/// macOS vm_stat → bytes programs can still get without swapping. Its free pages alone are always few:
+/// inactive and speculative ones are given up on demand.
+pub fn parse_vm_stat(text: str) -> Option<i64> {
+	let size = num(boxery.before(boxery.after(text, "page size of "), " bytes"))
+	let (pages, seen): (i64, i64) = (0, 0)
+	for l in boxery.lines(text) {
+		for k in ["free", "inactive", "speculative"] { if l.starts_with("Pages $k:") && l.ends_with(".") { pages = pages + num(boxery.after(l, ":").trim().replace(".", "")); seen = seen + 1 } }
+	}
+	if size == 0 || seen < 3 { .None } else { .Some(pages * size) }
+}
+/// PROGRAM's output, "" if it fails.
+priv fn output(argv: Vec<str>) -> str needs { boxery.Sys } {
+	let d = boxery.proc.run(.{ argv: argv.clone(), env: boxery.env_list(boxery.env_vars()), stderr: boxery.proc.Out.Null, timeout_ms: 5000 }) ?? return ""
+	if d.code == 0 { boxery.utf8(d.stdout) } else { "" }
+}
+priv fn file(path: str) -> str needs { boxery.Sys } { let t = boxery.fs.read_opt(path) ?? .None; t ?? "" }
+
+/// CPU use over the sample. macOS has no counters to read without a Mach call, so its `ps` says what
+/// processes use now.
+priv fn cpu() -> Load needs { boxery.Sys } {
+	if std.os.linux() {
+		let before = parse_proc_stat(file("/proc/stat"))
+		boxery.sleep_ms(SAMPLE_MS)
+		let after = parse_proc_stat(file("/proc/stat"))
+		let load = [hundred(w) for w in words(file("/proc/loadavg"))]
+		load.truncate(3)
+		return Load { count: after.count, used: used_percent(before, after), load }
+	}
+	let count = num(output(["/usr/sbin/sysctl", "-n", "hw.ncpu"]).trim())
+	let sum: i64 = 0
+	for l in boxery.lines(output(["/bin/ps", "-A", "-o", "%cpu="])) { sum = sum + hundred(l.trim()) }
+	let load = [hundred(w) for w in words(output(["/usr/sbin/sysctl", "-n", "vm.loadavg"]).trim().replace("{", "").replace("}", ""))]
+	let used = if count > 0 { round_div(sum, count * 100) } else { 0 }
+	Load { count, used: if used > 100 { 100 } else { used }, load }
+}
+/// "0.52" → 52.
+priv fn hundred(s: str) -> i64 {
+	let frac = boxery.after(s, ".")
+	let two: str = "${frac}00"
+	num(boxery.before(s, ".")) * 100 + num(two[0..2].clone())
+}
+/// Percent of CPU time used between two reads.
+pub fn used_percent(a: CpuTimes, b: CpuTimes) -> i64 {
+	if b.total <= a.total { return 0 }
+	let p = round_div((b.busy - a.busy) * 100, b.total - a.total)
+	if p < 0 { 0 } else if p > 100 { 100 } else { p }
+}
+priv fn memory() -> Option<Memory> needs { boxery.Sys } {
+	let (total, available): (Option<i64>, Option<i64>) = if std.os.linux() { let t = file("/proc/meminfo"); (meminfo(t, "MemTotal"), meminfo(t, "MemAvailable")) }
+		else { (.Some(num(output(["/usr/sbin/sysctl", "-n", "hw.memsize"]).trim())), parse_vm_stat(output(["/usr/bin/vm_stat"]))) }
+	if available is .Some(a) { .Some(Memory { total: round_div(total ?? 0, MIB), available: round_div(a, MIB) }) } else { .None }
+}
+/// The filesystem DIR is on, or will be on once it exists.
+priv fn disk(dir: str) -> Option<Disk> needs { boxery.Sys } {
+	let at = boxery.fs.absolute(dir)
+	while !boxery.fs.exists(at) { at = std.path.parent(at) ?? return .None }
+	let rows = boxery.lines(output(["df", "-Pk", at]))
+	if rows.len() < 2 { return .None }
+	let f = words(rows[1])
+	if f.len() < 4 { return .None }
+	.Some(Disk { path: dir.clone(), total10: round_div(num(f[1]) * 10240, GIB), free10: round_div(num(f[3]) * 10240, GIB) })
+}
+priv fn tenths(n: i64) -> str { if n % 10 == 0 { "${n / 10}" } else { "${n / 10}.${n % 10}" } }
+priv fn short(n: i64) -> str { boxery.js.hundredths(n).encode() }
+
+/// Why a host with these numbers is busy (docs/hosts.md); none: it isn't.
+pub fn busy_reasons(c: Load, m: Option<Memory>, d: Option<Disk>) -> Vec<str> {
+	let out: Vec<str> = []
+	if c.used >= 90 { out.push("CPU is ${c.used}% used") }
+	if c.load.len() > 0 && c.load[0] >= c.count * 100 { out.push("load is ${short(c.load[0])} on ${c.count} CPUs") }
+	if m is .Some(x) && x.available * 100 < x.total * 10 { out.push("only ${x.available} of ${x.total} MiB memory is available") }
+	if d is .Some(x) && x.free10 < 100 { out.push("only ${tenths(x.free10)} GiB of disk is free") }
+	out
+}
+
+pub fn stats(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let json = args.len() == 1 && args[0] == "--json"
+	if args.len() > 0 && !json { fail usage("stats") }
+	// VMs on a provider's machines: this machine's numbers would say nothing about them.
+	let declared = declaration(rt.backend) ?? .Null
+	let c = get(get(declared, "capabilities"), "hostStats")
+	if boxery.js.str_of(c, "status") == "unsupported" {
+		let note = boxery.js.str_of(c, "note")
+		return boxery.print(if json { render("unknown", [note], .Null, .Null, .Null) } else { "status: unknown ($note)" })
+	}
+	let dir = storage_dir(rt)?
+	let m = memory()
+	let d: Option<Disk> = if dir is .Some(p) { disk(p) } else { .None }
+	// Last, so that what this command itself does isn't in the sample.
+	let now = cpu()
+	let reasons = busy_reasons(now, m, d)
+	let status = if reasons.len() > 0 { "busy" } else { "ok" }
+	if json {
+		return boxery.print(render(status, reasons,
+			boxery.js.obj([("count", boxery.js.n(now.count)), ("used_percent", boxery.js.n(now.used)), ("load", boxery.js.list([boxery.js.hundredths(l) for l in now.load]))]),
+			if m is .Some(x) { boxery.js.obj([("total_mib", boxery.js.n(x.total)), ("available_mib", boxery.js.n(x.available))]) } else { .Null },
+			if d is .Some(x) { boxery.js.obj([("path", boxery.js.s(x.path)), ("total_gib", boxery.js.hundredths(x.total10 * 10)), ("free_gib", boxery.js.hundredths(x.free10 * 10))]) } else { .Null }))
+	}
+	boxery.print("status: $status${if reasons.len() > 0 { " (${std.text.join(reasons, "; ")})" } else { "" }}")
+	boxery.print("cpu:    ${now.used}% of ${now.count} CPUs used; load ${std.text.join([short(l) for l in now.load], " ")}")
+	boxery.print(if m is .Some(x) { "memory: ${gib1(x.available)} of ${gib1(x.total)} GiB available" } else { "memory: unknown" })
+	boxery.print(if d is .Some(x) { "disk:   ${tenths(x.free10)} of ${tenths(x.total10)} GiB free (${x.path})" } else { "disk:   unknown" })
+}
+priv fn gib1(mib: i64) -> str { std.text.fmt_f64_fixed(mib.to_f64() / 1024.0, 1) }
+priv fn render(status: str, reasons: Vec<str>, c: std.json.Value, m: std.json.Value, d: std.json.Value) -> str {
+	boxery.js.obj([("schemaVersion", boxery.js.n(1)), ("status", boxery.js.s(status)), ("reasons", boxery.js.strs(reasons)), ("cpu", c.clone()), ("memory", m.clone()), ("disk", d.clone())]).encode()
+}

@@ -1,0 +1,106 @@
+/// boxery-host's help: one entry per command.
+///
+/// Controllers read `boxery-host help` to learn what an older host can do: keep these list lines as they are,
+/// or controllers think the host predates them:
+///   "  known-hosts NAME"   "  renew LEASE [--ttl S] [--json]"   "capabilities"
+namespace boxery.host
+
+priv fn host_table() -> Vec<boxery.help.Entry> {
+	[
+		.{ name: "init", group: "setup", summary: "install the proxy and reaper services, backend setup and symlinks", usage: ["init [--backend libvirt|lima|cloud-hypervisor|exe|boat|openshell]"],
+			details: ["Safe to repeat. --profile NAME init --backend B creates a second profile on this host, with a free proxy port and its own services."],
+			flags: [("--backend B", "The VM backend (default: the profile's, else libvirt)")], docs: "install.md" },
+		.{ name: "profiles", group: "setup", summary: "the profiles on this host (backend, proxy port, service, state dir)", usage: ["profiles [--json]"],
+			flags: [("--json", "Print JSON (fields: docs/cli.md#json-output)")], docs: "hosts.md" },
+		.{ name: "version", group: "setup", summary: "this install's version, commit and kind (git or npm)", usage: ["version [--json]"],
+			flags: [("--json", "Print JSON (fields: docs/cli.md#json-output)")] },
+		.{ name: "upgrade", group: "setup", summary: "update this install, re-run init for its profiles, check them", usage: ["upgrade [--check] [--ref REF] [--wait S] [--reinit]"],
+			details: ["git pull --ff-only, or npm. Waits for in-flight operations, and rolls back (code and each profile's state, from $$BOXERY_CONF/pre-upgrade/) when a check fails."],
+			flags: [("--check", "Only report the install, its target version and profiles"), ("--ref REF", "Upgrade to this git ref or npm version"), ("--wait S", "Wait up to S seconds for in-flight operations (default 600)"), ("--reinit", "Re-run init for every profile even when up to date")], docs: "install.md#upgrading" },
+		.{ name: "build-base", group: "setup", summary: "build the golden desktop image (one time; not for headless VMs)", usage: ["build-base"] },
+		.{ name: "add-key", group: "setup", summary: "authorize a controller's ssh key for new VMs", usage: ["add-key < key.pub"] },
+		.{ name: "backends", group: "setup", summary: "backend support, requirements and capability declarations", usage: ["backends [--json]"],
+			flags: [("--json", "Print JSON (fields: docs/cli.md#json-output)")], docs: "backends.md" },
+		.{ name: "capabilities", group: "setup", summary: "this host's platform, validation and conditional capabilities", usage: ["capabilities [--json | --check]"],
+			flags: [("--json", "Print JSON (fields: docs/cli.md#json-output)"), ("--check", "Run the backend preflight; fails when a requirement is missing")], docs: "backends.md" },
+		.{ name: "stats", group: "setup", summary: "how busy this host is now: CPU, memory and VM disk space", usage: ["stats [--json]"],
+			details: ["Takes half a second, to measure CPU use. Nothing runs between calls."],
+			flags: [("--json", "Print JSON (fields: docs/cli.md#json-output)")], docs: "hosts.md#how-busy-a-host-is" },
+		.{ name: "backend", group: "setup", summary: "this profile's VM backend", usage: ["backend"] },
+		.{ name: "new", group: "vms", summary: "create a VM; prints NAME HOST:PORT", usage: ["new NAME [--shape S] [--cpus N] [--mem MiB] [--disk GiB] [--from IMAGE] [--headless [--layers L,…]] [--auto-delete]"],
+			flags: [("--shape S", "A size from shapes"), ("--cpus N", "CPUs"), ("--mem MiB", "Memory, in MiB"), ("--disk GiB", "Disk, in GiB"), ("--from IMAGE", "Boot from an image (e.g. demo@s1; keeps its desktop or not)"), ("--headless", "No desktop; boots the stock image, no build-base needed"), ("--layers L,…", "Optional image layers for a headless VM (github-runner)"), ("--auto-delete", "Delete it once it has been stopped for 7 days")], docs: "cli.md#lifecycle" },
+		.{ name: "fork", group: "vms", summary: "copy a VM (running or not) into new VMs with their own identity", usage: ["fork SRC DST... [--shape S] [--cpus N --mem MiB --disk GiB]"],
+			details: ["Each fork has SRC's size unless --shape or size flags are given.", "Most backends capture a running VM live (libvirt and cloud-hypervisor in about a second, exe.dev in about 12 s); Lima stops it and starts it again (about 10 s on vz), so its processes, tmux sessions and jobs end."],
+			flags: [("--shape S", "A size from shapes"), ("--cpus N", "CPUs"), ("--mem MiB", "Memory, in MiB"), ("--disk GiB", "Disk, in GiB")], docs: "cli.md#snapshots-and-forks" },
+		.{ name: "ls", group: "vms", summary: "VMs; --refresh first reads running VMs' guest build records", list: "ls [--json] [--refresh]", usage: ["ls [--json] [--refresh]"],
+			flags: [("--json", "Print JSON (fields: docs/cli.md#json-output)"), ("--refresh", "Read each running VM's guest build record first (GUEST column)")] },
+		.{ name: "list", alias: "ls" },
+		.{ name: "shapes", group: "vms", summary: "VM sizes (built-ins + shapes.json in the profile; * = default)", usage: ["shapes [--json]"],
+			flags: [("--json", "Print JSON (fields: docs/cli.md#json-output)")], docs: "shapes.md" },
+		.{ name: "ip", group: "vms", summary: "a running VM's ssh address", usage: ["ip NAME"] },
+		.{ name: "start", group: "vms", summary: "start a VM", usage: ["start NAME"] },
+		.{ name: "stop", group: "vms", summary: "stop a VM", usage: ["stop NAME"] },
+		.{ name: "rm", group: "vms", summary: "destroy a VM, its snapshots and its proxy token", usage: ["rm NAME"] },
+		.{ name: "delete", alias: "rm" },
+		.{ name: "auto-delete", group: "vms", summary: "delete a VM once it has been stopped for DAYS (default 7); off keeps it", usage: ["auto-delete NAME [DAYS|off]"],
+			details: ["Using the VM starts the time over. A VM with snapshots is kept."], docs: "cli.md#auto-delete" },
+		.{ name: "resize", group: "vms", summary: "change a VM's size; a running VM is restarted. Disk only grows", usage: ["resize NAME [--cpus N] [--mem MiB] [--disk GiB]"],
+			flags: [("--cpus N", "CPUs"), ("--mem MiB", "Memory, in MiB"), ("--disk GiB", "Disk, in GiB")], docs: "cli.md#lifecycle" },
+		.{ name: "patch", group: "vms", summary: "update a VM's guest software to this host's image layers", usage: ["patch NAME|--all [--wait S]"],
+			details: ["Restarts it if the updates ask to. A pool VM must be free, and its clean image is captured again."],
+			flags: [("--all", "Every running VM, in turn"), ("--wait S", "Wait up to S seconds for a pool VM's lease to end")], docs: "cli.md#lifecycle" },
+		.{ name: "pin", group: "vms", summary: "re-pin running NAME's ssh host key; prints its fingerprint", usage: ["pin NAME [--from-guest]"],
+			flags: [("--from-guest", "Trust what NAME's ssh endpoint answers, once")], docs: "security.md#vm-host-keys" },
+		.{ name: "snap", group: "snapshots", summary: "snapshot a VM's disk", usage: ["snap NAME [SNAP]"],
+			details: ["Most backends capture a running VM live (libvirt and cloud-hypervisor in about a second, exe.dev in about 12 s); Lima stops it and starts it again (about 10 s on vz), so its processes, tmux sessions and jobs end."], docs: "cli.md#snapshots-and-forks" },
+		.{ name: "snaps", group: "snapshots", summary: "a VM's snapshots, with their age and guest software", usage: ["snaps NAME [--json]"],
+			flags: [("--json", "Print JSON (fields: docs/cli.md#json-output)")] },
+		.{ name: "snap-rm", group: "snapshots", summary: "delete a snapshot", usage: ["snap-rm NAME SNAP"] },
+		.{ name: "revert", group: "snapshots", summary: "restore a VM to a snapshot", usage: ["revert NAME SNAP"] },
+		.{ name: "images", group: "snapshots", summary: "every image on this host (new --from takes one)", usage: ["images [--json]"],
+			flags: [("--json", "Print JSON (fields: docs/cli.md#json-output)")] },
+		.{ name: "connect", group: "connect", summary: "stdio to VM port (for ssh ProxyCommand)", usage: ["connect NAME [PORT]"] },
+		.{ name: "known-hosts", group: "connect", summary: "NAME's pinned ssh host key, a known_hosts line (KnownHostsCommand)", usage: ["known-hosts NAME"] },
+		.{ name: "edge-set", group: "connect", summary: "set a VM's edge credential routes (boxery grant http:… uses it)", usage: ["edge-set NAME [--lease ID] < routes.json"],
+			flags: [("--lease ID", "Refuse unless the VM's current lease is ID")], docs: "grants.md" },
+		.{ name: "proxy-log", group: "connect", summary: "recent LLM + edge proxy requests", usage: ["proxy-log [N]"] },
+		.{ name: "pool", group: "pool", summary: "the shared pool of leasable VMs", list: "pool add|rm|ls", usage: ["pool add NAME", "pool rm NAME [--force]", "pool ls [--json]"],
+			flags: [("--force", "rm: also when the VM is leased"), ("--json", "Print JSON (fields: docs/cli.md#json-output)")], docs: "pool.md" },
+		.{ name: "acquire", group: "pool", summary: "lease a free pool VM (lease ssh pubkey on stdin)", usage: ["acquire --holder H [--ttl S] [--wait S] [--only NAME,…] [--json]"],
+			details: ["Prints NAME LEASE_ID EXPIRES, or with --json {\"name\",\"lease_id\",\"expires_at\"}."],
+			flags: [("--holder H", "Who holds the lease"), ("--ttl S", "Lease length in seconds (default 1800)"), ("--wait S", "Wait up to S seconds for a free VM"), ("--only NAME,…", "Lease one of these VMs"), ("--json", "Print JSON (fields: docs/cli.md#json-output)")], docs: "pool.md" },
+		.{ name: "renew", group: "pool", summary: "extend a lease", list: "renew LEASE [--ttl S] [--json]", usage: ["renew LEASE [--ttl S] [--json]"],
+			flags: [("--ttl S", "New lease length in seconds"), ("--json", "Print JSON (fields: docs/cli.md#json-output)")], docs: "pool.md" },
+		.{ name: "release", group: "pool", summary: "end a lease (the VM is reset to its clean image)", usage: ["release LEASE"], docs: "pool.md" },
+		.{ name: "reap", group: "pool", summary: "end expired leases, recover operations, auto-delete VMs that are due", usage: ["reap"], docs: "lifecycle.md" },
+		.{ name: "reconcile", group: "pool", summary: "recover abandoned operations and check inventory drift", usage: ["reconcile"], docs: "lifecycle.md" },
+		.{ name: "runners", group: "pool", summary: "GitHub Actions runners, one job per freshly reset pool VM", list: "runners status|config|start|stop|token", usage: ["runners status [--json] | start | stop | token < FILE | run", "runners config [--repo OWNER/REPO | --org ORG] [--vms NAME,…] [--count N] [--labels L,…] [--group ID] [--ttl S] [--api URL] [--prefix P]"],
+			details: ["config with no flags prints the configuration. token stores the first line of stdin in runners.env (0600). run is the runner manager in the foreground (what the service runs)."], docs: "github-runners.md" },
+		.{ name: "help", group: "setup", summary: "show help for boxery-host or a command", usage: ["help [COMMAND]"] },
+	]
+}
+pub fn host_cli() -> boxery.help.Cli needs { boxery.Sys } {
+	.{
+		program: "boxery-host",
+		groups: [("setup", "Setup"), ("vms", "VMs"), ("snapshots", "Snapshots & images"), ("connect", "Connections & proxy"), ("pool", "Shared pool & runners")],
+		title: "boxery-host — Ubuntu desktop VMs for coding agents",
+		usage: "[--profile NAME] COMMAND [ARGS...]",
+		options: [
+			("--profile NAME", "Use profile NAME (~/.config/boxery-NAME): its own backend, state,"),
+			("", "proxy port and services. Create it: --profile NAME init --backend B"),
+			("-h, --help", "Show help; boxery-host COMMAND --help shows a command's"),
+		],
+		footer: "Docs: ${boxery.help.DOCS}cli.md#boxery-host-the-vm-host",
+		color: boxery.help.colors(),
+		table: host_table(),
+	}
+}
+/// `boxery-host help`: the backend and the profile's directory on top.
+pub fn host_help(rt: Rt) -> str needs { boxery.Sys } {
+	let c = host_cli()
+	c.title = "${c.title} (backend: ${rt.backend})"
+	c.footer = "${c.footer}\nProfile: ${rt.conf}"
+	boxery.help.top(c, false)
+}
+/// A usage error: the command's usage lines.
+pub fn usage(name: str) -> boxery.Fail needs { boxery.Sys } { boxery.err(boxery.help.usage(host_cli(), name, "", "")) }

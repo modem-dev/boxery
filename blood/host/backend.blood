@@ -1,0 +1,158 @@
+/// Hypervisor backends. Every call runs `host/backend.sh FUNCTION ARG…` as its own process: argv only,
+/// never a shell string, and never detached, so it stays in the caller's process group and the
+/// supervisor's crash fencing covers it. The backend's diagnostics go to stderr.
+namespace boxery.host
+
+priv const MAX_OUTPUT: u64 = 16777216
+
+/// Where a VM's sshd answers. NAME is the VM, so guest ssh checks that VM's pinned host key.
+pub struct Endpoint { host: str, port: str, name: str }
+pub struct Vm { name: str, state: str, ssh: str, disk: Option<i64>, used: Option<i64>, tunnel: str }
+pub struct Image { image: str, created: str, size: str }
+pub struct Size { cpus: i64, mem: i64, disk: i64 }
+/// Why an endpoint can't be reached. fatal: it won't recover without the fix.
+pub struct Problem { is_fatal: bool, message: str }
+
+priv fn backend_cmd(rt: Rt, func: str, args: Vec<str>, capture: bool, quiet: bool, extra: Vec<(str, str)>) -> boxery.proc.Cmd needs { boxery.Sys } {
+	let argv: Vec<str> = ["${rt.root}/host/backend.sh", func.clone()]
+	argv.append_cloned(args)
+	let env = rt.env.clone()
+	// Backends whose work is an HTTP API are Node modules: they need to know which node.
+	env.insert("BOXERY_NODE", node_path(rt))
+	for (k, v) in extra { env.insert(k.clone(), v.clone()) }
+	.{
+		argv, env: boxery.env_list(env), linger_ms: if capture { 1000 } else { 0 }, max_output: MAX_OUTPUT,
+		stdout: if capture { boxery.proc.Out.Capture } else { boxery.proc.Out.Stderr },
+		stderr: if quiet { boxery.proc.Out.Null } else { boxery.proc.Out.Stderr },
+	}
+}
+/// The Node that Bash backends' helpers run: the one `init` recorded, else the one on PATH ("" without one).
+pub fn node_path(rt: Rt) -> str needs { boxery.Sys } {
+	let given = boxery.env_get(rt.env, "BOXERY_NODE")
+	if given.len > 0 && boxery.fs.executable(given) { return given }
+	let saved = boxery.env_get(parse_env(boxery.fs.read("${rt.conf}/host.env") ?? ""), "BOXERY_NODE")
+	if saved.len > 0 && boxery.fs.executable(saved) { return saved }
+	boxery.proc.lookup("node", boxery.env_list(rt.env)) ?? ""
+}
+priv fn ran(d: boxery.proc.Done, func: str, quiet: bool) -> str fails { boxery.Fail } {
+	if d.too_much { fail boxery.err("$func: backend output exceeded 16 MiB") }
+	if d.code != 0 { fail boxery.Fail { msg: "$func failed", code: d.code, reported: !quiet } }
+	boxery.utf8(d.stdout)
+}
+pub fn spawn_why(e: boxery.proc.SpawnError) -> boxery.Fail { boxery.err("spawn ${e.program} ${if e.errno == 2 { "ENOENT" } else { "error ${e.errno}" }}") }
+pub fn exec(cmd: boxery.proc.Cmd) -> boxery.proc.Done needs { boxery.Sys } fails { boxery.Fail } {
+	try { boxery.proc.run(cmd)? } catch { e => fail spawn_why(e) }
+}
+
+/// Run FUNC for its effect; its stdout goes to our stderr, so it can never corrupt this command's output.
+pub fn call(rt: Rt, func: str, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let _ = ran(exec(backend_cmd(rt, func, args, false, false, []))?, func, false)?
+}
+pub fn call_quiet(rt: Rt, func: str, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let _ = ran(exec(backend_cmd(rt, func, args, false, true, []))?, func, true)?
+}
+pub fn call_env(rt: Rt, func: str, args: Vec<str>, capture: bool, extra: Vec<(str, str)>) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	ran(exec(backend_cmd(rt, func, args, capture, false, extra))?, func, false)?
+}
+/// Run FUNC and return its stdout. quiet: discard its stderr too.
+pub fn meta(rt: Rt, func: str, args: Vec<str>, quiet: bool) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	ran(exec(backend_cmd(rt, func, args, true, quiet, []))?, func, quiet)?
+}
+/// Its exit status and output, whatever they are.
+priv fn status(rt: Rt, func: str, args: Vec<str>, quiet: bool) -> (i32, str) needs { boxery.Sys } fails { boxery.Fail } {
+	let d = exec(backend_cmd(rt, func, args, true, quiet, []))?
+	(d.code, boxery.utf8(d.stdout))
+}
+/// Whether the backend has an optional contract function (backend_resize, …).
+pub fn has(rt: Rt, func: str) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	let list = if rt.functions.len() > 0 { rt.functions.clone() } else { boxery.lines(meta(rt, "__functions", [], false)?) }
+	list.any({ f => f == func })
+}
+
+pub fn field(f: Vec<str>, i: u64) -> str { if i < f.len() { f[i].clone() } else { "" } }
+pub fn tabs(line: str) -> Vec<str> { [x.clone() for x in std.text.split(line, "\t")] }
+priv fn bytes(s: str) -> Option<i64> { if boxery.is_digits(s) { (try std.text.parse_i64(s)).ok() } else { .None } }
+/// Every VM the backend has. Fails if the inventory is unavailable.
+pub fn list_vms(rt: Rt, quiet: bool) -> Vec<Vm> needs { boxery.Sys } fails { boxery.Fail } {
+	let out: Vec<Vm> = []
+	for l in boxery.lines(meta(rt, "backend_list", [], quiet)?) {
+		let f = tabs(l)
+		out.push(Vm { name: field(f, 0), state: field(f, 1), ssh: field(f, 2), disk: bytes(field(f, 3)), used: bytes(field(f, 4)), tunnel: field(f, 5) })
+	}
+	out
+}
+pub fn find_vm(vms: Vec<Vm>, name: str) -> Option<Vm> {
+	for v in vms { if v.name == name { return .Some(v.clone()) } }
+	.None
+}
+pub fn list_images(rt: Rt, quiet: bool) -> Vec<Image> needs { boxery.Sys } fails { boxery.Fail } {
+	let out: Vec<Image> = []
+	for l in boxery.lines(meta(rt, "backend_images", [], quiet)?) {
+		let f = tabs(l)
+		out.push(Image { image: field(f, 0), created: field(f, 1), size: field(f, 2) })
+	}
+	out
+}
+pub fn image_exists(rt: Rt, image: str, quiet: bool) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	list_images(rt, quiet)?.any({ i => i.image == image })
+}
+pub fn vm_exists(rt: Rt, name: str) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	let (code, _) = status(rt, "backend_exists", [name.clone()], true)?
+	if code > 1 { fail boxery.err_code("backend_exists failed", code) }
+	code == 0
+}
+/// NAME, checked, of a VM that exists.
+pub fn existing(rt: Rt, name: str) needs { boxery.Sys } fails { boxery.Fail } {
+	if !vm_exists(rt, name)? { fail boxery.err("no such vm: $name") }
+}
+/// Whether the desktop base is built: 1 is "not built"; any other failure means it couldn't tell, and said why.
+pub fn has_base(rt: Rt) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	let d = exec(backend_cmd(rt, "backend_has_base", [], false, false, []))?
+	if d.code > 1 { fail boxery.Fail { msg: "backend_has_base failed", code: d.code, reported: true } }
+	d.code == 0
+}
+pub fn parse_endpoint(text: str, name: str) -> Endpoint fails { boxery.Fail } {
+	let ep: str = text.trim()
+	let at = ep.find(" ") ?? 0
+	if at == 0 || at + 1 >= ep.len { fail boxery.err("backend returned no ssh endpoint (\"$ep\")") }
+	Endpoint { host: ep[0..ep.rfind(" ") ?? at].clone(), port: ep[at + 1..ep.len].clone(), name: name.clone() }
+}
+pub fn ssh_endpoint(rt: Rt, name: str, quiet: bool) -> Endpoint needs { boxery.Sys } fails { boxery.Fail } {
+	parse_endpoint(meta(rt, "backend_ssh_endpoint", [name.clone()], quiet)?, name)?
+}
+pub fn wait_endpoint(rt: Rt, name: str, quiet: bool) -> Endpoint needs { boxery.Sys } fails { boxery.Fail } {
+	parse_endpoint(meta(rt, "backend_wait_endpoint", [name.clone()], quiet)?, name)?
+}
+/// Why NAME's endpoint can't be reached; None when nothing is known to be wrong. Advisory.
+pub fn endpoint_problem(rt: Rt, name: str) -> Option<Problem> needs { boxery.Sys } {
+	try {
+		if !has(rt, "backend_endpoint_problem")? { return .None }
+		let (code, out) = status(rt, "backend_endpoint_problem", [name.clone()], true)?
+		if code == 0 { .None } else { .Some(Problem { is_fatal: code == 2, message: out.trim() }) }
+	} catch { boxery.Fail { .. } => .None }
+}
+pub fn parse_size(text: str) -> Size fails { boxery.Fail } {
+	let t: str = text.trim()
+	let f = [x.clone() for x in std.text.split(t, " ")]
+	if f.len() != 3 || !f.all({ x => boxery.is_digits(x) }) { fail boxery.err("backend_size returned \"$t\"") }
+	Size { cpus: std.text.parse_i64(f[0]) ?? 0, mem: std.text.parse_i64(f[1]) ?? 0, disk: std.text.parse_i64(f[2]) ?? 0 }
+}
+/// CPUs, memory (MiB) and disk (GiB) as configured.
+pub fn vm_size(rt: Rt, name: str, quiet: bool) -> Size needs { boxery.Sys } fails { boxery.Fail } {
+	parse_size(meta(rt, "backend_size", [name.clone()], quiet)?)?
+}
+/// Where VM disks are stored on this machine, or None when unknown.
+pub fn storage_dir(rt: Rt) -> Option<str> needs { boxery.Sys } fails { boxery.Fail } {
+	let (code, out) = status(rt, "backend_storage_dir", [], true)?
+	let dir: str = out.trim()
+	if code == 0 && dir.len > 0 { .Some(dir) } else { .None }
+}
+/// image/layers as cloud-config write_files lines.
+pub fn layer_files(rt: Rt) -> Vec<str> needs { boxery.Sys } fails { boxery.Fail } { boxery.lines(meta(rt, "__layer_files", [], false)?) }
+
+/// Run FUNC for each of NAMES at once; each one's (status, stdout), stderr discarded. For listings.
+pub fn each_quiet(rt: Rt, func: str, names: Vec<str>) -> Vec<(i32, str)> needs { boxery.Sys } fails { boxery.Fail } {
+	let cmds: Vec<boxery.proc.Cmd> = []
+	for n in names { cmds.push(backend_cmd(rt, func, [n.clone()], true, true, [])) }
+	[(d.code, boxery.utf8(d.stdout)) for d in boxery.proc.run_all(cmds)]
+}

@@ -1,0 +1,13 @@
+/// Base64, as Buffer writes and reads it.
+namespace boxery
+
+pub fn boxery.b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+pub fn boxery.b64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+/// None for anything that isn't base64.
+pub fn boxery.unb64(text: str) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(text, .Standard)).ok() }
+pub fn boxery.sha256_hex(bytes: [u8]) -> str {
+	let h = std.crypto.sha256(bytes)
+	let out: str = ""
+	for b in h { std.text.push_hex_u64(mut out, b.to_u64(), 2) }
+	out
+}

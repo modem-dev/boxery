@@ -1,0 +1,42 @@
+/// boxery's SQLite store through bsqlite: statements with parameters, failing as boxery.Fail.
+namespace boxery.sql
+
+pub fn why(e: bsqlite.Error, sql: str) -> boxery.Fail {
+	match e {
+		.Busy => boxery.err("database is locked"),
+		_ => boxery.err("store error: $e (${sql.trim_view()})"),
+	}
+}
+
+pub fn t(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+pub fn n(i: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(i) }
+pub fn null() -> bsqlite.OwnedVal { bsqlite.OwnedVal.Null }
+/// Text, or NULL when there is none.
+pub fn topt(s: Option<str>) -> bsqlite.OwnedVal { if s is .Some(v) { t(v) } else { null() } }
+pub fn nopt(i: Option<i64>) -> bsqlite.OwnedVal { if i is .Some(v) { n(v) } else { null() } }
+
+/// Run one statement; the number of rows it changed.
+pub fn run(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> i64 needs { std.sys.Fs } fails { boxery.Fail } {
+	try { db.exec_params(sql, params.view_of())? } catch { e => fail why(e, sql) }
+}
+/// Run statements without parameters or results.
+pub fn exec(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { boxery.Fail } {
+	try { let _ = db.exec(sql)? } catch { e => fail why(e, sql) }
+}
+pub fn rows(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> bsqlite.RowSet needs { std.sys.Fs } fails { boxery.Fail } {
+	try { db.query_params(sql, params.view_of())? } catch { e => fail why(e, sql) }
+}
+/// Row R's column C as text; None for NULL.
+pub fn text(rs: bsqlite.RowSet, r: u64, c: u64) -> Option<str> { if rs.cell(r, c) is .Some(v) { v.as_str() } else { .None } }
+pub fn int(rs: bsqlite.RowSet, r: u64, c: u64) -> Option<i64> { if rs.cell(r, c) is .Some(v) { v.as_i64() } else { .None } }
+
+/// BODY in one BEGIN IMMEDIATE transaction: committed when it returns, rolled back when it fails.
+pub fn tx<T>(mut db: bsqlite.Database, body: |mut bsqlite.Database| -> T from { body } fails E) -> T needs { std.sys.Fs } fails { boxery.Fail, E } {
+	exec(mut db, "BEGIN IMMEDIATE")?
+	let committed = false
+	defer { if !committed && db.is_in_transaction() { let _ = try db.exec("ROLLBACK") } }
+	let value = body(mut db)?
+	exec(mut db, "COMMIT")?
+	committed = true
+	value
+}

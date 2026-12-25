@@ -1,0 +1,394 @@
+/// VM lifecycle commands: new, fork, rm, start, stop, resize. Each runs inside a supervised worker that holds
+/// the VMs' lifecycle locks for its whole duration (ops.blood, docs/lifecycle.md).
+namespace boxery.host
+
+/// Days a VM made with --auto-delete stays stopped before it is deleted.
+pub const AUTO_DELETE_DAYS: i64 = 7
+/// Layers a headless VM may add with --layers (the base layers are always there).
+priv const OPTIONAL_LAYERS: [str; 1] = ["github-runner"]
+priv const NOVNC: str = "for i in $$(seq 60); do curl -fsS -o /dev/null 127.0.0.1:6080/vnc.html && exit 0; sleep 1; done; exit 1"
+priv const BOOT_ID: str = "cat /proc/sys/kernel/random/boot_id"
+
+/// Parsed `new` arguments; None: not given. same_as (fork, not a flag): the shape name to record although the
+/// size is given by flags, which copy that shape's size exactly. forked (fork, not a flag): fork warns about
+/// outdated guest software once, for all its copies.
+pub struct NewArgs {
+	name: str = "", shape: str = "", cpus: Option<u64> = .None, mem: Option<u64> = .None, disk: Option<u64> = .None, from: str = "",
+	headless: bool = false, layers: Vec<str> = Vec.new(), auto_delete: bool = false, same_as: str = "", forked: bool = false,
+}
+
+/// Pet VMs accept the host and every registered controller.
+pub fn set_pet_keys(rt: Rt, name: str) needs { boxery.Sys } fails { boxery.Fail } { set_keys(rt, ssh_endpoint(rt, name, false)?, pet_keys(rt)?)? }
+/// Back to a pet: registered controller keys may log in again, and the VM gets a proxy token of its own (a
+/// pool VM's token belonged to a lease). A stopped VM gets both on its next start; a running-but-unreachable
+/// guest is an error, not a successful permission update.
+pub fn restore_pet_access(rt: Rt, name: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let vms = list_vms(rt, false) ?? fail boxery.err("cannot inspect VM for pet access")
+	let state = if find_vm(vms, name) is .Some(v) { v.state.clone() } else { "" }
+	if state == "running" || state == "idle" {
+		try { set_pet_keys(rt, name)?; issue_token(rt, name, "")? } catch { boxery.Fail { .. } => fail boxery.err("could not restore pet access to $name") }
+	} else { delete_token(rt, name)? }
+}
+priv fn must_run(rt: Rt, ep: Endpoint, command: str) needs { boxery.Sys } fails { boxery.Fail } {
+	if guest_run(rt, ep, command)? != 0 { fail boxery.err("ssh to ${ep.host}:${ep.port} failed") }
+}
+/// Restart NAME if its updates ask for it, and wait until it is back (a new boot id).
+pub fn reboot_if_required(rt: Rt, name: str, ep: Endpoint) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	if guest_quiet(rt, ep, "test -e /var/run/reboot-required")? != 0 { return false }
+	let (_, was) = guest_output(rt, ep, BOOT_ID)?
+	boxery.log("$name: restarting it (the updates ask for it: /var/run/reboot-required)")
+	let _ = guest_quiet(rt, ep, "sudo systemctl reboot")? // the connection may drop
+	for _ in 0..ssh_tries(rt, 180) {
+		boxery.sleep_ms(2000)
+		if (try { guest_output(rt, ssh_endpoint(rt, name, true)?, BOOT_ID)? }) is .Ok((code, now)) && code == 0 && now.trim().len > 0 && now.trim() != was.trim() { return true }
+	}
+	fail boxery.err("$name did not come back after restarting (${hint("ls")}; ${hint("start $name")})")
+}
+
+// ---------------------------------------------------------------- new
+priv fn shape_name(v: str) -> str fails { boxery.Fail } { if boxery.is_name(v) { v.clone() } else { fail boxery.err("invalid shape name '$v'") } }
+/// new NAME [--shape S] [--cpus N] [--mem MiB] [--disk GiB] [--from IMAGE] [--headless [--layers L,…]] [--auto-delete]
+pub fn parse_new(args: Vec<str>) -> NewArgs needs { boxery.Sys } fails { boxery.Fail } {
+	let o = NewArgs {}
+	let i: u64 = 0
+	while i < args.len() {
+		let a = args[i].clone()
+		let v = field(args, i + 1)
+		i = i + 1
+		if a == "--headless" { o.headless = true }
+		else if a == "--auto-delete" { o.auto_delete = true }
+		else if a == "--layers" {
+			for l in std.text.split(v, ",") {
+				if l != OPTIONAL_LAYERS[0] { fail boxery.err("unknown layer '$l' (optional layers: ${OPTIONAL_LAYERS[0]})") }
+				if !o.layers.any({ x => x == l }) { o.layers.push(l.clone()) }
+			}
+			i = i + 1
+		}
+		else if a == "--shape" { o.shape = shape_name(v)?; i = i + 1 }
+		else if a == "--cpus" { o.cpus = .Some(boxery.valid_num(a, v)?); i = i + 1 }
+		else if a == "--mem" { o.mem = .Some(boxery.valid_num(a, v)?); i = i + 1 }
+		else if a == "--disk" { o.disk = .Some(boxery.valid_num(a, v)?); i = i + 1 }
+		else if a == "--from" { o.from = boxery.valid_image(v)?; i = i + 1 }
+		else if a.starts_with("-") { fail boxery.err("unknown flag $a") }
+		else { o.name = a }
+	}
+	if o.name.len == 0 { fail usage("new") }
+	// A desktop VM's layers come from its base and a VM from an image keeps its source's: only a headless VM,
+	// provisioned from the stock image at first boot, can add one.
+	if o.layers.len() > 0 && (!o.headless || o.from.len > 0) { fail boxery.err("--layers needs --headless (and no --from: a VM made from an image has its source's layers)") }
+	o
+}
+/// The size the backend gave new VM NAME, which may not be the one asked for: exe.dev caps it, boat rounds up
+/// to one of its types, a disk grows to its source's. A VM whose CPUs or memory differ from its shape's is a
+/// custom size; a bigger disk keeps the shape's name. The size asked for if the backend can't say.
+priv fn size_got(rt: Rt, name: str, want: SizeRecord) -> SizeRecord needs { boxery.Sys } fails { boxery.Fail } {
+	if !has(rt, "backend_size")? { return want.clone() }
+	let got = vm_size(rt, name, true) ?? return want.clone()
+	SizeRecord { shape: if got.cpus == want.size.cpus && got.mem == want.size.mem { want.shape.clone() } else { .None }, size: got }
+}
+/// Run a stage of `new`, and with BOXERY_TIMINGS=1 say how long it took. Opt-in diagnostics stay on stderr
+/// and never include seed contents, tokens or ssh commands.
+priv fn step<T>(rt: Rt, vm: str, stage: str, body: || -> T from { body } fails E) -> T needs { boxery.Sys } fails { E } {
+	if boxery.env_get(rt.env, "BOXERY_TIMINGS") != "1" { return body()? }
+	let start = boxery.mono_ms()
+	let ok = false
+	defer {
+		let line = boxery.js.obj([("vm", boxery.js.s(vm)), ("stage", boxery.js.s(stage)), ("ms", boxery.js.n((boxery.mono_ms() - start).to_i64())), ("ok", boxery.js.b(ok))])
+		boxery.eprint("[boxery-timing] ${line.encode()}\n")
+	}
+	let r = body()?
+	ok = true
+	r
+}
+
+/// Create, boot and wait for a VM. Returns "NAME HOST:PORT".
+pub fn create_vm(rt: Rt, o: NewArgs) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let name = boxery.valid_name(o.name)?
+	let open_shell = rt.backend == "openshell"
+	if open_shell {
+		if !o.headless || o.from.len > 0 { fail boxery.err("OpenShell supports only new --headless without --from; no desktop, snapshots, forks or pools") }
+		if o.disk is .Some(_) { fail boxery.err("OpenShell disk sizing is managed by its compute driver; omit --disk") }
+		if o.layers.len() > 0 { fail boxery.err("OpenShell uses prebuilt images; --layers is not supported") }
+	}
+	// Size: the shape (the default shape if none), then explicit flags. Any flag makes it a custom size, as does
+	// a backend that gives the VM other CPUs or memory.
+	let known = load_shapes(rt)?
+	let shape = if o.shape.len > 0 { o.shape.clone() } else { known.default.clone() }
+	let base = shape_size(known, shape)?
+	let custom = o.cpus is .Some(_) || o.mem is .Some(_) || o.disk is .Some(_)
+	let label: Option<str> = if o.same_as.len > 0 { .Some(o.same_as.clone()) } else if custom { .None } else { .Some(shape) }
+	let (cpus, mem, disk) = (o.cpus ?? base.cpus.to_u64(), o.mem ?? base.mem.to_u64(), o.disk ?? base.disk.to_u64())
+	if cpus < 1 || mem < 1 || disk < 1 { fail boxery.err("--cpus, --mem and --disk must be >= 1") }
+	if vm_exists(rt, name)? { fail boxery.err("$name already exists") }
+	// Where the disk comes from: an image (its VM's kind), the stock image (headless), or the desktop base.
+	let kind: str = "desktop"
+	let src: str = ""
+	let provision: str = ""
+	if o.from.len > 0 {
+		if !image_exists(rt, o.from, false)? { fail boxery.err("no such image: ${o.from} (${hint("images")})") }
+		kind = inherited_kind(rt, o.from)?
+		src = o.from.clone()
+		if o.headless && kind != "headless" { fail boxery.err("${o.from} has a desktop, and a VM made from an image keeps it (drop --headless)") }
+	} else if o.headless {
+		kind = "headless"
+		src = "stock"
+		provision = std.text.join(["plumbing", "devtools"], " ")
+		for l in o.layers { provision.push(" $l") }
+	} else if !has_base(rt)? { fail boxery.err("no base image; run: ${hint("build-base")} (or: new $name --headless, which needs none)") }
+	let t0 = boxery.mono_ms()
+	let action = intent(rt, "create", [name.clone()])?
+	// Restricted workloads have no root provisioning, guest SSH keys or Boxery proxy token.
+	let userdata: str = if open_shell { "" } else { step(rt, name, "seed", { => write_seed(rt, name, provision)? })? }
+	step(rt, name, "backend-new", { => call(rt, "backend_new", [name.clone(), "$cpus", "$mem", "$disk", userdata.clone(), src.clone()])? })?
+	let want = SizeRecord { shape: label, size: Size { cpus: cpus.to_i64(), mem: mem.to_i64(), disk: disk.to_i64() } }
+	let size: Option<SizeRecord> = if open_shell { .None } else { .Some(step(rt, name, "size", { => size_got(rt, name, want)? })?) }
+	create_record(rt, name, kind, size, creator(boxery.env_get(rt.env, "BOXERY_BY")), if o.auto_delete { .Some(AUTO_DELETE_DAYS) } else { .None })?
+	let ep = step(rt, name, "endpoint", { => wait_endpoint(rt, name, false)? })?
+	boxery.log(if open_shell { "$name: waiting for restricted gateway SSH" } else { "$name reachable at ${ep.host}:${ep.port}; waiting for ssh + cloud-init${if provision.len > 0 { " (installing $provision)" } else { "" }}" })
+	step(rt, name, "ssh", { => wait_ssh(rt, ep, ssh_tries(rt, 180))? })?
+	if open_shell {
+		must_run(rt, ep, "test \"$$(id -u)\" != 0 && test \"$$HOME\" = $GUEST_HOME && test -d $GUEST_PROJECT && test -f $GUEST_CONF/headless || exit 1; for tool in bash node tar python3 setsid file git tmux; do command -v \"$$tool\" >/dev/null || exit 1; done")?
+		done(rt, action)?
+		boxery.log("$name ready (restricted headless; policy and credentials managed by OpenShell)")
+		return "$name ${ep.host}:${ep.port}"
+	}
+	step(rt, name, "cloud-init", { => must_run(rt, ep, "cloud-init status --wait >/dev/null 2>&1; true")? })?
+	if provision.len > 0 {
+		if guest_run(rt, ep, "test -f /var/log/boxery-provision.ok")? != 0 {
+			let _ = guest_run(rt, ep, "sudo tail -30 /var/log/boxery-provision.log")?
+			fail boxery.err("installing $provision on $name failed (log above: /var/log/boxery-provision.log in the VM)")
+		}
+		boxery.log("$name: $provision installed ${since(t0)}s after create")
+	}
+	// A VM made from an image starts with another VM's disk. Whatever the backend did to give it its own identity,
+	// make sure of the parts boxery's security depends on: exactly this host's keys (never the source's lease
+	// holder), and nothing pushed by grants (tmpfs, so normally gone already).
+	if o.from.len > 0 {
+		try { set_pet_keys(rt, name)? } catch { boxery.Fail { .. } => fail boxery.err("could not reset ssh keys on $name") }
+		let _ = guest_run(rt, ep, "rm -rf \"$GRANTS_DIR\"")?
+	}
+	if kind == "desktop" && step(rt, name, "desktop", { => guest_run(rt, ep, NOVNC)? })? != 0 { boxery.log("warning: noVNC not answering yet") }
+	// The stock image's first-boot updates may want a reboot (a new kernel): do it now, so a new headless VM
+	// starts current instead of an outdated guest. A desktop or image VM's disk was updated before.
+	let built = refresh_build(rt, name, ep) // what it was built with (from an image or fork: its source's software)
+	if provision.len > 0 && built is .Some(b) && b.reboot_required && step(rt, name, "reboot", { => reboot_if_required(rt, name, ep)? })? {
+		ep = ssh_endpoint(rt, name, true)?
+		built = refresh_build(rt, name, ep)
+	}
+	done(rt, action)?
+	boxery.log("$name ready ($kind, ${since(t0)}s)")
+	if !o.forked { warn_outdated(rt, name, built, if kind == "desktop" && o.from.len == 0 { "the desktop base" } else { o.from.clone() }) }
+	"$name ${ep.host}:${ep.port}"
+}
+pub fn since(t0: u64) -> u64 { (boxery.mono_ms() - t0) / 1000 }
+/// Say when VM NAME is an outdated guest the moment it exists, because SOURCE is, and what to do.
+priv fn warn_outdated(rt: Rt, name: str, build: Option<Build>, source: str) needs { boxery.Sys } {
+	let hashes: Map<str, str> = Map.new()
+	let g = guest_status(rt, build, true, mut hashes) // what it was built with; a reboot is the guest's own
+	if g.status != "outdated" || source.len == 0 { return }
+	let fix = if source == "the desktop base" { "; to make new desktop VMs current, rebuild the base (${hint("build-base")}) once no VM depends on it" } else { "" }
+	boxery.log("warning: $name is an outdated guest (${std.text.join(g.reasons, ", ")}), as $source is; update it with: ${hint("patch $name")}$fix")
+}
+pub fn new_vm(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } { boxery.print(create_vm(rt, parse_new(args)?)?) }
+
+// ---------------------------------------------------------------- fork
+/// fork SRC DST... [--shape S] [--cpus N --mem MiB --disk GiB]: capture SRC once (it keeps running; Lima
+/// restarts it), then boot every DST from that image with its own identity. Prints "DST ADDR" per fork, like
+/// new. The capture is temporary: forks never depend on it. Forks get SRC's recorded size unless --shape or a
+/// size flag is given (flags override SRC's size field by field).
+pub fn fork_vm(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let src: str = ""
+	let shape: str = ""
+	let dsts: Vec<str> = []
+	let flags: Vec<str> = []
+	let i: u64 = 0
+	while i < args.len() {
+		let a = args[i].clone()
+		let v = field(args, i + 1)
+		i = i + 1
+		if a == "--cpus" || a == "--mem" || a == "--disk" { let _ = boxery.valid_num(a, v)?; flags.push(a); flags.push(v); i = i + 1 }
+		else if a == "--shape" { shape = shape_name(v)?; i = i + 1 }
+		else if a.starts_with("-") { fail boxery.err("unknown flag $a") }
+		else if src.len == 0 { src = a }
+		else { dsts.push(a) }
+	}
+	if src.len == 0 || dsts.len() == 0 { fail usage("fork") }
+	let _ = boxery.valid_name(src)?
+	existing(rt, src)?
+	let _ = inherited_kind(rt, src)? // a guest OS this boxery doesn't know fails here, before the capture
+	// Size: --shape, else SRC's recorded size, else (VMs made before shapes) its size per the backend.
+	let rec = vm_record(rt, src)?.size
+	let size: Option<Size> = if rec is .Some(r) { .Some(r.size.clone()) } else if has(rt, "backend_size")? { (try vm_size(rt, src, true)).ok() } else { .None }
+	let sizing: Vec<str> = []
+	let label: str = ""
+	if shape.len > 0 {
+		let _ = shape_size(load_shapes(rt)?, shape)?
+		sizing = ["--shape", shape.clone()]
+	} else if size is .Some(z) {
+		for (f, n) in [("--cpus", z.cpus), ("--mem", z.mem), ("--disk", z.disk)] { if !flags.any({ x => x == f }) { sizing.push(f.clone()); sizing.push("$n") } }
+		if flags.len() == 0 && rec is .Some(r) { label = r.shape ?? "" } // an exact copy of SRC's size keeps SRC's shape name
+	}
+	for d in dsts {
+		let _ = boxery.valid_name(d)?
+		if vm_exists(rt, d)? { fail boxery.err("$d already exists") }
+		if dsts.count({ x => x == d }) != 1 { fail boxery.err("duplicate fork name $d") }
+	}
+	let image = "$src@fork-${stamp("")}-${boxery.random_hex(3)?}"
+	let cleanup = intent(rt, "fork-image", [image.clone()])?
+	let t0 = boxery.mono_ms()
+	capture_vm(rt, src, image)?
+	boxery.log("captured $src in ${since(t0)}s; booting ${dsts.len()} fork(s)")
+	// Boot the forks in parallel under this operation's locks, each in a process of its own in this worker's
+	// group; print results in argument order. A failed fork leaves its create intent behind, so the supervisor
+	// removes it after this worker exits.
+	let cmds: Vec<boxery.proc.Cmd> = []
+	for d in dsts {
+		let argv: Vec<str> = [self_exe(), "host", "__fork_one", label.clone(), d.clone()]
+		argv.append_cloned(sizing)
+		argv.append_cloned(flags)
+		argv.append_move(["--from", image.clone()])
+		cmds.push(.{ argv, env: boxery.env_list(boxery.env_vars()) })
+	}
+	let made: u64 = 0
+	let results = boxery.proc.run_all(cmds)
+	for k in 0..results.len() {
+		if results[k].code == 0 { made = made + 1; boxery.print(boxery.utf8(results[k].stdout)) } else { boxery.log("fork ${dsts[k]} failed") }
+	}
+	call(rt, "backend_image_rm", [image.clone()])?
+	// Once for all the forks, naming SRC: patching it first gives current forks.
+	let hashes: Map<str, str> = Map.new()
+	let g = guest_status(rt, build_record(rt, image), true, mut hashes)
+	if g.status == "outdated" && made > 0 { boxery.log("warning: $src is an outdated guest (${std.text.join(g.reasons, ", ")}), and so are its forks; update them with: ${hint("patch NAME")} (patch $src first to fork current copies)") }
+	delete_build(rt, image, false)?
+	done(rt, cleanup)?
+	boxery.log("forked $src → ${std.text.join(dsts, " ")} in ${since(t0)}s")
+	if made < dsts.len() { fail boxery.Fail { msg: "fork failed", code: 1, reported: true } }
+}
+/// One of a fork's copies (`__fork_one LABEL NEW-ARGS…`), started by fork_vm under its operation.
+pub fn fork_one(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let o = parse_new([args[i].clone() for i in 1..args.len()])?
+	require_lock(rt, o.name)?
+	o.same_as = args[0].clone()
+	o.forked = true
+	boxery.print(create_vm(rt, o)?)
+}
+
+// ---------------------------------------------------------------- rm, start, stop
+pub fn rm(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = boxery.valid_name(field(args, 0))?
+	if pool_row(rt, name)? is .Some(_) { fail boxery.err("$name is a pool VM; run: ${hint("pool rm $name")} (after its lease ends)") }
+	existing(rt, name)?
+	remove_vm(rt, name, "remove")?
+}
+/// Remove NAME, checked by the caller, journaled as KIND: a "remove" that dies halfway is finished whatever
+/// happened since; an "auto-delete" only if the VM is gone (recovery.blood).
+pub fn remove_vm(rt: Rt, name: str, kind: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let action = intent(rt, kind, [name.clone()])?
+	call(rt, "backend_rm", [name.clone()])?
+	delete_record(rt, name)?
+	delete_build(rt, name, true)?
+	boxery.fs.remove("${rt.conf}/last-connected/$name")?
+	// Forks and image readers hold this source's lock until all copies are independent.
+	cleanup_images(rt, name)?
+	delete_token(rt, name)?
+	clear_edge(rt, name)?
+	delete_host_key(rt.conf, name)?
+	done(rt, action)?
+	boxery.log("$name removed with its snapshots (proxy token revoked)")
+}
+/// How a stop's result shows in backend_list ("" while it isn't stopped). exe.dev's stop pauses; on the other
+/// backends a paused VM is still active (libvirt pauses a domain on an I/O error), so it isn't stopped there.
+pub fn stopped_as(rt: Rt, state: str) -> str { if state == "shut off" { "stopped" } else if state == "paused" && rt.backend == "exe" { "paused" } else { "" } }
+/// NAME's row in the backend's inventory. None if it can't be read: start and stop then leave it to the backend.
+priv fn inventory(rt: Rt, name: str) -> Option<Vm> needs { boxery.Sys } { find_vm(list_vms(rt, true) ?? return .None, name) }
+/// NAME is already as asked, so the backend's start or stop isn't called; whether it boots with the host must
+/// still follow what was asked last (a stop that timed out, a guest that powered itself off).
+priv fn set_autostart(rt: Rt, name: str, value: str) needs { boxery.Sys } fails { boxery.Fail } {
+	if has(rt, "backend_autostart")? { call(rt, "backend_autostart", [name.clone(), value.clone()])? }
+}
+pub fn start(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = boxery.valid_name(field(args, 0))?
+	// Checked here, not left to the backend: `limactl start` of an unknown instance creates one.
+	existing(rt, name)?
+	// Agents retry, so a VM that already runs is success, the same on every backend; it still has to answer ssh.
+	// One whose tunnel isn't up goes to the backend: its start brings the tunnel back.
+	if inventory(rt, name) is .Some(vm) && vm.state == "running" && (vm.tunnel.len == 0 || vm.tunnel == "up") {
+		set_autostart(rt, name, "on")?
+		wait_ssh(rt, wait_endpoint(rt, name, false)?, ssh_tries(rt, 180))?
+		return boxery.log("$name is already running")
+	}
+	call(rt, "backend_start", [name.clone()])?
+	let ep = wait_endpoint(rt, name, false)?
+	wait_ssh(rt, ep, ssh_tries(rt, 180))?
+	if rt.backend != "openshell" {
+		let _ = refresh_build(rt, name, ep) // a restart may have been what the guest's updates were waiting for
+		if pool_row(rt, name)? is .None {
+			set_pet_keys(rt, name)?
+			let pet = read_token(rt.conf, name)? is .Some(t) && t.as_str() is .Some(_)
+			if !pet { issue_token(rt, name, "")? } // left the pool while stopped
+		}
+	}
+	boxery.log("$name started")
+}
+/// Stop NAME and wait until it is off: some backends only ask the guest to shut down, and a `stop && start` must
+/// not find it still running.
+pub fn stop(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = boxery.valid_name(field(args, 0))?
+	existing(rt, name)?
+	let found = inventory(rt, name)
+	// A stopped VM whose tunnel is still up (stopped outside boxery) goes to the backend, which ends the tunnel.
+	if found is .Some(vm) && stopped_as(rt, vm.state).len > 0 && (vm.tunnel.len == 0 || vm.tunnel == "down") {
+		set_autostart(rt, name, "off")?
+		return boxery.log("$name is already ${stopped_as(rt, vm.state)}")
+	}
+	call(rt, "backend_stop", [name.clone()])?
+	let given = (try std.text.parse_u64(boxery.env_get(rt.env, "BOXERY_STOP_WAIT"))).ok() ?? 0
+	let wait = if given > 0 { given } else { 120 }
+	let t0 = boxery.mono_ms()
+	let announced = false
+	loop {
+		let .Some(now) = inventory(rt, name) else { return boxery.log("$name shutting down") } // can't tell
+		let as_ = stopped_as(rt, now.state)
+		if as_.len > 0 { return boxery.log("$name $as_") }
+		if boxery.mono_ms() - t0 >= wait * 1000 { fail boxery.err("$name is still ${if now.state.len > 0 { now.state.clone() } else { "running" }} ${wait}s after it was asked to shut down; run stop again, or look at the guest's console") }
+		if !announced { boxery.log("$name shutting down"); announced = true }
+		boxery.sleep_ms(1000)
+		continue
+	}
+}
+
+// ---------------------------------------------------------------- resize
+/// Like start/stop, the result is the hypervisor's state: an interrupted resize is not rolled back.
+pub fn resize(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let given = field(args, 0)
+	if given.len == 0 || given.starts_with("-") { fail usage("resize") }
+	let want: [Option<u64>; 3] = [.None; 3]
+	let i: u64 = 1
+	while i < args.len() {
+		let at: u64 = if args[i] == "--cpus" { 0 } else if args[i] == "--mem" { 1 } else if args[i] == "--disk" { 2 } else { fail usage("resize") }
+		want[at] = .Some(boxery.valid_num(args[i], field(args, i + 1))?)
+		i = i + 2
+	}
+	if want[0] is .None && want[1] is .None && want[2] is .None { fail usage("resize") }
+	let name = boxery.valid_name(given)?
+	existing(rt, name)?
+	if want[0] is .Some(n) && n < 1 { fail boxery.err("--cpus must be at least 1") }
+	if want[1] is .Some(n) && n < 512 { fail boxery.err("--mem must be at least 512 MiB") }
+	if !has(rt, "backend_resize")? { fail boxery.err("the ${rt.backend} backend cannot resize VMs") }
+	require_lock(rt, name)?
+	let b = vm_size(rt, name, false) ?? fail boxery.err("cannot read the size of $name")
+	if want[2] is .Some(d) && d.to_i64() < b.disk { fail boxery.err("$name: disk can only grow (it is ${b.disk} GiB)") }
+	let have: [i64; 3] = [b.cpus, b.mem, b.disk]
+	let argv: Vec<str> = [name.clone()]
+	for k in 0..3 { argv.push(if want[k] is .Some(n) && n.to_i64() != have[k] { "$n" } else { "" }) }
+	if argv[1].len == 0 && argv[2].len == 0 && argv[3].len == 0 { return boxery.log("$name already has ${b.cpus} vCPU, ${b.mem} MiB, ${b.disk} GiB") }
+	let running = find_vm(list_vms(rt, false)?, name) is .Some(v) && v.state == "running"
+	call(rt, "backend_resize", argv)?
+	if running {
+		wait_ssh(rt, wait_endpoint(rt, name, false)?, ssh_tries(rt, 180))?
+		if pool_row(rt, name)? is .None { set_pet_keys(rt, name)? }
+	}
+	let a = vm_size(rt, name, false) ?? fail boxery.err("$name was resized, but its new size cannot be read")
+	set_vm_size(rt, name, a)? // no longer its shape's size: custom
+	boxery.log("$name resized: ${b.cpus} vCPU, ${b.mem} MiB, ${b.disk} GiB → ${a.cpus} vCPU, ${a.mem} MiB, ${a.disk} GiB")
+}

@@ -1,0 +1,169 @@
+/// Pool membership and edge credential routes. Leases themselves: lifecycle.blood.
+namespace boxery.host
+
+/// Lease states print lowercase (free, leased, …) like VM states; the lease store keeps its own.
+pub fn pool_ls(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let rows = try { with_db(rt, { mut db => all_leases(mut db)? })? } catch { boxery.Fail { .. } => fail boxery.err("lease store error") }
+	let t = now()
+	let json: Vec<std.json.Value> = []
+	let table: Vec<Vec<str>> = [["NAME", "LEASE", "EXPIRES", "HOLDER"]]
+	for r in rows {
+		let state = std.text.ascii_lower_str(r.state)
+		let left: Option<i64> = if r.expires_at is .Some(e) { .Some(e - t) } else { .None }
+		json.push(boxery.js.obj([("name", boxery.js.s(r.name)), ("state", boxery.js.s(state)), ("holder", boxery.js.sopt(r.holder)), ("acquired_at", boxery.js.nopt(r.acquired_at)),
+			("expires_at", boxery.js.nopt(r.expires_at)), ("expires_in", boxery.js.nopt(left))]))
+		table.push([r.name.clone(), state, if left is .Some(s) { "${s}s" } else { "-" }, boxery.or_dash(r.holder)])
+	}
+	boxery.print(if field(args, 0) == "--json" { boxery.json_array(json) } else { boxery.table([16, 10, 10], table) })
+}
+/// authorized_keys in a pool VM := the host key (+ the lease holder's). This is the fence: a VM in the pool
+/// accepts nobody else, and resetting it (reimage from its clean image) drops the lease key again.
+pub fn set_lease_keys(rt: Rt, name: str, pubkey: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let keys: Vec<str> = [host_pubkey(rt)?]
+	if pubkey.len > 0 { keys.push(pubkey.clone()) }
+	set_keys(rt, ssh_endpoint(rt, name, false)?, keys)?
+}
+pub fn pool_add(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	if rt.backend == "openshell" { fail boxery.err("OpenShell pools are unsupported: gateway SSH access is not fenced by guest authorized_keys") }
+	let name = boxery.valid_name(field(args, 0))?
+	existing(rt, name)?
+	if pool_row(rt, name)? is .Some(_) { fail boxery.err("$name is already in the pool") }
+	let ep = ssh_endpoint(rt, name, false)? // must be running
+	let action = intent(rt, "pool-add", [name.clone()])?
+	// The clean snapshot must not carry a previous user's pushed grants (tmpfs) or keys.
+	let _ = guest_run(rt, ep, "rm -rf \"$GRANTS_DIR\"")?
+	try { set_lease_keys(rt, name, "")? } catch { boxery.Fail { .. } => fail boxery.err("could not lock down ssh keys on $name") }
+	// authorized_keys only gates *new* logins: end existing ssh sessions (not the desktop) so nobody keeps access
+	// through a connection opened before the VM joined the pool.
+	let _ = guest_run(rt, ep, "sudo pkill -u agent -x sshd 2>/dev/null; sudo pkill -f \"^sshd: agent\" 2>/dev/null; true")?
+	boxery.sleep_ms(1000)
+	let _ = guest_run(rt, ep, "sync")?
+	if image_exists(rt, "$name@$POOL_SNAP", false)? { call(rt, "backend_image_rm", ["$name@$POOL_SNAP"])? }
+	capture_vm(rt, name, "$name@$POOL_SNAP")?
+	with_db(rt, { mut db => add_lease(mut db, name)? })?
+	if vm_record(rt, name)?.auto_delete_days is .Some(_) { set_auto_delete(rt, name, .None)? } // pool VMs are reset, not deleted
+	delete_token(rt, name)? // a pool VM's proxy token is issued per lease
+	done(rt, action)?
+	boxery.log("$name added to the pool (only lease holders can reach it now)")
+}
+pub fn pool_rm(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = boxery.valid_name(field(args, 0))?
+	let force = field(args, 1) == "--force"
+	let .Some(row) = pool_row(rt, name)? else { fail boxery.err("$name is not a pool VM") }
+	if !force && row.state != "FREE" && row.state != "BROKEN" { fail boxery.err("$name is active; release it first (or --force)") }
+	let action = intent(rt, "pool-rm", [name.clone()])?
+	with_db(rt, { mut db => remove_lease(mut db, name, force)? })?
+	clear_edge(rt, name)? // a --force removal's grants were the lease's
+	restore_pet_access(rt, name)?
+	call(rt, "backend_cleanup_image", ["$name@$POOL_SNAP"])?
+	done(rt, action)?
+	boxery.log("$name removed from the pool")
+}
+
+// ---------------------------------------------------------------- edge grants
+// Per-VM HTTP credential routes for the proxy's /edge/ path (values never enter the VM).
+// stdin: {"hosts": {"HOST": {"headers": {"Name": "value"}, "readonly": bool}, …}, "llm": ["chatgpt", …]}
+// ({} clears). A bare {"HOST": …} map (older controllers) is read as {"hosts": …}. `llm` lists the LLM proxy
+// routes this VM may use; without it the VM gets no LLM access.
+pub const LLM_PROVIDERS: [str; 4] = ["chatgpt", "openai", "anthropic", "ollama"]
+priv const RESERVED: [str; 9] = ["host", "content-length", "connection", "transfer-encoding", "te", "upgrade", "proxy-connection", "keep-alive", "trailer"]
+
+/// A lowercase DNS name with at least one dot and a letters-only last label: never an IP, port or path.
+pub fn is_dns_name(s: str) -> bool {
+	if s.len == 0 || s.len > 253 { return false }
+	let labels = [l.clone() for l in std.text.split(s, ".")]
+	if labels.len() < 2 { return false }
+	for i in 0..labels.len() {
+		let l = labels[i]
+		let last = i + 1 == labels.len()
+		if l.len == 0 || l.len > 63 || (last && l.len < 2) || l.starts_with("-") || l.ends_with("-") { return false }
+		for j in 0..l.len { let c = l.byte(j); if !(std.text.is_ascii_lower(c) || (!last && (std.text.is_ascii_digit(c) || c == 45))) { return false } }
+	}
+	true
+}
+pub struct Edge { hosts: std.json.Value, llm: Vec<str> }
+/// stdin as {hosts, llm}, or None if malformed. "hosts"/"llm" can't be route hosts (no dot), so the forms don't
+/// clash.
+pub fn parse_edge(j: std.json.Value) -> Option<Edge> {
+	let .Object { keys, .. } = j else { return .None }
+	let wrapped = std.buf.len(keys) > 0
+	for i in 0..std.buf.len(keys) { if keys[i] != "hosts" && keys[i] != "llm" { wrapped = false } }
+	let hosts = j.clone()
+	let llm: Vec<str> = []
+	if wrapped {
+		hosts = if j.get_view("hosts") is .Some(h) && !h.is_null() { h.to_owned() } else { boxery.js.obj([]) }
+		if j.get_view("llm") is .Some(l) && !l.is_null() {
+			if !(l is .List { .. }) { return .None }
+			for i in 0..l.len() {
+				let p = if l.at_view(i) is .Some(x) { x.as_str() ?? "" } else { "" }
+				let known: Vec<str> = ["chatgpt", "openai", "anthropic", "ollama"]
+				if !known.any({ k => k == p }) { return .None }
+				llm.push(p)
+			}
+		}
+	}
+	if valid_routes(hosts) { .Some(Edge { hosts, llm: unique(llm) }) } else { .None }
+}
+/// Same host/header rules as the proxy: nothing that could smuggle a header or reach an IP/port.
+pub fn valid_routes(routes: std.json.Value) -> bool {
+	let .Object { keys, values } = routes else { return false }
+	for i in 0..std.buf.len(keys) {
+		if !is_dns_name(keys[i]) || !(values[i] is .Object { .. }) { return false }
+		if values[i].get_view("readonly") is .Some(r) && !r.is_null() && !(r is .Bool { .. }) { return false }
+		if values[i].get_view("headers") is .Some(h) && !h.is_null() && !(h is .Bool { value: false }) && !valid_headers(h.to_owned()) { return false }
+	}
+	true
+}
+priv fn valid_headers(h: std.json.Value) -> bool {
+	let .Object { keys, values } = h else { return false }
+	for i in 0..std.buf.len(keys) {
+		let k = keys[i]
+		if k.len == 0 || k.len > 64 { return false }
+		for j in 0..k.len { if !std.text.is_ascii_alnum(k.byte(j)) && k.byte(j) != 45 { return false } }
+		for r in RESERVED { if std.text.eq_ignore_ascii_case(k, r) { return false } }
+		let .Some(v) = values[i].as_str() else { return false }
+		if boxery.js_len(v) > 8192 { return false }
+		for j in 0..v.len { let c = v.byte(j); if c == 10 || c == 13 || c == 0 { return false } }
+	}
+	true
+}
+pub fn is_lease_id(s: str) -> bool {
+	if s.len != 34 || !s.starts_with("l-") { return false }
+	for i in 2..s.len { let c = s.byte(i); if !std.text.is_ascii_digit(c) && !(c >= 97 && c <= 102) { return false } }
+	true
+}
+/// edge-set NAME [--lease ID]. A pool VM's routes belong to its current lease: they are stamped with its id, and
+/// the proxy honours them only with that lease's token. --lease (the controller's lease record) refuses a stale
+/// caller instead of touching the next holder's routes.
+pub fn edge_set(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	if rt.backend == "openshell" { fail boxery.err("OpenShell credentials are managed with OpenShell providers, not Boxery grants") }
+	let name = boxery.valid_name(field(args, 0))?
+	let want = field(args, 2)
+	if args.len() > 1 && (args.len() != 3 || args[1] != "--lease" || !is_lease_id(want)) { fail usage("edge-set") }
+	if !vm_exists(rt, name)? { fail boxery.err("no such VM: $name") }
+	let parsed: Option<Edge> = parse_edge(boxery.js.parse(boxery.read_fd(0, 262144, false)) ?? .Null)
+	let .Some(edge) = parsed else { fail boxery.err("edge-set: invalid routes (hosts must be DNS names; header names [A-Za-z0-9-]; no CR/LF; llm: chatgpt|openai|anthropic|ollama)") }
+	let row = pool_row(rt, name)?
+	let current: str = if row is .Some(r) { boxery.or_empty(r.lease_id) } else { "" }
+	if want.len > 0 && current != want { fail boxery.err("edge-set: $want is not $name's current lease") }
+	let state = if row is .Some(r) { r.state.clone() } else { "" }
+	// The lease the proxy will see on this VM's token (none for a lease that began before tokens were per lease).
+	let mine = state == "LEASED" && read_token(rt.conf, name)? is .Some(t) && boxery.js.str_of(t, "lease") == current
+	let dir = "${rt.conf}/edge"
+	boxery.fs.mkdirs(dir, 448)?
+	boxery.fs.chmod(dir, 448)?
+	let hosts: Vec<str> = []
+	if edge.hosts is .Object { keys, .. } { for i in 0..std.buf.len(keys) { hosts.push(keys[i].clone()) } }
+	if hosts.len() == 0 && edge.llm.len() == 0 {
+		clear_edge(rt, name)?
+		return boxery.log("$name: edge routes cleared")
+	}
+	if row is .Some(_) && state != "LEASED" { fail boxery.err("edge-set: $name is a pool VM without an active lease") }
+	let fields: Vec<(str, std.json.Value)> = [("hosts", edge.hosts.clone()), ("llm", boxery.js.strs(edge.llm))]
+	if mine { fields.push(("lease", boxery.js.s(current))) }
+	// Atomic: the proxy never reads a partial file.
+	boxery.fs.write_atomic("$dir/$name.json", "$dir/.$name.${boxery.random_hex(4)?}", boxery.js.obj(fields).encode())?
+	let shown = unique(hosts)
+	for p in edge.llm { shown.push("llm:$p") }
+	boxery.log("$name: edge routes → ${std.text.join(shown, ", ")}")
+}

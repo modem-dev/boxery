@@ -1,0 +1,31 @@
+/// `boxery-host version`: this install's version, commit and kind.
+namespace boxery.host
+
+pub struct Version { version: str, describe: Option<str>, commit: Option<str>, branch: Option<str>, install: str, root: str }
+
+/// PROGRAM's trimmed output in directory CWD; None if it fails (or prints nothing).
+pub fn capture(argv: Vec<str>, cwd: str) -> Option<str> needs { boxery.Sys } {
+	let d = boxery.proc.run(.{ argv: argv.clone(), cwd: cwd.clone(), env: boxery.env_list(boxery.env_vars()), stdin: boxery.proc.In.Null, stderr: boxery.proc.Out.Null }) ?? return .None
+	let out: str = boxery.utf8(d.stdout).trim()
+	if d.code == 0 && out.len > 0 { .Some(out) } else { .None }
+}
+pub fn version_info(root: str) -> Version needs { boxery.Sys } fails { boxery.Fail } {
+	let pkg = boxery.js.parse(boxery.fs.read("$root/package.json")?)?
+	let git = boxery.fs.exists("$root/.git")
+	let npm = boxery.js.str_of(pkg, "name") == "boxery-vm" && (std.path.parent(root) ?? "").ends_with("/node_modules")
+	let v = Version { version: boxery.js.str_of(pkg, "version"), describe: .None, commit: .None, branch: .None, install: if git { "git" } else if npm { "npm" } else { "unknown" }, root: root.clone() }
+	if git {
+		v.describe = capture(["git", "describe", "--tags", "--always", "--dirty"], root)
+		v.commit = capture(["git", "rev-parse", "HEAD"], root)
+		v.branch = capture(["git", "symbolic-ref", "--short", "-q", "HEAD"], root)
+	}
+	v
+}
+pub fn version_label(v: Version) -> str { if v.describe is .Some(d) && d != v.version { "${v.version} ($d)" } else { v.version.clone() } }
+pub fn version(args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	if args.len() > 1 || (args.len() == 1 && args[0] != "--json") { fail usage("version") }
+	let v = version_info(root_dir())?
+	boxery.print(if args.len() == 1 {
+		boxery.js.obj([("version", boxery.js.s(v.version)), ("describe", boxery.js.sopt(v.describe)), ("commit", boxery.js.sopt(v.commit)), ("branch", boxery.js.sopt(v.branch)), ("install", boxery.js.s(v.install)), ("root", boxery.js.s(v.root))]).encode()
+	} else { "${version_label(v)}  ${v.install}  ${v.root}" })
+}

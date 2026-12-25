@@ -1,0 +1,15 @@
+/// What boxery's code may reach: every service a command uses, wired once in main.
+namespace boxery
+
+/// The C calls std has no binding for.
+pub extern service boxery.CSys {
+	fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+	/// (std's process service binds the other file actions.)
+	fn actions_close(mut actions: std.sys.SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclose";
+	fn isatty(fd: i32) -> i32 = "isatty";
+	fn getuid() -> u32 = "getuid";
+	fn getpid() -> i32 = "getpid";
+	fn setpriority(which: i32, who: u32, prio: i32) -> i32 = "setpriority";
+}
+
+pub bundle boxery.Sys = { boxery.CSys, std.os.Libc, std.sys.ProcSys, std.os.UnameSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Signals }

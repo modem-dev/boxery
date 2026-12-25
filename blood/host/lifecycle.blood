@@ -1,0 +1,186 @@
+/// Leases as a workflow: policy bound to SQLite, the operation journal, backend effects and the supervisor.
+/// Each locked step runs in a supervised worker (`__call CALLBACK …`) that holds the VM's lifecycle lock; the
+/// held-lock entry points below check that lock before acting. Side effects are journaled before they happen
+/// and completed after a committed outcome.
+namespace boxery.host
+
+/// Run CALLBACK ARGV through the supervisor with VM NAME locked. The worker reports its own error.
+pub fn lock(rt: Rt, name: str, callback: str, argv: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let args: Vec<str> = ["__call", callback.clone()]
+	args.append_cloned(argv)
+	let rc = supervise(rt, [boxery.valid_name(name)?], callback, args)?
+	if rc != 0 { fail boxery.Fail { msg: "$callback $name failed", code: rc, reported: true } }
+}
+priv fn lease_of(id: str) -> str fails { boxery.Fail } { if is_lease_id(id) { id.clone() } else { fail boxery.err("invalid lease id") } }
+priv fn gen_of(s: str) -> i64 { std.text.parse_i64(s) ?? -1 }
+/// NAME's row if it is still at this generation, incarnation and state. Storage errors propagate; they are not
+/// "stale".
+pub fn matching(rt: Rt, name: str, gen: i64, epoch: str, state: str) -> Option<Lease> needs { boxery.Sys } fails { boxery.Fail } {
+	let row = with_db(rt, { mut db => get_lease(mut db, name)? })?
+	if row is .Some(r) && r.gen == gen && r.epoch == epoch && r.state == state { .Some(r.clone()) } else { .None }
+}
+
+/// FAILURES seen so far; the first is reported once the other work is done, so that one VM (or one operation)
+/// that can't be recovered doesn't keep other VMs' leases from ending.
+priv fn note<T>(mut first: Option<boxery.Fail>, r: Result<T, boxery.Fail>) { if first is .None && r is .Err(e) { first = .Some(boxery.Fail { msg: e.msg.clone(), code: e.code, reported: e.reported }) } }
+priv fn report(first: Option<boxery.Fail>) fails { boxery.Fail } { if first is .Some(e) { fail boxery.Fail { msg: e.msg.clone(), code: e.code, reported: e.reported } } }
+
+/// End expired leases, recover abandoned operations and repair drift.
+pub fn reclaim(rt: Rt) needs { boxery.Sys } fails { boxery.Fail } {
+	let failed: Option<boxery.Fail> = .None
+	note(mut failed, try reconcile_abandoned(rt))
+	note(mut failed, try reap_candidates(rt))
+	note(mut failed, try reconcile_drift(rt))
+	report(failed)?
+}
+priv fn reap_candidates(rt: Rt) needs { boxery.Sys } fails { boxery.Fail } {
+	let failed: Option<boxery.Fail> = .None
+	for r in with_db(rt, { mut db => candidates(mut db)? })? { note(mut failed, try lock(rt, r.name, "_reap_candidate", [r.name.clone(), "${r.gen}", r.epoch.clone()])) }
+	report(failed)?
+}
+
+/// `--flag VALUE` options into (flag, value) pairs; NUMBERS must be numbers.
+priv fn options(args: Vec<str>, texts: Vec<str>, numbers: Vec<str>) -> Map<str, str> fails { boxery.Fail } {
+	let out: Map<str, str> = Map.new()
+	let i: u64 = 0
+	while i < args.len() {
+		let f = args[i].clone()
+		let number = numbers.any({ n => n == f })
+		if !number && !texts.any({ t => t == f }) { fail boxery.err("unknown flag $f") }
+		if i + 1 >= args.len() { fail boxery.err("$f needs a value") }
+		if number && !boxery.is_digits(args[i + 1]) { fail boxery.err("$f must be a number") }
+		out.insert(f, args[i + 1].clone())
+		i = i + 2
+	}
+	out
+}
+priv fn number(m: Map<str, str>, k: str, usual: i64) -> i64 { if m.lookup_str(k) is .Some(v) { std.text.parse_i64(v) ?? 9223372036854775 } else { usual } }
+priv fn without_json(args: Vec<str>) -> (bool, Vec<str>) { (args.any({ a => a == "--json" }), [a.clone() for a in args if a != "--json"]) }
+
+/// Lease a free pool VM for the key on stdin. `--only A,B`: one of these and no other (the runner manager).
+/// Prints "NAME LEASE_ID EXPIRES", or with --json the same as an object (docs/cli.md).
+pub fn acquire(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let (json, rest) = without_json(args)
+	let o = options(rest, ["--holder", "--only"], ["--ttl", "--wait"])?
+	let holder = boxery.env_get(o, "--holder")
+	let ttl = number(o, "--ttl", 1800)
+	let wait = number(o, "--wait", 0)
+	let list = boxery.env_get(o, "--only")
+	let only: Option<Vec<str>> = .None
+	if list.len > 0 {
+		let names: Vec<str> = []
+		for n in std.text.split(list, ",") { names.push(boxery.valid_name(n)?) }
+		only = .Some(names)
+	}
+	let line = boxery.read_fd(0, 65536, true)
+	let pubkey: str = boxery.before(line, "\n")
+	if pubkey.ends_with("\r") { pubkey = pubkey[0..pubkey.len - 1].clone() }
+	let deadline = boxery.now_s() + wait
+	let reaped = false
+	let c = loop {
+		if with_db(rt, { mut db => claim(mut db, holder, ttl, pubkey, only)? })? is .Some(got) { break got.clone() }
+		if !reaped {
+			reaped = true
+			let _ = try reclaim(rt) // a failed opportunistic reap does not conceal pool exhaustion
+			continue
+		}
+		if boxery.now_s() >= deadline { fail boxery.err_code("pool exhausted (no FREE VM)", 4) }
+		boxery.sleep_ms(2000)
+		continue
+	}
+	lock(rt, c.name, "_lease_acquire", [c.name.clone(), "${c.gen}", c.epoch.clone(), pubkey.clone()])?
+	boxery.log("${c.name} leased to $holder until ${boxery.iso(c.expires_at * 1000)}")
+	let reply = if json { "${lease_json(c.name, c.lease_id, c.expires_at)}\n" } else { "${c.name} ${c.lease_id} ${c.expires_at}\n" }
+	// A client that left while we waited (Ctrl-C, a timeout: ssh gone, nobody reading) would never learn of this
+	// lease, nor renew or release it. Its reply can't be written then: give the VM back.
+	if !boxery.write_out(reply) {
+		release_orphan(rt, c.name, c.lease_id)
+		fail boxery.err("the client left before it got its lease (released it)")
+	}
+}
+priv fn lease_json(name: str, id: str, expires: i64) -> str { boxery.js.obj([("name", boxery.js.s(name)), ("lease_id", boxery.js.s(id)), ("expires_at", boxery.js.n(expires))]).encode() }
+/// Release a lease whose client left before it got it. In a child of its own whose output goes to
+/// CONF/lease-orphans.log: ours went to the client, and is closed (a backend writing to it during the reset
+/// would die of SIGPIPE, and the VM end up BROKEN). The log is best effort.
+priv fn release_orphan(rt: Rt, name: str, lease: str) needs { boxery.Sys } {
+	let fd = boxery.fs.open_append("${rt.conf}/lease-orphans.log", 384)
+	defer boxery.proc.close_raw(fd)
+	let out = if fd >= 0 { boxery.proc.Out.Raw { fd } } else { boxery.proc.Out.Null }
+	if fd >= 0 { boxery.write_fd(fd, "${boxery.iso(boxery.now_ms())} $name: the client left before it got lease $lease; releasing it\n") }
+	let done = try boxery.proc.run(.{ argv: [self_exe(), "host", "release", lease.clone()], env: boxery.env_list(boxery.env_vars()), stdout: out.clone(), stderr: out })
+	let code = if done is .Ok(d) { d.code } else { 127 }
+	if code != 0 && fd >= 0 { boxery.write_fd(fd, "${boxery.iso(boxery.now_ms())} $name: release of $lease failed (exit $code); the reaper resets it when it expires\n") }
+}
+pub fn renew(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let (json, rest) = without_json(args)
+	let id = lease_of(field(rest, 0))?
+	let ttl = number(options([rest[i].clone() for i in 1..rest.len()], [], ["--ttl"])?, "--ttl", 1800)
+	let (name, expires) = with_db(rt, { mut db => renew_lease(mut db, id, ttl)? })?
+	boxery.print(if json { lease_json(name, id, expires) } else { "$name $expires" })
+}
+pub fn release(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let id = lease_of(field(args, 0))?
+	let .Some(row) = with_db(rt, { mut db => find_lease(mut db, id)? })? else { fail boxery.err("unknown or inactive lease") }
+	lock(rt, row.name, "_lease_release", [id])?
+}
+pub fn reap(rt: Rt) needs { boxery.Sys } fails { boxery.Fail } {
+	reclaim(rt)?
+	sweep_auto_delete(rt)?
+}
+
+// ---------------------------------------------------------------- held-lock entry points (`__call`)
+/// ARGS: NAME GEN EPOCH PUBKEY.
+pub fn install_held(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = boxery.valid_name(field(args, 0))?
+	require_lock(rt, name)?
+	let gen = gen_of(field(args, 1))
+	let .Some(row) = matching(rt, name, gen, field(args, 2), "ACQUIRING")? else { fail boxery.err("lease on $name changed while waiting for its lock") }
+	let action = intent(rt, "acquire", [name.clone(), "$gen", field(args, 2)])?
+	// A proxy token of this lease's own, in place before the holder's key can log in.
+	issue_token(rt, name, row.lease_id ?? "")?
+	set_lease_keys(rt, name, field(args, 3))?
+	if !with_db(rt, { mut db => commit_lease(mut db, name, gen)? })? { fail boxery.err("lease on $name was fenced") }
+	done(rt, action)?
+}
+/// ARGS: LEASE. Looked up again under the lock: a release cannot act on an old pre-lock observation.
+pub fn release_held(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let id = lease_of(field(args, 0))?
+	let .Some(row) = with_db(rt, { mut db => find_lease(mut db, id)? })? else { fail boxery.err_code("unknown or inactive lease", 2) }
+	require_lock(rt, row.name)?
+	let t = with_db(rt, { mut db => begin_reset(mut db, id)? })?
+	reset(rt, t.name, t.gen, t.epoch)?
+}
+/// ARGS: NAME GEN EPOCH.
+pub fn reset_held(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = boxery.valid_name(field(args, 0))?
+	require_lock(rt, name)?
+	reset(rt, name, gen_of(field(args, 1)), field(args, 2))?
+}
+pub fn reap_held(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = boxery.valid_name(field(args, 0))?
+	require_lock(rt, name)?
+	let .Some(t) = with_db(rt, { mut db => claim_due(mut db, name, gen_of(field(args, 1)), field(args, 2))? })? else { return }
+	boxery.log("reaping $name (${t.reason})")
+	reset(rt, name, t.gen, t.epoch)?
+}
+priv fn restore_clean(rt: Rt, name: str) needs { boxery.Sys } fails { boxery.Fail } {
+	restore_vm(rt, name, POOL_SNAP, true)?
+	copy_build(rt, "$name@$POOL_SNAP", name)? // back to the clean image's software
+	wait_ssh(rt, wait_endpoint(rt, name, true)?, ssh_tries(rt, 45))?
+	if guest_run(rt, ssh_endpoint(rt, name, false)?, "sudo date -u -s @${boxery.now_s()} >/dev/null 2>&1; true")? != 0 { fail boxery.err("$name: could not reach the guest") }
+	set_lease_keys(rt, name, "")?
+}
+/// Put a RESETTING pool VM back to its clean image, then FREE, or BROKEN when that fails.
+pub fn reset(rt: Rt, name: str, gen: i64, epoch: str) needs { boxery.Sys } fails { boxery.Fail } {
+	if matching(rt, name, gen, epoch, "RESETTING")? is .None { return boxery.log("$name: stale reset skipped") }
+	let action = intent(rt, "reset", [name.clone(), "$gen", epoch.clone()])?
+	// The lease's proxy token and grants end first: nothing the holder copied works past this point.
+	delete_token(rt, name)?
+	clear_edge(rt, name)?
+	// Backend/guest failures quarantine the VM. A failed DB commit is different: its durable intent stays, so a
+	// successor can retry under the original locks.
+	let healthy = (try restore_clean(rt, name)) is .Ok(_)
+	if !with_db(rt, { mut db => finish_lease(mut db, name, gen, if healthy { "FREE" } else { "BROKEN" })? })? { fail boxery.err("$name: reset commit failed") }
+	boxery.log(if healthy { "$name reset → FREE" } else { "$name reset FAILED → BROKEN (fix it, then: ${hint("pool rm $name")} && ${hint("pool add $name")})" })
+	done(rt, action)?
+}

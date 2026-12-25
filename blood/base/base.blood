@@ -1,0 +1,216 @@
+/// Small helpers shared by boxery's Blood code: failures, output, validation and text.
+namespace boxery
+
+/// A command's failure: its message goes to stderr and CODE is the exit status. `reported` ones have
+/// already said why on stderr.
+pub struct boxery.Fail { msg: str, code: i32 = 1, reported: bool = false }
+impl std.Show for boxery.Fail { fn show(x: Self, mut s: str) { s.push(x.msg) } }
+
+pub fn boxery.err(msg: str) -> boxery.Fail { boxery.Fail { msg: msg.clone() } }
+pub fn boxery.err_code(msg: str, code: i32) -> boxery.Fail { boxery.Fail { msg: msg.clone(), code } }
+
+// ---------------------------------------------------------------- output
+
+pub fn boxery.log(msg: str) needs { boxery.Sys } { boxery.eprint("==> $msg\n") }
+/// Write to stderr / stdout whole; a reader that went away is not our failure.
+pub fn boxery.eprint(text: str) needs { boxery.Sys } { boxery.write_fd(2, text) }
+pub fn boxery.write_fd(fd: i32, bytes: [u8]) needs { boxery.Sys } {
+	let at: u64 = 0
+	while at < bytes.len {
+		let n: i64 = try { std.os.Libc.write(fd, bytes[at..bytes.len])? } catch {
+			std.os.Errno { code } => {
+				if code == 4 { continue }
+				if code != std.os.EAGAIN { return }
+				let w = std.os.poll_batch(fd, std.os.POLLOUT) // an inherited non-blocking descriptor
+				let _ = std.os.Libc.poll(mut w, std.ffi.CNfds.from_u64(1), 1000) ?? 0
+				0
+			},
+		}
+		at = at + n.to_u64()
+	}
+}
+/// Write TEXT to stdout; false if nobody reads it any more (the client is gone).
+pub fn boxery.write_out(text: str) -> bool needs { boxery.Sys } {
+	let at: u64 = 0
+	while at < text.len {
+		let n: i64 = try { std.os.Libc.write(1, text[at..text.len])? } catch {
+			std.os.Errno { code } => { if code != 4 && code != std.os.EAGAIN { return false }; boxery.sleep_ms(5); 0 },
+		}
+		at = at + n.to_u64()
+	}
+	true
+}
+/// Read FD up to LIMIT bytes, or through the first newline with LINE. Copes with a non-blocking descriptor.
+pub fn boxery.read_fd(fd: i32, limit: u64, line: bool) -> str needs { boxery.Sys } {
+	let out: Vec<u8> = []
+	let chunk = std.buf.filled<u8>(65536, 0u8)
+	while out.len() < limit {
+		let want = if limit - out.len() < 65536 { limit - out.len() } else { 65536 }
+		if chunk.len() != want { chunk = std.buf.filled<u8>(want, 0u8) }
+		let n: i64 = try { std.os.Libc.read(fd, mut chunk.view_of_mut())? } catch {
+			std.os.Errno { code } => { if code == 4 { continue }; if code == std.os.EAGAIN { boxery.sleep_ms(10); continue }; 0 },
+		}
+		if n <= 0 { break }
+		out.push_bytes(chunk.view_of()[0..n.to_u64()])
+		if line && out[out.len() - 1] == 10 { break }
+	}
+	boxery.utf8(out)
+}
+pub const boxery.NO_LIMIT: u64 = 1099511627776
+
+/// Print TEXT and a newline unless it ends with one.
+pub fn boxery.print(text: str) needs { boxery.Sys } {
+	boxery.write_fd(1, text)
+	if !text.ends_with("\n") { boxery.write_fd(1, "\n") }
+}
+/// One element per line: still plain JSON, and a promise to scripts that read it line by line.
+pub fn boxery.json_array(items: Vec<std.json.Value>) -> str {
+	if items.len() == 0 { return "[]" }
+	let lines = [i.encode() for i in items]
+	"[\n${std.text.join(lines, ",\n")}\n]"
+}
+/// printf-style columns: width N = %-Ns, -N = %Ns; columns past WIDTHS are as they are.
+pub fn boxery.table(widths: [i64], rows: Vec<Vec<str>>) -> str {
+	let out: str = ""
+	for r in 0..rows.len() {
+		let row = rows[r]
+		if r > 0 { out.push("\n") }
+		for i in 0..row.len() {
+			if i > 0 { out.push(" ") }
+			let w: i64 = if i < widths.len { widths[i] } else { 0 }
+			let n = boxery.js_len(row[i])
+			let want = (if w < 0 { -w } else { w }).to_u64()
+			let gap = if want > n { want - n } else { 0 }
+			if w < 0 { out.push(std.text.repeat(" ", gap)) }
+			out.push(row[i])
+			if w > 0 { out.push(std.text.repeat(" ", gap)) }
+		}
+	}
+	out
+}
+/// A string's length as JavaScript counts it (UTF-16 units), which the padding was defined by.
+pub fn boxery.js_len(s: str) -> u64 {
+	let n: u64 = 0
+	for i in 0..s.len {
+		let b = s.byte(i)
+		if b & 192 != 128 { n = n + (if b >= 240 { 2 } else { 1 }) }
+	}
+	n
+}
+
+// ---------------------------------------------------------------- validation
+
+/// S is FIRST-class char then up to MAX more REST-class chars.
+priv fn shaped(s: str, max: u64, first: |u8| -> bool, rest: |u8| -> bool) -> bool {
+	if s.len == 0 || s.len > max + 1 || !first(s.byte(0)) { return false }
+	for i in 1..s.len { if !rest(s.byte(i)) { return false } }
+	true
+}
+/// ^[a-z][a-z0-9-]{0,30}$
+pub fn boxery.is_name(s: str) -> bool {
+	shaped(s, 30, { c => std.text.is_ascii_lower(c) }, { c => std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == 45 })
+}
+/// ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$
+pub fn boxery.is_snap(s: str) -> bool {
+	shaped(s, 63, { c => std.text.is_ascii_alnum(c) }, { c => std.text.is_ascii_alnum(c) || c == 46 || c == 95 || c == 45 })
+}
+/// NAME@SNAP
+pub fn boxery.is_image(s: str) -> bool {
+	let at = s.find("@") ?? s.len
+	at < s.len && boxery.is_name(s[0..at]) && boxery.is_snap(s[at + 1..s.len])
+}
+pub fn boxery.is_digits(s: str) -> bool {
+	if s.len == 0 { return false }
+	for i in 0..s.len { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+	true
+}
+pub fn boxery.valid_name(n: str) -> str fails { boxery.Fail } {
+	if boxery.is_name(n) { n.clone() } else { fail boxery.err("invalid name '$n' (use [a-z][a-z0-9-]*)") }
+}
+pub fn boxery.valid_snap(s: str) -> str fails { boxery.Fail } {
+	if boxery.is_snap(s) { s.clone() } else { fail boxery.err("invalid snapshot name '$s'") }
+}
+pub fn boxery.valid_image(s: str) -> str fails { boxery.Fail } {
+	if boxery.is_image(s) { s.clone() } else { fail boxery.err("invalid image name '$s'") }
+}
+pub fn boxery.valid_num(flag: str, v: str) -> u64 fails { boxery.Fail } {
+	if !boxery.is_digits(v) { fail boxery.err("$flag must be a number") }
+	std.text.parse_u64(v) ?? 18446744073709551615
+}
+/// argv[i], or "" past the end (what a missing argument reads as).
+pub fn boxery.arg(args: [str], i: u64) -> str { if i < args.len { args[i].clone() } else { "" } }
+
+// ---------------------------------------------------------------- text and time
+
+/// A POSIX shell word: 'it'\''s'.
+pub fn boxery.shell_quote(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+/// The part of S before the first SEP (all of it without one).
+pub fn boxery.before(s: str, sep: str) -> str { let at = s.find(sep) ?? s.len; s[0..at].clone() }
+/// The part of S after the first SEP ("" without one).
+pub fn boxery.after(s: str, sep: str) -> str {
+	let at = s.find(sep) ?? s.len
+	if at == s.len { "" } else { s[at + sep.len..s.len].clone() }
+}
+/// S's non-empty lines.
+pub fn boxery.lines(s: str) -> Vec<str> { [l.clone() for l in std.text.split(s, "\n") if l.len > 0] }
+pub fn boxery.utf8(b: Vec<u8>) -> str { std.text.from_utf8_lossy(b.view_of()) }
+
+pub fn boxery.now_ms() -> i64 needs { boxery.Sys } { std.time.wall_ns() / 1000000 }
+pub fn boxery.now_s() -> i64 needs { boxery.Sys } { boxery.now_ms() / 1000 }
+/// Milliseconds on a clock that never steps back.
+pub fn boxery.mono_ms() -> u64 { std.perf.now_ns() / 1000000 }
+pub fn boxery.sleep_ms(ms: u64) needs { boxery.Sys } {
+	let until = boxery.mono_ms() + ms
+	loop {
+		let now = boxery.mono_ms()
+		if now >= until { break }
+		let none = std.os.poll_batch(-1, 0)
+		let _ = std.os.Libc.poll(mut none, std.ffi.CNfds.from_u64(0), (until - now).to_i32()) ?? 0
+		continue
+	}
+}
+/// N random bytes in hex.
+pub fn boxery.random_hex(n: u64) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let b = std.sys.Random.bytes(n) ?? fail boxery.err("cannot read random bytes")
+	let out: str = ""
+	for x in b { std.text.push_hex_u64(mut out, x.to_u64(), 2) }
+	out
+}
+
+pub fn boxery.env(name: str) -> str needs { boxery.Sys } { std.sys.Env.var(name) ?? "" }
+/// A random (version 4) UUID.
+pub fn boxery.uuid() -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let h = boxery.random_hex(16)?
+	let v: u64 = 8 + (match h.byte(16) { c => if std.text.is_ascii_digit(c) { c.to_u64() - 48 } else { c.to_u64() - 87 } }) % 4
+	let variant: str = ""
+	std.text.push_hex_u64(mut variant, v, 1)
+	"${h[0..8]}-${h[8..12]}-4${h[13..16]}-$variant${h[17..20]}-${h[20..32]}"
+}
+
+// ---------------------------------------------------------------- the environment as data
+
+/// This process's environment. (Entries that aren't UTF-8 are left out.)
+pub fn boxery.env_vars() -> Map<str, str> needs { boxery.Sys } {
+	let m: Map<str, str> = Map.new()
+	for (k, v) in std.sys.Env.vars() { m.insert(k.clone(), v.clone()) }
+	m
+}
+pub fn boxery.env_get(m: Map<str, str>, k: str) -> str { m.lookup_str(k) ?? "" }
+/// KEY=VALUE entries, as a child gets them.
+pub fn boxery.env_list(m: Map<str, str>) -> Vec<str> {
+	let out: Vec<str> = []
+	m.for_each { k, v => out.push("$k=$v") }
+	out
+}
+/// The hexadecimal number S starts with (0 for none).
+pub fn boxery.hex_value(s: str) -> u64 {
+	let n: u64 = 0
+	for i in 0..s.len {
+		let c = s.byte(i)
+		if !std.text.is_ascii_hexdigit(c) || n > 72057594037927935 { break }
+		n = n * 16 + (if c <= 57 { c - 48 } else { (c | 32) - 87 }).to_u64()
+	}
+	n
+}
+pub fn boxery.or_dash(v: Option<str>) -> str { if v is .Some(s) { s.clone() } else { "-" } }
+pub fn boxery.or_empty(v: Option<str>) -> str { if v is .Some(s) { s.clone() } else { "" } }

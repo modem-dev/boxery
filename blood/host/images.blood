@@ -1,0 +1,89 @@
+/// Images: immutable disk states named VM@LABEL (snapshots, the pool's clean state, fork sources). One
+/// primitive on every backend: capture a VM's disk as an image, boot VMs from images, reimage.
+/// Images hold disk state only (no RAM): processes restart, and tmpfs grants are never captured.
+namespace boxery.host
+
+/// backend_reimage's exit status when it failed without changing the VM (die_unchanged in host/backend.sh).
+pub const REIMAGE_UNCHANGED: i32 = 3
+
+/// Put VM NAME back to its image NAME@LABEL.
+pub fn restore_vm(rt: Rt, name: str, label: str, quiet: bool) needs { boxery.Sys } fails { boxery.Fail } {
+	let image = "$name@$label"
+	if !image_exists(rt, image, quiet)? { fail boxery.err("no snapshot $label for $name") }
+	if quiet { call_quiet(rt, "backend_reimage", [name.clone(), image])? } else { call(rt, "backend_reimage", [name.clone(), image])? }
+}
+/// Capture NAME's disk as IMAGE, journaled with NAME's state so a crash can be undone.
+pub fn capture_vm(rt: Rt, name: str, image: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let state = if find_vm(list_vms(rt, false) ?? [], name) is .Some(v) { v.state.clone() } else { "" } // unknown: recorded as such
+	let action = intent(rt, "capture", [name.clone(), image.clone(), state])?
+	call(rt, "backend_capture", [name.clone(), image.clone()])?
+	copy_build(rt, name, image)? // an image has the software its VM had
+	done(rt, action)?
+}
+/// NAME's images, by label (incl. the pool's clean state and in-flight fork images).
+pub fn snaps_of(rt: Rt, name: str) -> Vec<Image> needs { boxery.Sys } fails { boxery.Fail } {
+	existing(rt, name)?
+	let out: Vec<Image> = []
+	for i in list_images(rt, false)? { if i.image.starts_with("$name@") { out.push(Image { image: i.image[name.len + 1..i.image.len].clone(), created: i.created.clone(), size: i.size.clone() }) } }
+	out
+}
+pub fn cleanup_images(rt: Rt, name: str) needs { boxery.Sys } fails { boxery.Fail } {
+	for i in list_images(rt, false)? { if i.image.starts_with("$name@") { call(rt, "backend_image_rm", [i.image.clone()])? } }
+	delete_build(rt, name, true)?
+}
+pub fn snap(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = boxery.valid_name(field(args, 0))?
+	let given = field(args, 1)
+	let s = boxery.valid_snap(if given.len > 0 { given } else { "snap-${stamp("-")}" })?
+	existing(rt, name)?
+	if image_exists(rt, "$name@$s", false)? { fail boxery.err("snapshot $name@$s exists (${hint("snap-rm $name $s")})") }
+	capture_vm(rt, name, "$name@$s")?
+	boxery.log("snapshot $name@$s")
+}
+/// Idempotent: also replays a previously validated removal.
+pub fn delete_snapshot(rt: Rt, name: str, label: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let found = image_exists(rt, "$name@$label", false) ?? fail boxery.err("cannot inspect images during removal")
+	if found { call(rt, "backend_image_rm", ["$name@$label"])? }
+	delete_build(rt, "$name@$label", false)?
+}
+pub fn snap_rm(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = boxery.valid_name(field(args, 0))?
+	let label = boxery.valid_snap(field(args, 1))?
+	if label == POOL_SNAP && pool_row(rt, name)? is .Some(_) { fail boxery.err("$name@$label is the pool's clean state") }
+	if !snaps_of(rt, name)?.any({ i => i.image == label }) { fail boxery.err("no snapshot $name@$label") }
+	let action = intent(rt, "snapshot-remove", [name.clone(), label.clone()])?
+	delete_snapshot(rt, name, label)?
+	done(rt, action)?
+	boxery.log("removed snapshot $name@$label")
+}
+/// Reimage NAME from NAME@LABEL and wait for it. Also the recovery of an interrupted revert.
+pub fn revert_vm(rt: Rt, name: str, label: str) needs { boxery.Sys } fails { boxery.Fail } {
+	restore_vm(rt, name, label, false)?
+	copy_build(rt, "$name@$label", name)?
+	let ep = wait_endpoint(rt, name, false)?
+	wait_ssh(rt, ep, ssh_tries(rt, 180))?
+	let _ = refresh_build(rt, name, ep)
+	// Step the guest clock to host time, as a pool reset does.
+	let _ = guest_run(rt, ep, "sudo date -u -s @${boxery.now_s()} >/dev/null")?
+	// The VM keeps its token, but the image may carry an older one (from before the VM was in the pool).
+	if read_token(rt.conf, name)? is .Some(t) && t.as_str() is .Some(secret) { install_token(rt, name, secret)? }
+}
+pub fn revert(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = boxery.valid_name(field(args, 0))?
+	if field(args, 1).len == 0 { fail usage("revert") }
+	let label = boxery.valid_snap(field(args, 1))?
+	existing(rt, name)?
+	if pool_row(rt, name)? is .Some(_) { fail boxery.err("$name is a pool VM; it is reset on release") }
+	if !snaps_of(rt, name)?.any({ i => i.image == label }) { fail boxery.err("no snapshot $label for $name") }
+	let action = intent(rt, "revert", [name.clone(), label.clone()])?
+	try { revert_vm(rt, name, label)? } catch {
+		boxery.Fail { msg, code, reported } => {
+			// The backend failed before changing anything: nothing for recovery to finish, and finishing it later
+			// would throw away whatever the VM did since.
+			if code == REIMAGE_UNCHANGED { done(rt, action)? }
+			fail boxery.Fail { msg, code, reported }
+		},
+	}
+	done(rt, action)?
+	boxery.log("$name reverted to $label")
+}

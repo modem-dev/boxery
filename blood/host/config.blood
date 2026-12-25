@@ -1,0 +1,145 @@
+/// What a host command works with (Rt): where state lives, which backend runs VMs, the settings `init`
+/// persists in $BOXERY_CONF/host.env, and, inside a supervised worker, its operation.
+/// Explicit environment variables win over the file; an empty one counts as unset.
+namespace boxery.host
+
+/// Backend routing settings an operation journals, so recovery replays it in the same backend namespace.
+/// Never arbitrary environment variables or credentials.
+pub const SETTINGS: [str; 25] = ["BOXERY_BACKEND", "BOXERY_POOL", "BOXERY_POOL_DIR", "BOXERY_BASE_VOL", "BOXERY_DOMAIN_PREFIX", "BOXERY_NET",
+	"LIBVIRT_DEFAULT_URI", "LIMA_HOME", "BOXERY_LIMA_PREFIX", "BOXERY_LIMA_GATEWAY", "BOXERY_LIMA_VMTYPE", "BOXERY_LIMA_ARCH",
+	"BOXERY_CH_DIR", "BOXERY_CH_NET", "BOXERY_CH_DNS", "BOXERY_CH_FIRMWARE", "BOXERY_CH_SUDO", "BOXERY_FAKE_DIR", "BOXERY_PROXY_PORT", "BOXERY_OPENSHELL_GATEWAY", "BOXERY_OPENSHELL_WORKSPACE",
+	"BOXERY_OPENSHELL_PREFIX", "BOXERY_OPENSHELL_IMAGE", "BOXERY_OPENSHELL_POLICY", "BOXERY_OPENSHELL_PROVIDERS"]
+pub const POOL_SNAP: str = "boxery-clean"
+
+pub struct Rt {
+	conf: str,
+	/// `--profile NAME` ("" for the default or a BOXERY_CONF of one's own).
+	profile: str,
+	/// The package's directory.
+	root: str,
+	/// The environment with host.env's settings merged in.
+	env: Map<str, str>,
+	backend: str, proxy_port: str, proxy_unit: str, reaper_unit: str, runners_unit: str, cache: str,
+	/// The operation this worker belongs to ("" outside one) and the resources it holds, ":a:b:".
+	operation: str, locks: str,
+	/// backend.sh's functions, asked for once.
+	functions: Vec<str> = Vec.new(),
+}
+
+/// $HOME, or the account's home directory as Node's homedir() falls back to.
+pub fn home() -> str needs { boxery.Sys } { let h = boxery.env("HOME"); if h.len > 0 { h } else { "/root" } }
+pub fn default_conf() -> str needs { boxery.Sys } { "${home()}/.config/boxery" }
+/// This program: an absolute path, since init and the supervisor start it again.
+pub fn self_exe() -> str needs { boxery.Sys } {
+	if std.os.linux() { return boxery.fs.real("/proc/self/exe") }
+	let me: str = if std.os.argv0_bytes() is .Some(b) { b.to_str() ?? "" } else { "" }
+	boxery.fs.real(if me.contains("/") { me } else { boxery.proc.lookup(me, boxery.env_list(boxery.env_vars())) ?? me })
+}
+/// The package this binary is in: ROOT/blood/bin/boxery.
+pub fn root_dir() -> str needs { boxery.Sys } {
+	let given = boxery.env("BOXERY_ROOT")
+	if given.len > 0 { return given }
+	std.path.parent(std.path.parent(std.path.parent(self_exe()) ?? "") ?? "") ?? "."
+}
+
+/// Names persisted in host.env (host/host-env.list, which host/backend.sh reads too).
+pub fn host_env_names(root: str) -> Vec<str> needs { boxery.Sys } fails { boxery.Fail } {
+	let out: Vec<str> = []
+	for l in boxery.lines(boxery.fs.read("$root/host/host-env.list")?) {
+		let n: str = l.trim()
+		if n.len > 0 && std.text.is_ascii_upper(n.byte(0)) && !n.contains(" ") && !n.contains("#") { out.push(n) }
+	}
+	out
+}
+/// KEY=VALUE lines as a map. A line without "=" is a key with no value.
+pub fn parse_env(text: str) -> Map<str, str> {
+	let m: Map<str, str> = Map.new()
+	for l in boxery.lines(text) { m.insert(boxery.before(l, "="), boxery.after(l, "=")) }
+	m
+}
+pub fn or(v: str, other: str) -> str { if v.len > 0 { v.clone() } else { other.clone() } }
+
+pub fn load_config(env0: Map<str, str>) -> Rt needs { boxery.Sys } fails { boxery.Fail } {
+	let env = env0.clone()
+	let root = root_dir()
+	let conf = boxery.fs.absolute(or(boxery.env_get(env, "BOXERY_CONF"), default_conf()))
+	let named = boxery.env_get(env, "BOXERY_PROFILE")
+	let profile: str = if named.len > 0 && conf == boxery.fs.absolute("${default_conf()}-$named") { named } else { "" }
+	let known = host_env_names(root)?
+	let saved = parse_env(boxery.fs.read_opt("$conf/host.env")? ?? "")
+	for k in known {
+		if boxery.env_get(env, k).len == 0 && saved.lookup_str(k) is .Some(v) { env.insert(k.clone(), v) }
+	}
+	let unit = or(boxery.env_get(env, "BOXERY_PROXY_UNIT"), if profile.len > 0 { "boxery-proxy-$profile" } else { "boxery-proxy" })
+	Rt {
+		conf, profile, root,
+		backend: or(boxery.env_get(env, "BOXERY_BACKEND"), "libvirt"),
+		proxy_port: or(boxery.env_get(env, "BOXERY_PROXY_PORT"), "8088"),
+		reaper_unit: or(boxery.env_get(env, "BOXERY_REAPER_UNIT"), replace_first(unit, "proxy", "reaper")),
+		runners_unit: replace_first(unit, "proxy", "runners"),
+		proxy_unit: unit,
+		cache: or(boxery.env_get(env, "BOXERY_CACHE"), "${home()}/.cache/boxery"),
+		operation: boxery.env_get(env, "BOXERY_OPERATION_ID"), locks: boxery.env_get(env, "BOXERY_LOCKS"),
+		env,
+	}
+}
+priv fn replace_first(s: str, what: str, with: str) -> str {
+	if s.contains(what) { "${boxery.before(s, what)}$with${boxery.after(s, what)}" } else { s.clone() }
+}
+
+/// The configuration, with a backend that exists.
+pub fn create_runtime(env: Map<str, str>) -> Rt needs { boxery.Sys } fails { boxery.Fail } {
+	let rt = load_config(env)?
+	let dir = "${rt.root}/host/backends"
+	if !boxery.fs.exists("$dir/${rt.backend}.sh") {
+		let have: str = ""
+		for f in boxery.fs.names(dir) { if f.ends_with(".sh") { have.push(f[0..f.len - 3]); have.push(" ") } }
+		fail boxery.err("unknown backend '${rt.backend}' (have: $have)")
+	}
+	rt
+}
+
+/// BODY with the store open.
+pub fn with_db<T>(rt: Rt, body: |mut bsqlite.Database| -> T from { body } fails E) -> T needs { boxery.Sys } fails { boxery.Fail, E } {
+	let db = open_store("${rt.conf}/leases.db")?
+	defer bsqlite.Database.close(move db)
+	body(mut db)?
+}
+
+/// Settings a supervised operation journals (the backend pinned to the one resolved now).
+pub fn operation_env(rt: Rt) -> Map<str, str> { let e = rt.env.clone(); e.insert("BOXERY_BACKEND", rt.backend.clone()); e }
+pub fn require_lock(rt: Rt, name: str) fails { boxery.Fail } {
+	if !rt.locks.contains(":$name:") { fail boxery.err("lifecycle lock required for $name") }
+}
+/// Journal intent after preflight, before side effects; `done` once the unit of work is complete.
+pub fn intent(rt: Rt, kind: str, data: Vec<str>) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	with_db(rt, { mut db => record_intent(mut db, rt.operation, kind, data)? })?
+}
+pub fn done(rt: Rt, id: str) needs { boxery.Sys } fails { boxery.Fail } {
+	with_db(rt, { mut db => complete_intent(mut db, rt.operation, id)? })?
+}
+pub fn set_token(rt: Rt, name: str, value: std.json.Value) needs { boxery.Sys } fails { boxery.Fail } {
+	with_db(rt, { mut db => update_token(mut db, rt.conf, name, .Some(value.clone()))? })?
+}
+pub fn delete_token(rt: Rt, name: str) needs { boxery.Sys } fails { boxery.Fail } {
+	with_db(rt, { mut db => update_token(mut db, rt.conf, name, .None)? })?
+}
+pub fn clear_edge(rt: Rt, name: str) needs { boxery.Sys } fails { boxery.Fail } { boxery.fs.remove("${rt.conf}/edge/$name.json")? }
+/// None when NAME is not in the pool; fails closed if the store can't be read.
+pub fn pool_row(rt: Rt, name: str) -> Option<Lease> needs { boxery.Sys } fails { boxery.Fail } {
+	try { with_db(rt, { mut db => get_lease(mut db, name)? })? } catch { boxery.Fail { .. } => fail boxery.err("lease store error") }
+}
+
+/// A command for a message, as the person would type it: the controller says how it was run in BOXERY_CLI
+/// (`boxery` or `boxery --host NAME`); called directly, it is boxery-host.
+pub fn hint(command: str) -> str needs { boxery.Sys } {
+	let cli = boxery.env("BOXERY_CLI")
+	let ok = cli == "boxery" || (cli.starts_with("boxery --host ") && boxery.is_name(cli[14..cli.len]))
+	"${if ok { cli } else { "boxery-host" }} $command"
+}
+/// Local time as YYYYmmdd + SEP + HHMMSS (snapshot and fork-image labels).
+pub fn stamp(sep: str) -> str needs { boxery.Sys } {
+	let d = std.time.local(std.time.Timestamp { ns: std.time.wall_ns() }) ?? std.time.utc(std.time.Timestamp { ns: std.time.wall_ns() })
+	std.time.format_civil(d, "%Y%m%d$sep%H%M%S")
+}
+pub fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }

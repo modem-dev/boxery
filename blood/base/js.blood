@@ -1,0 +1,67 @@
+/// Reading JSON values the way boxery's JavaScript reads them: a missing field is empty, not an error.
+namespace boxery.js
+
+pub fn parse(text: str) -> std.json.Value fails { boxery.Fail } {
+	try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail boxery.err("invalid JSON") }
+}
+/// V[KEY] as text, "" when missing or not text.
+pub fn str_of(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(f) { f.as_str() ?? "" } else { "" } }
+pub fn int_of(v: std.json.Value, key: str) -> Option<i64> { if v.get_view(key) is .Some(f) { f.as_i64() } else { .None } }
+/// V[KEY] when it is a whole number, 0 or more.
+pub fn count(v: std.json.Value, key: str) -> Option<i64> { if int_of(v, key) is .Some(n) && n >= 0 { .Some(n) } else { .None } }
+
+pub fn s(x: str) -> std.json.Value { .Str { value: x.clone() } }
+pub fn n(x: i64) -> std.json.Value { std.json.Value.from_i64(x) }
+pub fn b(x: bool) -> std.json.Value { .Bool { value: x } }
+pub fn null() -> std.json.Value { .Null }
+/// Text, or null for none.
+pub fn sopt(x: Option<str>) -> std.json.Value { if x is .Some(v) { s(v) } else { .Null } }
+pub fn nopt(x: Option<i64>) -> std.json.Value { if x is .Some(v) { n(v) } else { .Null } }
+/// An object with these fields in this order.
+pub fn obj(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+	let keys = std.buf.new<str>()
+	let values = std.buf.new<std.json.Value>()
+	for f in fields {
+		std.buf.push(mut keys, f.0.clone())
+		std.buf.push(mut values, f.1.clone())
+	}
+	.Object { keys, values }
+}
+pub fn list(items: Vec<std.json.Value>) -> std.json.Value {
+	let b = std.buf.new<std.json.Value>()
+	for i in items { std.buf.push(mut b, i.clone()) }
+	.List { items: b }
+}
+pub fn strs(items: Vec<str>) -> std.json.Value { list([s(i) for i in items]) }
+/// The text elements of an array ([] for anything else).
+pub fn str_list(v: std.json.Value) -> Vec<str> {
+	let out: Vec<str> = []
+	for i in 0..v.len() { if v.at_view(i) is .Some(e) && e.as_str() is .Some(x) { out.push(x) } }
+	out
+}
+/// JSON.stringify(v, null, 2), at nesting DEPTH.
+pub fn pretty(v: std.json.Value, depth: u64) -> str {
+	let pad = std.text.repeat("  ", depth + 1)
+	let end = std.text.repeat("  ", depth)
+	match v {
+		.List { items } => {
+			if std.buf.len(items) == 0 { return "[]" }
+			let parts: Vec<str> = []
+			for i in 0..std.buf.len(items) { parts.push("$pad${pretty(items[i], depth + 1)}") }
+			"[\n${std.text.join(parts, ",\n")}\n$end]"
+		},
+		.Object { keys, values } => {
+			if std.buf.len(keys) == 0 { return "{}" }
+			let parts: Vec<str> = []
+			for i in 0..std.buf.len(keys) { parts.push("$pad${s(keys[i]).encode()}: ${pretty(values[i], depth + 1)}") }
+			"{\n${std.text.join(parts, ",\n")}\n$end}"
+		},
+		_ => v.encode(),
+	}
+}
+/// A number of hundredths (1250 is 12.5), as JavaScript prints it.
+pub fn hundredths(n: i64) -> std.json.Value {
+	if n % 100 == 0 { return std.json.Value.from_i64(n / 100) }
+	let frac = "${if n % 100 < 10 { "0" } else { "" }}${n % 100}"
+	parse("${n / 100}.${if frac.ends_with("0") { frac[0..1].clone() } else { frac.clone() }}") ?? .Null
+}

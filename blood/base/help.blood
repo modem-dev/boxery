@@ -1,0 +1,230 @@
+/// CLI help, rendered from a command table: `PROG help`, `PROG COMMAND --help`, usage errors and near misses.
+/// Shared by boxery-host and boxery.
+namespace boxery.help
+
+pub const DOCS: str = "https://github.com/modem-dev/boxery/blob/master/docs/"
+
+/// A command's help. `usage` lines omit the program name; the first one, without its [--flag] groups, is the
+/// command's line in the list unless `list` says otherwise. An alias has only `alias`.
+pub struct Entry {
+	name: str, alias: str = "", group: str = "", summary: str = "", list: str = "", usage: Vec<str> = Vec.new(), details: Vec<str> = Vec.new(),
+	flags: Vec<(str, str)> = Vec.new(), examples: Vec<(str, str)> = Vec.new(), see_also: Vec<str> = Vec.new(), docs: str = "",
+	/// A command family's actions (`boxery snapshot create`).
+	actions: Vec<Action> = Vec.new(),
+}
+/// One action of a family. COMMAND names the command whose handler runs it: the action's help is that
+/// command's, respelled, except for the fields set here.
+pub struct Action {
+	name: str, command: str = "", summary: str = "", list: str = "", usage: Vec<str> = Vec.new(), details: Option<Vec<str>> = .None,
+	flags: Option<Vec<(str, str)>> = .None, examples: Option<Vec<(str, str)>> = .None, see_also: Option<Vec<str>> = .None, docs: Option<str> = .None,
+}
+pub struct Cli {
+	program: str, title: str, usage: str, groups: Vec<(str, str)>, options: Vec<(str, str)>, footer: str = "",
+	/// Groups only `help --all` lists (older spellings), and the group of the command families.
+	hidden: Vec<str> = Vec.new(), families: str = "",
+	/// The program name in usage errors ("" for none).
+	error_program: str = "", width: u64 = 28,
+	/// Whether to use bold and dim: stdout is a terminal and NO_COLOR isn't set.
+	color: bool = false,
+	table: Vec<Entry>,
+}
+pub fn colors() -> bool needs { boxery.Sys } { boxery.CSys.isatty(1) == 1 && boxery.env("NO_COLOR").len == 0 }
+
+priv fn bold(c: Cli, s: str) -> str { if c.color { "\u{1b}[1m$s\u{1b}[22m" } else { s.clone() } }
+priv fn dim(c: Cli, s: str) -> str { if c.color { "\u{1b}[2m$s\u{1b}[22m" } else { s.clone() } }
+
+/// A usage line without its option groups ("[--cwd DIR]", "[--json | --check]"): the command's shape.
+pub fn shape(line: str) -> str {
+	let out: str = ""
+	let depth: i64 = 0
+	let skip: i64 = -1
+	let i: u64 = 0
+	while i < line.len {
+		let c = line.byte(i)
+		i = i + 1
+		if c == 91 {
+			if skip < 0 && i < line.len && line.byte(i) == 45 { skip = depth }
+			depth = depth + 1
+		} else if c == 93 {
+			depth = depth - 1
+			if skip >= 0 {
+				if depth == skip { skip = -1; if line[i..line.len].starts_with("...") { i = i + 3 } } // a repeated flag: [--grant SPEC]...
+				continue
+			}
+		}
+		if skip < 0 { out.push(line[i - 1..i]) }
+	}
+	std.text.join(std.text.split_whitespace(out), " ")
+}
+/// A summary as the start of a sentence.
+pub fn sentence(s: str) -> str { if s.len == 0 { "" } else { "${std.text.ascii_upper_str(s[0..1].clone())}${s[1..s.len].clone()}" } }
+priv fn list_line(e: Entry) -> str { if e.list.len > 0 { e.list.clone() } else { shape(if e.usage.len() > 0 { e.usage[0] } else { e.name }) } }
+/// Two columns: left padded to WIDTH; a longer left side keeps two spaces.
+priv fn columns(rows: Vec<(str, str)>, width: u64) -> str {
+	let lines: Vec<str> = []
+	for (l, r) in rows {
+		let n = boxery.js_len(l)
+		lines.push("  $l${std.text.repeat(" ", if n > width { 2 } else { width + 2 - n })}$r")
+	}
+	std.text.join(lines, "\n")
+}
+pub fn find(c: Cli, name: str) -> Option<Entry> {
+	for e in c.table { if e.name == name { return .Some(e.clone()) } }
+	.None
+}
+/// The command NAME means (an alias's target), or None.
+pub fn resolve(c: Cli, name: str) -> Option<str> {
+	let .Some(e) = find(c, name) else { return .None }
+	if e.alias.len == 0 { return .Some(e.name.clone()) }
+	if find(c, e.alias) is .Some(_) { .Some(e.alias.clone()) } else { .None }
+}
+
+/// The family actions a command's handler also serves.
+priv fn family_actions(c: Cli, command: str) -> Vec<str> {
+	let out: Vec<str> = []
+	for e in c.table { for a in e.actions { if a.command == command { out.push("${e.name} ${a.name}") } } }
+	out
+}
+/// How a see-also names COMMAND: by its family action when the command is an older spelling, else as is.
+priv fn spelling(c: Cli, command: str) -> str {
+	let fa = family_actions(c, command)
+	let old = if find(c, command) is .Some(e) { c.hidden.any({ h => h == e.group }) } else { false }
+	if old && fa.len() > 0 { fa[0].clone() } else { command.clone() }
+}
+/// LINE with COMMAND at its start (after an optional "PROGRAM [--host X]") respelled as NAME.
+priv fn respell(c: Cli, line: str, command: str, name: str) -> str {
+	if command.len == 0 { return line.clone() }
+	let prefix: str = ""
+	let rest: str = line.clone()
+	if rest.starts_with("${c.program} ") {
+		prefix = "${c.program} "
+		rest = rest[prefix.len..rest.len].clone()
+		if rest.starts_with("--host ") {
+			let host = boxery.before(rest[7..rest.len], " ")
+			prefix = "${prefix}--host $host "
+			rest = line[prefix.len..line.len].clone()
+		}
+	}
+	if rest == command || rest.starts_with("$command ") { "$prefix$name${rest[command.len..rest.len]}" } else { line.clone() }
+}
+/// The help of FAMILY's ACTION, or None: its command's, respelled unless the action says otherwise.
+pub fn action_help(c: Cli, family: str, action: str) -> Option<Entry> {
+	let .Some(f) = find(c, family) else { return .None }
+	let name = "$family $action"
+	for a in f.actions {
+		if a.name != action { continue }
+		let h = (if a.command.len > 0 { find(c, a.command) } else { Option<Entry>.None }) ?? Entry { name: name.clone() }
+		h.name = name.clone()
+		h.group = f.group.clone()
+		if a.summary.len > 0 { h.summary = a.summary.clone() }
+		h.list = if a.list.len > 0 { a.list.clone() } else if h.list.len > 0 && a.usage.len() == 0 { respell(c, h.list, a.command, name) } else { "" }
+		h.usage = if a.usage.len() > 0 { a.usage.clone() } else { [respell(c, u, a.command, name) for u in h.usage] }
+		if a.details is .Some(d) { h.details = d.clone() }
+		if a.flags is .Some(x) { h.flags = x.clone() }
+		if a.docs is .Some(d) { h.docs = d.clone() }
+		h.examples = if a.examples is .Some(x) { x.clone() } else { [(k.clone(), respell(c, l, a.command, name)) for (k, l) in h.examples] }
+		h.see_also = if a.see_also is .Some(x) { x.clone() } else { [spelling(c, s) for s in h.see_also] }
+		return .Some(h)
+	}
+	.None
+}
+
+/// `PROG help`; with ALL, `PROG help --all`: also each family's actions and the hidden groups.
+pub fn top(c: Cli, all: bool) -> str {
+	let parts: Vec<str> = []
+	for (g, title) in c.groups {
+		if !all && c.hidden.any({ h => h == g }) { continue }
+		let rows: Vec<(str, str)> = []
+		for e in c.table {
+			if e.alias.len > 0 || e.group != g { continue }
+			let fa = std.text.join(family_actions(c, e.name), " | ")
+			rows.push((list_line(e), "${sentence(e.summary)}${if fa.len > 0 { " (= $fa)" } else { "" }}"))
+		}
+		if rows.len() > 0 { parts.push("${bold(c, "$title:")}\n${columns(rows, c.width)}") }
+		if !all || g != c.families { continue }
+		for e in c.table {
+			if e.actions.len() == 0 || e.group != g { continue }
+			let acts: Vec<(str, str)> = []
+			for a in e.actions { if action_help(c, e.name, a.name) is .Some(h) { acts.push((list_line(h), sentence(h.summary))) } }
+			parts.push("${bold(c, "${c.program} ${e.name} — ${e.summary}:")}\n${columns(acts, c.width)}")
+		}
+	}
+	"${c.title}\n\n${bold(c, "Usage:")}\n  ${c.program} ${c.usage}\n\n${std.text.join(parts, "\n\n")}\n\n${bold(c, "Options:")}\n${columns(c.options, c.width)}\n${if c.footer.len > 0 { "\n${c.footer}\n" } else { "" }}"
+}
+/// The parts every help page has: usage and summary, details, MIDDLE, then examples, see-also and docs.
+priv fn page(c: Cli, h: Entry, middle: str) -> str {
+	let out: Vec<str> = ["${bold(c, "Usage:")}\n${std.text.join(["  ${c.program} $u" for u in h.usage], "\n")}", "${sentence(h.summary)}."]
+	if h.details.len() > 0 { out.push(std.text.join(h.details, "\n\n")) }
+	if middle.len > 0 { out.push(middle.clone()) }
+	if h.examples.len() > 0 { out.push("${bold(c, "Examples:")}\n${std.text.join(["  ${dim(c, "# $k")}\n  $l" for (k, l) in h.examples], "\n\n")}") }
+	let more: Vec<str> = []
+	if h.see_also.len() > 0 { more.push("See also: ${std.text.join(["${c.program} $s" for s in h.see_also], ", ")}") }
+	if h.docs.len > 0 { more.push("Docs: $DOCS${h.docs}") }
+	if more.len() > 0 { out.push(std.text.join(more, "\n")) }
+	"${std.text.join(out, "\n\n")}\n"
+}
+priv fn widest(names: Vec<str>) -> u64 { let w: u64 = 0; for n in names { if boxery.js_len(n) > w { w = boxery.js_len(n) } }; w }
+/// `PROG COMMAND --help`.
+pub fn command(c: Cli, h: Entry) -> str {
+	let w = widest([f.0.clone() for f in h.flags])
+	page(c, h, if h.flags.len() > 0 { "${bold(c, "Options:")}\n${columns(h.flags, if w > 24 { 24 } else { w })}" } else { "" })
+}
+/// `PROG FAMILY --help`: its actions, then what a command's page has.
+pub fn family(c: Cli, h: Entry) -> str {
+	let rows: Vec<(str, str)> = []
+	for a in h.actions { rows.push((a.name.clone(), sentence((action_help(c, h.name, a.name) ?? Entry { name: "" }).summary))) }
+	page(c, h, "${bold(c, "Actions:")}\n${columns(rows, widest([a.name.clone() for a in h.actions]))}\n\n${c.program} ${h.name} ACTION --help shows an action's options.")
+}
+/// A usage error's message: the usage lines of NAME, or of its subcommand SUB ("host use"). HINT goes after.
+pub fn usage(c: Cli, name: str, sub: str, hint: str) -> str {
+	let h = find(c, name) ?? Entry { name: name.clone(), usage: [name.clone()] }
+	let p = if c.error_program.len > 0 { "${c.error_program} " } else { "" }
+	let lines: Vec<str> = []
+	for u in h.usage { if sub.len == 0 || u == "$name $sub" || u.starts_with("$name $sub ") { lines.push("$p$u") } }
+	"usage: ${std.text.join(lines, "\n       ")}${if hint.len > 0 { "   ($hint)" } else { "" }}"
+}
+/// One shell word, safe to copy literally.
+pub fn shell_word(v: str) -> str {
+	let plain = v.len > 0
+	for i in 0..v.len { if !std.text.is_ascii_alnum(v.byte(i)) && !"_@%+=:,./-".contains(v[i..i + 1]) { plain = false; break } }
+	if plain { v.clone() } else { boxery.shell_quote(v) }
+}
+
+/// Levenshtein distance.
+priv fn distance(a: str, b: str) -> u64 {
+	let prev: Vec<u64> = [i for i in 0..b.len + 1]
+	for i in 1..a.len + 1 {
+		let row: Vec<u64> = [i]
+		for j in 1..b.len + 1 {
+			let best = prev[j - 1] + (if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 })
+			if prev[j] + 1 < best { best = prev[j] + 1 }
+			if row[j - 1] + 1 < best { best = row[j - 1] + 1 }
+			row.push(best)
+		}
+		prev = row
+	}
+	prev[b.len]
+}
+/// The name nearest WORD, when one is close.
+priv fn nearest(word: str, names: Vec<str>) -> Option<str> {
+	let best: Option<str> = .None
+	let least: u64 = 0
+	for n in names {
+		let d = distance(word, n)
+		let near = if n.len / 3 > 1 { n.len / 3 } else { 1 }
+		if d > near && !(word.len >= 3 && n.starts_with(word)) { continue }
+		if best is .None || d < least || (d == least && n < (best ?? "")) { best = .Some(n.clone()); least = d }
+	}
+	best
+}
+priv fn did_you_mean(near: Option<str>) -> str { if near is .Some(n) { " (did you mean $n?)" } else { "" } }
+pub fn unknown_command(c: Cli, word: str) -> str {
+	let names = [e.name.clone() for e in c.table if !e.name.starts_with("_")]
+	"unknown command: $word${did_you_mean(nearest(word, names))}; see: ${c.program} help"
+}
+/// What a family says to an action it doesn't have, or to none.
+pub fn unknown_action(c: Cli, family: str, word: Option<str>) -> str {
+	let names = [a.name.clone() for a in (find(c, family) ?? Entry { name: "" }).actions]
+	let what = if word is .Some(w) { "unknown $family action: $w${did_you_mean(nearest(w, names))}" } else { "$family needs an action" }
+	"$what; actions: ${std.text.join(names, ", ")}; see: ${c.program} $family --help"
+}

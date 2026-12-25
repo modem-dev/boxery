@@ -1,0 +1,150 @@
+/// Per-VM identity as cloud-config user-data: hostname, ssh keys, LLM proxy token, pi/opencode config.
+/// Backend-agnostic: each backend delivers this file to its guest (host/backends/README.md, "Identity").
+namespace boxery.host
+
+/// In the guest, socat always listens here and forwards to the host proxy.
+priv const PROXY: str = "http://127.0.0.1:8088"
+
+/// The Codex client derives an account id from a JWT, so hand it an unsigned JWT that carries our token.
+pub fn fake_jwt(cred: str) -> str {
+	let head = boxery.js.obj([("alg", boxery.js.s("none")), ("typ", boxery.js.s("JWT"))])
+	let body = boxery.js.obj([("boxery", boxery.js.s(cred)), ("https://api.openai.com/auth", boxery.js.obj([("chatgpt_account_id", boxery.js.s("boxery"))]))])
+	"${boxery.b64url(head.encode())}.${boxery.b64url(body.encode())}.boxery"
+}
+/// JSON.stringify(v, null, 2)
+priv fn pretty(v: std.json.Value) -> str { boxery.js.pretty(v, 0) }
+
+pub fn pi_models(cred: str, ollama: Vec<str>) -> std.json.Value {
+	let providers: Vec<(str, std.json.Value)> = [("openai-codex", boxery.js.obj([("baseUrl", boxery.js.s("$PROXY/chatgpt/backend-api")), ("apiKey", boxery.js.s(fake_jwt(cred)))]))]
+	if ollama.len() > 0 {
+		let models: Vec<std.json.Value> = []
+		for id in ollama { models.push(boxery.js.obj([("id", boxery.js.s(id))])) }
+		providers.push(("ollama", boxery.js.obj([("baseUrl", boxery.js.s("$PROXY/ollama/v1")), ("api", boxery.js.s("openai-completions")), ("apiKey", boxery.js.s(cred)), ("models", boxery.js.list(models))])))
+	}
+	boxery.js.obj([("providers", boxery.js.obj(providers))])
+}
+pub fn pi_settings() -> std.json.Value {
+	boxery.js.obj([("transport", boxery.js.s("sse")), ("defaultProvider", boxery.js.s("openai-codex")), ("defaultModel", boxery.js.s("gpt-6.1-sol")), ("defaultThinkingLevel", boxery.js.s("medium"))])
+}
+pub fn opencode_config(cred: str, ollama: Vec<str>) -> std.json.Value {
+	let models: Vec<(str, std.json.Value)> = []
+	for id in ollama { models.push((id.clone(), boxery.js.obj([("name", boxery.js.s(id))]))) }
+	let best = "qwen3-coder:latest"
+	let def: str = if ollama.any({ m => m == best }) { best } else { field(ollama, 0) }
+	let fields: Vec<(str, std.json.Value)> = [("$$schema", boxery.js.s("https://opencode.ai/config.json")), ("autoupdate", boxery.js.b(false)),
+		("provider", boxery.js.obj([("boxery", boxery.js.obj([("npm", boxery.js.s("@ai-sdk/openai-compatible")), ("name", boxery.js.s("boxery host proxy (ollama)")),
+			("options", boxery.js.obj([("baseURL", boxery.js.s("$PROXY/ollama/v1")), ("apiKey", boxery.js.s(cred))])), ("models", boxery.js.obj(models))]))]))]
+	if def.len > 0 { fields.push(("model", boxery.js.s("boxery/$def"))) }
+	boxery.js.obj(fields)
+}
+/// Guest files (under the agent's home) that carry the proxy token CRED.
+priv fn credential_files(cred: str, ollama: Vec<str>) -> Vec<(str, str)> {
+	[(".pi/agent/models.json", pretty(pi_models(cred, ollama))), (".config/opencode/opencode.json", pretty(opencode_config(cred, ollama))), (".boxery/token", cred.clone())]
+}
+/// Tool-capable models of the host's Ollama, if it runs ([] otherwise).
+pub fn ollama_models() -> Vec<str> needs { boxery.Sys } {
+	let .Some((status, body)) = boxery.net.get("http://127.0.0.1:11434/api/tags", 3000) else { return [] }
+	if status != 200 { return [] }
+	let v = boxery.js.parse(body) ?? return []
+	let out: Vec<str> = []
+	if v.get_view("models") is .Some(models) {
+		for i in 0..models.len() {
+			let .Some(m) = models.at_view(i) else { continue }
+			if m.get_view("capabilities") is .Some(c) && boxery.js.str_list(c.to_owned()).any({ x => x == "tools" }) { out.push(boxery.js.str_of(m.to_owned(), "name")) }
+		}
+	}
+	out
+}
+
+/// The desktop build's cloud-config: image/base-user-data.yaml with LAYERS at its marker line.
+pub fn base_userdata(root: str, layers: Vec<str>) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let out: Vec<str> = []
+	for line in std.text.split(boxery.fs.read("$root/image/base-user-data.yaml")?, "\n") {
+		if line == "  # @boxery-layers" { out.append_cloned(layers) } else { out.push(line.clone()) }
+	}
+	std.text.join(out, "\n")
+}
+
+pub struct Seed {
+	name: str, keys: Vec<str>, upstream: str, cred: str, ollama: Vec<str> = Vec.new(),
+	/// Layers a headless VM on the stock image applies at first boot ("plumbing devtools"), and their
+	/// write_files lines.
+	provision: str = "", layers: Vec<str> = Vec.new(),
+	host_key: Option<KeyPair> = .None,
+}
+/// The user-data text.
+pub fn cloud_config(o: Seed) -> str {
+	let creds = credential_files(o.cred, o.ollama)
+	let files: Vec<(str, str)> = [creds[0].clone(), (".pi/agent/settings.json", pretty(pi_settings())), creds[1].clone(), creds[2].clone()]
+	let l: Vec<str> = ["#cloud-config", "hostname: ${o.name}", "fqdn: ${o.name}.boxery", "ssh_pwauth: false", "ssh_authorized_keys:"]
+	for k in o.keys { l.push("  - ${boxery.js.s(k).encode()}") }
+	// The stock image's default user isn't agent (plumbing makes it so for VMs made from this disk).
+	if o.provision.len > 0 {
+		l.append_move(["users:", "  - name: agent", "    gecos: boxery agent", "    groups: [sudo, adm]", "    shell: /bin/bash", "    sudo: \"ALL=(ALL) NOPASSWD:ALL\"", "    lock_passwd: true", "    ssh_authorized_keys:"])
+		for k in o.keys { l.push("      - ${boxery.js.s(k).encode()}") }
+	}
+	// First boot of this instance (also when the disk came from another VM): start with no authorized keys
+	// (cloud-init merges into the existing file, and a fork's disk carries its source's keys) and a fresh
+	// machine-id. bootcmd runs before sshd starts.
+	l.append_move(["bootcmd:", "  - [cloud-init-per, instance, boxery-keys, sh, -c, 'rm -f $GUEST_HOME/.ssh/authorized_keys']",
+		"  - [cloud-init-per, instance, boxery-machine-id, sh, -c, 'rm -f /etc/machine-id /var/lib/dbus/machine-id; systemd-machine-id-setup >/dev/null']", "write_files:"])
+	// The pinned host key: write_files runs before ssh.service, so sshd starts with it and presents only it.
+	// The drop-in sorts before the image's own. Not named ssh_host_*: images and identity scripts delete those.
+	if o.host_key is .Some(k) {
+		for (f, text, mode) in [("/etc/ssh/boxery_host_ed25519_key", k.secret.clone(), "0600"), ("/etc/ssh/boxery_host_ed25519_key.pub", "${k.public}\n", "0644"),
+			("/etc/ssh/sshd_config.d/05-boxery-hostkey.conf", "# boxery: this VM's pinned host key (host/hostkeys.mjs)\nHostKey /etc/ssh/boxery_host_ed25519_key\n", "0644")] {
+			l.append_move(["  - path: $f", "    owner: root:root", "    permissions: \"$mode\"", "    encoding: b64", "    content: ${boxery.b64(text)}"])
+		}
+	}
+	l.append_move(["  - path: $GUEST_CONF/proxy-upstream", "    content: ${o.upstream}"])
+	if o.provision.len > 0 {
+		l.append_cloned(o.layers)
+		l.append_move(["  - path: $GUEST_CONF/provision", "    content: ${o.provision}"])
+	}
+	for (f, text) in files {
+		l.append_move(["  - path: $GUEST_HOME/$f", "    owner: agent:agent", "    permissions: \"0600\"", "    defer: true", "    encoding: b64", "    content: ${boxery.b64(text)}"])
+	}
+	l.push("runcmd:")
+	// Backends without a cloud-init seed (Lima, exe) run boxery-provision themselves (README: backend_new).
+	if o.provision.len > 0 { l.push("  - [bash, -c, \"/usr/local/sbin/boxery-provision >/var/log/boxery-provision.log 2>&1\"]") }
+	if o.host_key is .Some(_) { l.push("  - [sh, -c, \"systemctl try-reload-or-restart ssh.service || true\"]") }
+	l.append_move(["  - [bash, -c, \"systemctl restart boxery-llm.service\"]",
+		"  - [bash, -c, \"chown -R agent:agent $GUEST_HOME && sudo -u agent bash -lc 'git config --global user.name agent; git config --global user.email agent@boxery; git config --global init.defaultBranch main; mkdir -p ~/project && cd ~/project && git init -q'\"]", ""])
+	std.text.join(l, "\n")
+}
+
+/// Mint NAME's proxy token and write its user-data under the operation's private work directory, which the
+/// supervisor removes when the operation ends. Returns the file's path.
+pub fn write_seed(rt: Rt, name: str, provision: str) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let work = "${rt.conf}/work"
+	let op = "$work/${rt.operation}"
+	let dir = "$op/$name"
+	boxery.fs.mkdirs(dir, 448)?
+	for d in [work, op, dir.clone()] { boxery.fs.chmod(d, 448)? }
+	let secret = boxery.random_hex(24)?
+	set_token(rt, name, boxery.js.s(secret))?
+	// A new seed is a new identity: a new host key, recorded before the VM can boot with it (forks and VMs from
+	// images too). Backends whose platform pins its own key (boat) record it from the platform instead.
+	let host_key: Option<KeyPair> = if has(rt, "backend_platform_host_key")? { .None } else { .Some(new_host_key(name)?) }
+	let text = cloud_config(.{ name: name.clone(), keys: pet_keys(rt)?, upstream: meta(rt, "guest_proxy_upstream", [], false)?.trim(), cred: "$name:$secret", ollama: ollama_models(),
+		provision: provision.clone(), layers: if provision.len > 0 { layer_files(rt)? } else { [] }, host_key: host_key.clone() })
+	boxery.fs.write("$dir/user-data", text, 384)?
+	if host_key is .Some(k) { let _ = set_host_key(rt.conf, name, k.public)? }
+	"$dir/user-data"
+}
+/// Write proxy token SECRET into running VM NAME's guest: the token file and the agent configs.
+pub fn install_token(rt: Rt, name: str, secret: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let script: str = "set -e\numask 077\n"
+	for (f, text) in credential_files("$name:$secret", ollama_models()) {
+		script.push("mkdir -p \"$$HOME/${std.path.parent(f) ?? "."}\"; printf %s '${boxery.b64(text)}' | base64 -d >\"$$HOME/$f.new\"; mv \"$$HOME/$f.new\" \"$$HOME/$f\"\n")
+	}
+	if guest_input(rt, ssh_endpoint(rt, name, false)?, "bash -s", script)? != 0 { fail boxery.err("could not install a proxy token in $name") }
+}
+/// Give running VM NAME a new proxy token: put it in the guest, and only then make it NAME's one valid token.
+/// LEASE: bind it to that pool lease ("" for a pet), so it dies with the lease and the proxy only honours edge
+/// routes set for the same lease.
+pub fn issue_token(rt: Rt, name: str, lease: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let secret = boxery.random_hex(24)?
+	install_token(rt, name, secret)?
+	set_token(rt, name, if lease.len > 0 { boxery.js.obj([("secret", boxery.js.s(secret)), ("lease", boxery.js.s(lease))]) } else { boxery.js.s(secret) })?
+}

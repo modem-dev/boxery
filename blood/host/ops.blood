@@ -1,0 +1,288 @@
+/// Supervised operations. Short SQLite transactions arbitrate resource locks; none spans a VM operation.
+/// A supervisor owns every worker process group. A successor kills an abandoned group BEFORE replaying its
+/// durable intents. Workers wait on fd 3 until their identity is committed. The supervisor runs in the
+/// calling process; the worker is this program again (`__worker …`). docs/lifecycle.md.
+namespace boxery.host
+
+/// A row of `operations`: one supervised command, its locks and its journaled settings (JSON).
+pub struct Operation { id: str, command: str, resources: str, env: str, owner: i64, owner_start: str, boot: str, child: Option<i64>, child_start: Option<str> }
+pub struct Intent { id: str, kind: str, data: Vec<str> }
+
+/// The host-wide resource: held by `upgrade` while it replaces code and services. It conflicts with every
+/// operation, and every operation with it.
+pub const ALL: str = "*"
+
+priv fn assert_name(n: str) -> str fails { boxery.Fail } { if boxery.is_name(n) { n.clone() } else { fail boxery.err("invalid VM name: $n") } }
+priv fn alive(r: Operation) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	r.boot == machine_boot_id()? && (identity(r.owner)? ?? "") == r.owner_start
+}
+
+/// The VMs COMMAND ARGS works on, sorted.
+pub fn resources(command: str, args: Vec<str>) -> Vec<str> fails { boxery.Fail } {
+	let names: Vec<str> = []
+	let first = field(args, 0)
+	if command == "new" || command == "fork" {
+		let i: u64 = 0
+		while i < args.len() {
+			let a = args[i].clone()
+			i = i + 1
+			if a == "--cpus" || a == "--mem" || a == "--disk" || a == "--shape" || (command == "new" && a == "--layers") { i = i + 1; continue }
+			if command == "new" && (a == "--headless" || a == "--auto-delete") { continue }
+			if a == "--from" {
+				let image = field(args, i)
+				i = i + 1
+				if !boxery.is_image(image) { fail boxery.err("invalid image name") }
+				names.push(boxery.before(image, "@"))
+			} else if a.starts_with("-") { fail boxery.err("unknown flag $a") }
+			else { names.push(assert_name(a)?) }
+		}
+	} else if command == "pool" {
+		if first == "add" || first == "rm" { names.push(assert_name(field(args, 1))?) }
+	} else if command == "pin" || command == "patch" {
+		let found: str = ""
+		for i in 0..args.len() { if found.len == 0 && !args[i].starts_with("-") && !(command == "patch" && i > 0 && args[i - 1] == "--wait") { found = args[i].clone() } }
+		names.push(assert_name(found)?)
+	} else {
+		let one: Vec<str> = ["start", "stop", "resize", "rm", "delete", "snap", "snap-rm", "revert", "edge-set", "auto-delete"]
+		if one.any({ c => c == command }) { names.push(assert_name(first)?) }
+	}
+	unique(names)
+}
+/// NAMES without repeats, sorted.
+pub fn unique(names: Vec<str>) -> Vec<str> {
+	let s = names.clone()
+	s.sort()
+	let out: Vec<str> = []
+	for n in s { if out.len() == 0 || out[out.len() - 1] != n { out.push(n.clone()) } }
+	out
+}
+
+priv fn op_rows(mut db: bsqlite.Database, tail: str, params: Vec<bsqlite.OwnedVal>) -> Vec<Operation> needs { boxery.Sys } fails { boxery.Fail } {
+	let r = boxery.sql.rows(mut db, "SELECT id, command, resources, env, owner, owner_start, boot, child, child_start FROM operations $tail", params)?
+	[Operation {
+		id: boxery.sql.text(r, i, 0) ?? "", command: boxery.sql.text(r, i, 1) ?? "", resources: boxery.sql.text(r, i, 2) ?? "[]", env: boxery.sql.text(r, i, 3) ?? "{}",
+		owner: boxery.sql.int(r, i, 4) ?? 0, owner_start: boxery.sql.text(r, i, 5) ?? "", boot: boxery.sql.text(r, i, 6) ?? "",
+		child: boxery.sql.int(r, i, 7), child_start: boxery.sql.text(r, i, 8),
+	} for i in 0..r.len()]
+}
+priv fn op_row(mut db: bsqlite.Database, id: str) -> Option<Operation> needs { boxery.Sys } fails { boxery.Fail } {
+	let r = op_rows(mut db, "WHERE id=?", [boxery.sql.t(id)])?
+	if r.len() > 0 { .Some(r[0].clone()) } else { .None }
+}
+/// The operation's intents, newest first.
+pub fn intents(mut db: bsqlite.Database, id: str) -> Vec<Intent> needs { boxery.Sys } fails { boxery.Fail } {
+	let r = boxery.sql.rows(mut db, "SELECT id, kind, data FROM operation_intents WHERE operation_id=? ORDER BY seq DESC", [boxery.sql.t(id)])?
+	let out: Vec<Intent> = []
+	for i in 0..r.len() {
+		out.push(Intent { id: boxery.sql.text(r, i, 0) ?? "", kind: boxery.sql.text(r, i, 1) ?? "", data: boxery.js.str_list(boxery.js.parse(boxery.sql.text(r, i, 2) ?? "[]")?) })
+	}
+	out
+}
+pub fn record_intent(mut db: bsqlite.Database, operation: str, kind: str, data: Vec<str>) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let owned = if op_row(mut db, operation)? is .Some(op) { alive(op)? } else { false }
+	if !owned { fail boxery.err("operation no longer owns its locks") }
+	let id = boxery.uuid()?
+	let _ = boxery.sql.run(mut db, "INSERT INTO operation_intents(id, operation_id, kind, data) VALUES(?,?,?,?)",
+		[boxery.sql.t(id), boxery.sql.t(operation), boxery.sql.t(kind), boxery.sql.t(boxery.js.strs(data).encode())])?
+	id
+}
+pub fn complete_intent(mut db: bsqlite.Database, operation: str, id: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let _ = boxery.sql.run(mut db, "DELETE FROM operation_intents WHERE id=? AND operation_id=?", [boxery.sql.t(id), boxery.sql.t(operation)])?
+}
+
+/// Kill CHILD's process group unless its pid is somebody else's by now, and wait until nothing of it runs.
+/// A timeout fails closed, retaining the journal.
+priv fn stop_abandoned(child: i64, child_start: str, boot: str) needs { boxery.Sys } fails { boxery.Fail } {
+	if child <= 0 || boot != machine_boot_id()? { return }
+	if identity(child)? is .Some(now) && now != child_start { return } // reused PID, not our worker
+	if !boxery.proc.kill_group(child.to_i32(), 9) && !group_runs(child)? { return }
+	for _ in 0..100 {
+		if !group_runs(child)? { return }
+		boxery.sleep_ms(20)
+	}
+	fail boxery.err("worker group $child did not stop; recovery deferred")
+}
+
+/// Start this program as OP's worker and wait for it; its exit status.
+priv fn worker(mut db: bsqlite.Database, op: Operation, args: Vec<str>, recovery: bool) -> i32 needs { boxery.Sys } fails { boxery.Fail } {
+	let env = boxery.env_vars()
+	env.insert("BOXERY_OPERATION_ID", op.id.clone())
+	env.insert("BOXERY_LOCKS", ":${std.text.join(boxery.js.str_list(boxery.js.parse(op.resources)?), ":")}:")
+	if boxery.js.parse(op.env)? is .Object { keys, values } {
+		for i in 0..std.buf.len(keys) {
+			if values[i].as_str() is .Some(v) { env.insert(keys[i].clone(), v) } else { let _ = env.remove(keys[i]) }
+		}
+	}
+	let argv: Vec<str> = [self_exe(), "host", "__worker"]
+	argv.append_cloned(args)
+	// fd 3 is the gate. fd 4 only tells us, by closing, that the worker has exited; the worker marks both so
+	// that a daemon it starts (Lima's hostagent) doesn't hold them.
+	let (gate_r, gate_w) = boxery.proc.pipe() ?? fail boxery.err("cannot make a pipe")
+	let (life_r, life_w) = boxery.proc.pipe() ?? fail boxery.err("cannot make a pipe")
+	defer { boxery.proc.close_raw(life_r) }
+	let watch = try { std.sys.Signals.open([.Term, .Int])? } catch { std.sys.IoError { .. } => fail boxery.err("cannot watch signals") }
+	defer { let _ = try std.sys.Signals.close(move watch) }
+	let started = try boxery.proc.start(.{ argv, env: boxery.env_list(env), detached: true, fd3: gate_r, fd4: life_w,
+		stdin: if recovery { boxery.proc.In.Null } else { boxery.proc.In.Inherit }, stdout: .Inherit, stderr: .Inherit })
+	boxery.proc.close_raw(gate_r)
+	boxery.proc.close_raw(life_w)
+	let pid: i32 = match started { .Ok(s) => s.pid, .Err(e) => { boxery.proc.close_raw(gate_w); fail spawn_why(e) } }
+	let begun = identity(pid.to_i64())?
+	let .Some(start) = begun else {
+		boxery.proc.close_raw(gate_w)
+		let _ = boxery.proc.wait(pid, false)
+		fail boxery.err("worker exited before registration")
+	}
+	let _ = boxery.sql.run(mut db, "UPDATE operations SET child=?, child_start=? WHERE id=?", [boxery.sql.n(pid.to_i64()), boxery.sql.t(start), boxery.sql.t(op.id)])?
+	boxery.write_fd(gate_w, "go\n")
+	boxery.proc.close_raw(gate_w)
+	let ended = loop {
+		if boxery.proc.wait(pid, true) is .Some(e) { break e }
+		let batch = std.os.poll_batch(life_r, std.os.POLLIN)
+		let nfds: u64 = 1
+		if std.sys.Signals.poll_fd(watch) is .Some(f) { batch.items[1] = std.os.PollFd { fd: f.raw_fd(), events: std.os.POLLIN, revents: 0 }; nfds = 2 }
+		let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(nfds), 200) ?? 0
+		if batch.items[0].revents != 0 && batch.items[1].revents == 0 { break boxery.proc.wait(pid, false) ?? boxery.proc.Ended { code: 1, signal: 0 } }
+		if (try std.sys.Signals.try_recv(watch)) is .Ok(.Some(sig)) { let _ = boxery.proc.kill_group(pid, if sig is .Term { 15 } else { 2 }) }
+		continue
+	}
+	// Never leave background backend commands running after a worker exits.
+	stop_abandoned(pid.to_i64(), start, op.boot)?
+	let _ = boxery.sql.run(mut db, "UPDATE operations SET child=NULL, child_start=NULL WHERE id=?", [boxery.sql.t(op.id)])?
+	ended.code
+}
+
+/// Drop an operation. Its journal is kept until temporary seed/work files are gone too.
+priv fn finish(mut db: bsqlite.Database, id: str, conf: str) needs { boxery.Sys } fails { boxery.Fail } {
+	boxery.fs.remove("$conf/work/$id")?
+	boxery.sql.tx(mut db, { mut d =>
+		let _ = boxery.sql.run(mut d, "DELETE FROM operation_locks WHERE operation_id=?", [boxery.sql.t(id)])?
+		let _ = boxery.sql.run(mut d, "DELETE FROM operation_intents WHERE operation_id=?", [boxery.sql.t(id)])?
+		let _ = boxery.sql.run(mut d, "DELETE FROM operations WHERE id=?", [boxery.sql.t(id)])?
+	})?
+}
+priv fn recover(mut db: bsqlite.Database, op: Operation, conf: str) needs { boxery.Sys } fails { boxery.Fail } {
+	try {
+		if intents(mut db, op.id)?.len() > 0 {
+			boxery.log("recovering abandoned ${op.command} (${op.id})")
+			if worker(mut db, op, ["__recover"], true)? != 0 || intents(mut db, op.id)?.len() > 0 { fail boxery.err("recovery failed for ${op.id}; journal retained") }
+		}
+		finish(mut db, op.id, conf)?
+	} catch {
+		boxery.Fail { msg, code, reported } => {
+			// Abandoned again, though this process may go on (reap does): as its owner it would wait for itself.
+			let _ = boxery.sql.run(mut db, "UPDATE operations SET owner_start='abandoned' WHERE id=?", [boxery.sql.t(op.id)])?
+			fail boxery.Fail { msg, code, reported }
+		},
+	}
+}
+/// Take ownership of an abandoned operation, with its complete lock set.
+priv fn adopt(mut db: bsqlite.Database, op: Operation, me: i64, start: str, boot: str) needs { boxery.Sys } fails { boxery.Fail } {
+	stop_abandoned(op.child ?? 0, op.child_start ?? "", op.boot)?
+	let _ = boxery.sql.run(mut db, "UPDATE operations SET owner=?, owner_start=?, boot=?, child=NULL, child_start=NULL WHERE id=?",
+		[boxery.sql.n(me), boxery.sql.t(start), boxery.sql.t(boot), boxery.sql.t(op.id)])?
+}
+
+pub fn conflicts_with(held: Vec<str>, wanted: Vec<str>) -> bool {
+	held.any({ h => h == ALL }) || wanted.any({ w => w == ALL }) || held.any({ h => wanted.any({ w => w == h }) })
+}
+priv enum Claimed { Recover { op: Operation }, Mine { op: Operation }, Idle, Wait }
+
+/// Claim all resources at once, including fork source/destinations and image readers. RECONCILE claims
+/// nothing: it recovers every abandoned operation and leaves live ones alone.
+priv fn take(mut db: bsqlite.Database, wanted: Vec<str>, command: str, env: str, conf: str, reconcile: bool) -> Option<Operation> needs { boxery.Sys } fails { boxery.Fail } {
+	let me = boxery.CSys.getpid().to_i64()
+	let start = identity(me)? ?? ""
+	let boot = machine_boot_id()?
+	loop {
+		let got = boxery.sql.tx(mut db, { mut d =>
+			let conflicts: Vec<Operation> = []
+			for r in op_rows(mut d, "ORDER BY created_at, id", [])? {
+				if reconcile || conflicts_with(boxery.js.str_list(boxery.js.parse(r.resources)?), wanted) { conflicts.push(r.clone()) }
+			}
+			let result: Option<Claimed> = .None
+			for r in conflicts {
+				if result is .None && !alive(r)? {
+					adopt(mut d, r, me, start, boot)?
+					result = .Some(.Recover { op: op_row(mut d, r.id)? ?? r.clone() })
+				}
+			}
+			if result is .None {
+				if reconcile { result = .Some(.Idle) } else if conflicts.len() > 0 { result = .Some(.Wait) } else {
+					let id = boxery.uuid()?
+					publish(mut d, id, command, wanted, env, me, start, boot)?
+					let .Some(op) = op_row(mut d, id)? else { fail boxery.err("operation vanished") }
+					result = .Some(.Mine { op })
+				}
+			}
+			result ?? .Wait
+		})?
+		match got {
+			.Recover { op } => recover(mut db, op, conf)?,
+			.Idle => break .None,
+			.Mine { op } => break .Some(op.clone()),
+			.Wait => {
+				// Tests only: waiting leaves no trace in the store, so say which locks this process is queued for.
+				let trace = boxery.env("BOXERY_TEST_LOCK_WAIT")
+				if trace.len > 0 { boxery.fs.write(trace, "$command ${std.text.join(wanted, " ")}\n", 420)? }
+				boxery.sleep_ms(50)
+			},
+		}
+		continue
+	}
+}
+priv fn publish(mut db: bsqlite.Database, id: str, command: str, names: Vec<str>, env: str, me: i64, start: str, boot: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let _ = boxery.sql.run(mut db, "INSERT INTO operations(id, command, resources, env, owner, owner_start, boot, created_at) VALUES(?,?,?,?,?,?,?,?)",
+		[boxery.sql.t(id), boxery.sql.t(command), boxery.sql.t(boxery.js.strs(names).encode()), boxery.sql.t(env), boxery.sql.n(me), boxery.sql.t(start), boxery.sql.t(boot), boxery.sql.n(boxery.now_ms())])?
+	for n in names { let _ = boxery.sql.run(mut db, "INSERT INTO operation_locks(resource, operation_id) VALUES(?,?)", [boxery.sql.t(n), boxery.sql.t(id)])? }
+}
+
+/// Run `__worker ARGS…` holding NAMES (all of them, atomically) for its whole lifetime. Recovers abandoned
+/// operations on those resources first. A worker that left intents behind is compensated under the same
+/// locks and reported as failed.
+pub fn supervise(rt: Rt, names: Vec<str>, command: str, args: Vec<str>) -> i32 needs { boxery.Sys } fails { boxery.Fail } {
+	boxery.fs.mkdirs(rt.conf, 448)?
+	let env = operation_env(rt)
+	let fields: Vec<(str, std.json.Value)> = [("BOXERY_CONF", boxery.js.s(rt.conf))]
+	for k in SETTINGS { fields.push((k.clone(), boxery.js.sopt(env.lookup_str(k)))) }
+	let journaled = boxery.js.obj(fields).encode()
+	with_db(rt, { mut db =>
+		let .Some(op) = take(mut db, unique(names), command, journaled, rt.conf, false)? else { fail boxery.err("no operation") }
+		let rc = worker(mut db, op, args, false)?
+		if intents(mut db, op.id)?.len() > 0 {
+			recover(mut db, op, rt.conf)?
+			if rc != 0 { rc } else { 1 }
+		} else {
+			finish(mut db, op.id, rt.conf)?
+			rc
+		}
+	})?
+}
+/// Recover every abandoned operation on this host; live operations are left alone.
+pub fn reconcile_abandoned(rt: Rt) needs { boxery.Sys } fails { boxery.Fail } {
+	boxery.fs.mkdirs(rt.conf, 448)?
+	with_db(rt, { mut db => let _ = take(mut db, [], "reconcile", "{}", rt.conf, true)? })?
+}
+
+/// tokens.json[NAME]: "SECRET" (a pet), {secret, lease} (a pool VM's current lease), or None.
+pub fn read_token(conf: str, name: str) -> Option<std.json.Value> needs { boxery.Sys } fails { boxery.Fail } {
+	let .Some(text) = boxery.fs.read_opt("$conf/tokens.json")? else { return .None }
+	if boxery.js.parse(text)?.get_view(name) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+/// tokens.json[NAME] := VALUE (None deletes). A short transaction serializes read/modify/rename.
+pub fn update_token(mut db: bsqlite.Database, conf: str, name: str, value: Option<std.json.Value>) needs { boxery.Sys } fails { boxery.Fail } {
+	boxery.sql.tx(mut db, { mut _d =>
+		let file = "$conf/tokens.json"
+		let fields: Vec<(str, std.json.Value)> = []
+		let placed = false
+		let _ = assert_name(name)?
+		if boxery.js.parse(boxery.fs.read_opt(file)? ?? "{}")? is .Object { keys, values } {
+			for i in 0..std.buf.len(keys) {
+				if keys[i] != name { fields.push((keys[i].clone(), values[i].clone())) }
+				else if value is .Some(v) { fields.push((name.clone(), v.clone())); placed = true }
+			}
+		}
+		if !placed && value is .Some(v) { fields.push((name.clone(), v.clone())) }
+		boxery.fs.write_atomic(file, "$file.tmp", boxery.js.obj(fields).encode())?
+	})?
+}

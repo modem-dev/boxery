@@ -1,0 +1,252 @@
+/// The LLM proxy, the lease reaper and the runner manager as services: systemd user units on Linux, launchd
+/// agents on macOS. And the profiles found through them (each has its own BOXERY_CONF).
+namespace boxery.host
+
+/// A boxery service file's command.
+pub struct Service { is_proxy: bool, root: str, conf: str, node: str, path: str }
+pub struct OtherService { file: str, root: str, conf: str }
+/// One profile's services of this install.
+pub struct ProfileServices { conf: str, proxy: Option<Service> = .None, reaper: Option<Service> = .None }
+pub struct Found { profiles: Vec<ProfileServices>, others: Vec<OtherService> }
+
+priv const PROXY_SCRIPT: str = "/proxy/boxery-proxy.mjs"
+priv const HOST_SCRIPT: str = "/host/boxery-host"
+
+/// Every TEXT between <TAG> and </TAG> in S.
+priv fn tags(s: str, tag: str) -> Vec<str> {
+	let out: Vec<str> = []
+	let from: u64 = 0
+	loop {
+		let a = s.find_from("<$tag>", from) ?? break
+		let b = s.find_from("</$tag>", a) ?? break
+		out.push(s[a + tag.len + 2..b].clone())
+		from = b + tag.len + 3
+		continue
+	}
+	out
+}
+/// Parse a boxery service file (systemd user unit or launchd plist); None for anything else.
+pub fn parse_service(text: str) -> Option<Service> {
+	let argv: Vec<str> = []
+	let env: Map<str, str> = Map.new()
+	if text.contains("<plist") {
+		argv = tags(field(tags(boxery.after(text, "<key>ProgramArguments</key>"), "array"), 0), "string")
+		let dict = field(tags(boxery.after(text, "<key>EnvironmentVariables</key>"), "dict"), 0)
+		let (keys, values) = (tags(dict, "key"), tags(dict, "string"))
+		for i in 0..keys.len() { if i < values.len() { env.insert(keys[i].clone(), values[i].clone()) } }
+	} else {
+		for l in boxery.lines(text) {
+			if l.starts_with("ExecStart=") && argv.len() == 0 { argv = words(l[10..l.len].clone()) }
+			if l.starts_with("Environment=") { for kv in words(l[12..l.len].clone()) { if kv.contains("=") && !kv.starts_with("=") { env.insert(boxery.before(kv, "="), boxery.after(kv, "=")) } } }
+		}
+	}
+	let (conf, path) = (boxery.env_get(env, "BOXERY_CONF"), boxery.env_get(env, "PATH"))
+	for i in 1..argv.len() { if argv[i].ends_with(PROXY_SCRIPT) { return .Some(Service { is_proxy: true, root: argv[i][0..argv[i].len - PROXY_SCRIPT.len].clone(), conf, node: argv[0].clone(), path }) } }
+	let first = field(argv, 0)
+	if first.ends_with(HOST_SCRIPT) && field(argv, 1) == "reap" { return .Some(Service { is_proxy: false, root: first[0..first.len - HOST_SCRIPT.len].clone(), conf, node: "", path }) }
+	.None
+}
+priv fn service_dir() -> str needs { boxery.Sys } { if std.os.linux() { "${home()}/.config/systemd/user" } else { "${home()}/Library/LaunchAgents" } }
+
+/// Services of this install (ROOT), grouped by profile; and services of other installs (reported, not touched).
+pub fn discover(root: str) -> Found needs { boxery.Sys } fails { boxery.Fail } {
+	let mine = boxery.fs.real(root)
+	let found = Found { profiles: Vec.new(), others: Vec.new() }
+	let dir = service_dir()
+	for f in boxery.fs.names(dir) {
+		if std.os.linux() { if !f.ends_with(".service") { continue } } else if !f.starts_with("dev.") || !f.ends_with(".plist") { continue }
+		let .Some(s) = parse_service(boxery.fs.read("$dir/$f")?) else { continue }
+		let conf = boxery.fs.absolute(if s.conf.len > 0 { s.conf.clone() } else { default_conf() })
+		if boxery.fs.real(s.root) != mine { found.others.push(OtherService { file: "$dir/$f", root: s.root.clone(), conf }); continue }
+		let at: Option<u64> = .None
+		for i in 0..found.profiles.len() { if found.profiles[i].conf == conf { at = .Some(i) } }
+		if at is .None { found.profiles.push(ProfileServices { conf: conf.clone() }) }
+		let k = at ?? found.profiles.len() - 1
+		if s.is_proxy { found.profiles[k].proxy = .Some(s.clone()) } else { found.profiles[k].reaper = .Some(s.clone()) }
+	}
+	// A default profile set up without services (BOXERY_NO_SERVICES) has nothing to discover; it is this
+	// install's only if no other install's services use it.
+	let def = default_conf()
+	if found.profiles.len() == 0 && boxery.fs.exists("$def/host.env") && !found.others.any({ o => o.conf == def }) { found.profiles.push(ProfileServices { conf: def }) }
+	found
+}
+
+// ---------------------------------------------------------------- profiles
+/// An initialized profile on this host.
+pub struct Profile { name: str, conf: str, backend: str, port: str, unit: str, env: Map<str, str> }
+pub fn read_env_file(file: str) -> Map<str, str> needs { boxery.Sys } fails { boxery.Fail } { parse_env(boxery.fs.read_opt(file)? ?? "") }
+/// ~/.config/boxery-NAME's NAME, if D is such a directory's name.
+priv fn profile_name(d: str) -> str { let n = boxery.after(d, "boxery-"); if d.starts_with("boxery-") && boxery.is_name(n) { n } else { "" } }
+
+/// Every initialized profile on this host. `--profile NAME` ones live in ~/.config/boxery-NAME; others are
+/// found from the services they installed.
+pub fn host_profiles(root: str) -> Vec<Profile> needs { boxery.Sys } fails { boxery.Fail } {
+	let def = default_conf()
+	let parent = std.path.parent(def) ?? "/"
+	let found = discover(root)?
+	let confs: Vec<str> = [def.clone()]
+	for p in found.profiles { confs.push(p.conf.clone()) }
+	for o in found.others { confs.push(o.conf.clone()) }
+	for d in boxery.fs.names(parent) { if profile_name(d).len > 0 { confs.push("$parent/$d") } }
+	let out: Vec<Profile> = []
+	for conf in unique(confs) {
+		if !boxery.fs.exists("$conf/host.env") { continue }
+		let env = read_env_file("$conf/host.env")?
+		let named: str = if (std.path.parent(conf) ?? "") == parent { profile_name(conf[parent.len + 1..conf.len].clone()) } else { "" }
+		let name: str = if conf == def { "default" } else if named.len > 0 { named } else { conf.replace(home(), "~") }
+		out.push(Profile { name, conf: conf.clone(), backend: or(boxery.env_get(env, "BOXERY_BACKEND"), "libvirt"), port: or(boxery.env_get(env, "BOXERY_PROXY_PORT"), "8088"),
+			unit: or(boxery.env_get(env, "BOXERY_PROXY_UNIT"), "boxery-proxy"), env })
+	}
+	out
+}
+pub fn profiles(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let arg = field(args, 0)
+	let json: Vec<std.json.Value> = []
+	let table: Vec<Vec<str>> = [["PROFILE", "BACKEND", "PORT", "UNIT", "CONF"]]
+	for p in host_profiles(rt.root)? {
+		json.push(boxery.js.obj([("name", boxery.js.s(p.name)), ("conf", boxery.js.s(p.conf)), ("backend", boxery.js.s(p.backend)), ("proxyPort", boxery.js.s(p.port)), ("proxyUnit", boxery.js.s(p.unit))]))
+		table.push([p.name.clone(), p.backend.clone(), p.port.clone(), p.unit.clone(), p.conf.clone()])
+	}
+	if arg == "--json" { return boxery.print(boxery.json_array(json)) }
+	if arg.len > 0 { fail usage("profiles") }
+	boxery.print(boxery.table([16, 18, 7, 24], table))
+}
+
+/// The settings that say where a backend keeps its VMs. Two profiles of one backend with the same values would
+/// manage the same VMs (and ports) under two lease stores. Backends not listed (fake, a new one) aren't checked.
+priv fn namespace_keys(backend: str) -> Vec<str> {
+	match backend {
+		"libvirt" => ["BOXERY_POOL", "BOXERY_POOL_DIR", "BOXERY_BASE_VOL", "BOXERY_DOMAIN_PREFIX", "BOXERY_NET", "LIBVIRT_DEFAULT_URI"],
+		"lima" => ["LIMA_HOME", "BOXERY_LIMA_PREFIX"], "cloud-hypervisor" => ["BOXERY_CH_DIR", "BOXERY_CH_NET"],
+		"exe" => ["BOXERY_EXE_DIR", "BOXERY_EXE_PORT_BASE"], "boat" => ["BOXERY_BOAT_DIR", "BOXERY_BOAT_PORT_BASE"],
+		"openshell" => ["BOXERY_OPENSHELL_GATEWAY", "BOXERY_OPENSHELL_WORKSPACE", "BOXERY_OPENSHELL_PREFIX"],
+		_ => [],
+	}
+}
+/// Fail if this profile would share a proxy port, service names or backend VMs with another one.
+pub fn check_profiles(rt: Rt, others: Vec<Profile>) needs { boxery.Sys } fails { boxery.Fail } {
+	let more = if rt.profile.len > 0 { "" } else { " (a second profile on one host: boxery-host --profile NAME init --backend B)" }
+	let wanted = namespace_keys(rt.backend)
+	let keys: Vec<str> = [k.clone() for k in host_env_names(rt.root)? if wanted.any({ w => w == k })]
+	for o in others {
+		if o.port == rt.proxy_port { fail boxery.err("proxy port ${rt.proxy_port} is already used by profile ${o.name} (${o.conf}); set BOXERY_PROXY_PORT$more") }
+		if o.unit == rt.proxy_unit { fail boxery.err("service name ${rt.proxy_unit} is already used by profile ${o.name} (${o.conf}); set BOXERY_PROXY_UNIT$more") }
+		if keys.len() > 0 && o.backend == rt.backend && keys.all({ k => boxery.env_get(o.env, k) == boxery.env_get(rt.env, k) }) {
+			fail boxery.err("profile ${o.name} (${o.conf}) already uses the ${rt.backend} backend with the same settings, so both would manage the same VMs; give this one its own ${std.text.join(keys, ", ")} or use another backend")
+		}
+	}
+}
+/// A named profile's first init picks a proxy port no other profile uses and nothing listens on.
+pub fn pick_proxy_port(others: Vec<Profile>) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	for p in 8089..8189 {
+		let port = "$p"
+		if !others.any({ o => o.port == port }) && boxery.net.port_free(p.to_u16()) { return port }
+	}
+	fail boxery.err("no free proxy port in 8089-8188; set BOXERY_PROXY_PORT")
+}
+
+// ---------------------------------------------------------------- service files
+priv fn plist(label: str, args: Vec<str>, env: Vec<(str, str)>, extra: str, log: str) -> str {
+	let argv: str = ""
+	for a in args { argv.push("<string>$a</string>") }
+	let vars: str = ""
+	for (k, v) in env { vars.push("<key>$k</key><string>$v</string>") }
+	"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n  <key>Label</key><string>$label</string>\n  <key>ProgramArguments</key><array>$argv</array>\n  <key>EnvironmentVariables</key><dict>$vars</dict>\n  $extra\n  <key>StandardOutPath</key><string>$log</string>\n  <key>StandardErrorPath</key><string>$log</string>\n</dict></plist>\n"
+}
+/// Tools the reaper's backend calls may need. Services don't get the login shell's PATH, so the reaper's PATH
+/// names where they are now (nvm, ~/.local/bin, Homebrew…): Lima's limactl is often in ~/.local/bin.
+priv const SERVICE_TOOLS: [str; 13] = ["node", "jq", "nc", "ssh", "ssh-keygen", "ps", "socat", "limactl", "virsh", "virt-install", "qemu-img", "cloud-localds", "cloud-hypervisor"]
+/// The reaper's PATH: node's directory, the directories of SERVICE_TOOLS on SEARCH, then SYSTEM.
+pub fn service_path(node: str, system: str, search: str) -> str needs { boxery.Sys } {
+	let dirs: Vec<str> = [std.path.parent(node) ?? "/"]
+	for tool in SERVICE_TOOLS {
+		for d in std.text.split(search, ":") { if d.starts_with("/") && boxery.fs.executable("$d/$tool") { dirs.push(d.clone()); break } }
+	}
+	for d in std.text.split(system, ":") { dirs.push(d.clone()) }
+	let out: Vec<str> = []
+	for d in dirs { if !out.any({ o => o == d }) { out.push(d.clone()) } }
+	std.text.join(out, ":")
+}
+/// The files of this profile's services: (path, contents), the proxy's, the reaper's and the runner manager's.
+/// BIND: the proxy's listen address. The runner manager's is installed but not enabled: `boxery-host runners
+/// start` does that.
+pub struct ServiceFile { path: str, text: str, is_reaper: bool = false, is_runners: bool = false }
+pub fn service_files(rt: Rt, node: str, bind: str) -> Vec<ServiceFile> needs { boxery.Sys } {
+	let search = boxery.env("PATH")
+	let (conf, root, dir) = (rt.conf.clone(), rt.root.clone(), service_dir())
+	if !std.os.linux() {
+		let logs = "${home()}/Library/Logs"
+		let path = service_path(node, "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin", search)
+		let keep = "<key>KeepAlive</key><true/><key>RunAtLoad</key><true/>"
+		return [
+			.{ path: "$dir/dev.${rt.proxy_unit}.plist", text: plist("dev.${rt.proxy_unit}", [node.clone(), "$root$PROXY_SCRIPT"], [("BOXERY_PROXY_PORT", rt.proxy_port.clone()), ("BOXERY_PROXY_BIND", bind.clone()), ("BOXERY_CONF", conf.clone())], keep, "$logs/${rt.proxy_unit}.log") },
+			.{ path: "$dir/dev.${rt.reaper_unit}.plist", is_reaper: true, text: plist("dev.${rt.reaper_unit}", ["$root$HOST_SCRIPT", "reap"], [("BOXERY_CONF", conf.clone()), ("PATH", path.clone())], "<key>StartInterval</key><integer>60</integer>", "$logs/${rt.reaper_unit}.log") },
+			// launchd loads every agent in LaunchAgents at login, so this one is only there while it's started.
+			.{ path: "$dir/dev.${rt.runners_unit}.plist", is_runners: true, text: plist("dev.${rt.runners_unit}", ["$root$HOST_SCRIPT", "runners", "run"], [("BOXERY_CONF", conf.clone()), ("PATH", path)], "$keep<key>ExitTimeOut</key><integer>180</integer>", "$logs/${rt.runners_unit}.log") },
+		]
+	}
+	let env = "Environment=BOXERY_CONF=$conf BOXERY_BACKEND=${rt.backend} PATH=${service_path(node, "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", search)}"
+	[
+		.{ path: "$dir/${rt.proxy_unit}.service", text: "[Unit]\nDescription=boxery LLM proxy (per-VM tokens -> host credentials)\n[Service]\nEnvironment=BOXERY_PROXY_PORT=${rt.proxy_port}\nEnvironment=BOXERY_PROXY_BIND=$bind\nEnvironment=BOXERY_CONF=$conf\nExecStart=$node $root$PROXY_SCRIPT\nRestart=always\nRestartSec=2\n[Install]\nWantedBy=default.target\n" },
+		.{ path: "$dir/${rt.reaper_unit}.service", is_reaper: true, text: "[Unit]\nDescription=boxery: reset expired/orphaned leases\n[Service]\nType=oneshot\n$env\nExecStart=$root$HOST_SCRIPT reap\n" },
+		.{ path: "$dir/${rt.reaper_unit}.timer", is_reaper: true, text: "[Unit]\nDescription=boxery: lease reaper every minute\n[Timer]\nOnBootSec=1min\nOnUnitActiveSec=1min\nAccuracySec=10s\n[Install]\nWantedBy=timers.target\n" },
+		// KillMode=mixed: SIGTERM reaches the manager only; the acquire/release it waits for finish (180 s at most).
+		.{ path: "$dir/${rt.runners_unit}.service", is_runners: true, text: "[Unit]\nDescription=boxery: GitHub Actions runners on pool VMs (boxery-host runners)\n[Service]\n$env\nExecStart=$root$HOST_SCRIPT runners run\nRestart=on-failure\nRestartSec=30\nKillMode=mixed\nTimeoutStopSec=180\n[Install]\nWantedBy=default.target\n" },
+	]
+}
+
+/// Run PROGRAM ARGS with its output on our stderr (quiet: no stdout; silent: neither); its exit status.
+pub fn tool(argv: Vec<str>, quiet: bool, silent: bool) -> i32 needs { boxery.Sys } fails { boxery.Fail } {
+	exec(.{ argv: argv.clone(), env: boxery.env_list(boxery.env_vars()), stdout: if quiet || silent { boxery.proc.Out.Null } else { boxery.proc.Out.Stderr }, stderr: if silent { boxery.proc.Out.Null } else { boxery.proc.Out.Stderr } })?.code
+}
+pub fn must(argv: Vec<str>, quiet: bool) needs { boxery.Sys } fails { boxery.Fail } { if tool(argv, quiet, false)? != 0 { fail boxery.err("${std.text.join(argv, " ")} failed") } }
+
+/// (Re)load a launch agent. bootout returns before launchd has removed the job, and a bootstrap in that window
+/// fails with "5: Input/output error": wait for it to go (5 s at most), and retry a failed bootstrap.
+pub fn reload_agent(domain: str, label: str, file: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let _ = tool(["launchctl", "bootout", "$domain/$label"], true, true)? // not loaded yet is fine
+	for _ in 0..50 { if tool(["launchctl", "print", "$domain/$label"], true, true)? != 0 { break }; boxery.sleep_ms(100) }
+	for _ in 1..5 {
+		if tool(["launchctl", "bootstrap", domain.clone(), file.clone()], true, true)? == 0 { return }
+		boxery.sleep_ms(500)
+	}
+	must(["launchctl", "bootstrap", domain.clone(), file.clone()], false)? // the last try shows launchctl's error
+}
+pub fn start_services(rt: Rt, reaper: bool) needs { boxery.Sys } fails { boxery.Fail } {
+	let bind: str = if has(rt, "backend_proxy_bind")? { meta(rt, "backend_proxy_bind", [], false)?.trim() } else { "127.0.0.1" }
+	let files = service_files(rt, node_path(rt), bind)
+	// The runner manager runs only once `runners start` turned it on. Re-running init (an upgrade) restarts it if
+	// it runs, so it runs the new code. On macOS its agent exists only while started.
+	let on = false
+	if reaper { for f in files { if f.is_runners { on = if std.os.linux() { tool(["systemctl", "--user", "is-active", "--quiet", "${rt.runners_unit}.service"], true, true)? == 0 } else { boxery.fs.exists(f.path) } } } }
+	for f in files {
+		if !reaper && (f.is_reaper || f.is_runners) { continue }
+		if !std.os.linux() && f.is_runners && !on { continue }
+		boxery.fs.mkdirs(std.path.parent(f.path) ?? "/", 493)?
+		boxery.fs.write(f.path, f.text, 420)?
+	}
+	if std.os.linux() {
+		// The backend's guest → proxy bridge units (may be none), named after this profile's proxy unit, which is
+		// passed explicitly: two profiles of one backend must not share a bridge (#117).
+		let extra = words(call_env(rt, "backend_proxy_services", [], true, [("BOXERY_PROXY_UNIT", rt.proxy_unit.clone())])?.replace("\n", " "))
+		must(["systemctl", "--user", "daemon-reload"], false)?
+		for (verb, quiet) in [(["enable", "--now"], true), (["restart", ""], false)] {
+			let argv: Vec<str> = ["systemctl", "--user", verb[0].clone()]
+			if verb[1].len > 0 { argv.push(verb[1].clone()) }
+			argv.push("${rt.proxy_unit}.service")
+			argv.append_cloned(extra)
+			must(argv, quiet)?
+		}
+		if reaper { must(["systemctl", "--user", "enable", "--now", "${rt.reaper_unit}.timer"], true)? }
+		// --no-block: an upgrade runs init under the host-wide lock; don't wait for the manager's shutdown (a SIGTERM
+		// that isn't `runners stop` leaves its leases for the next manager).
+		if on { must(["systemctl", "--user", "restart", "--no-block", "${rt.runners_unit}.service"], false)? }
+	} else {
+		boxery.fs.mkdirs("${home()}/Library/Logs", 493)?
+		let units: Vec<str> = [rt.proxy_unit.clone()]
+		if reaper { units.push(rt.reaper_unit.clone()) }
+		if on { units.push(rt.runners_unit.clone()) }
+		for u in units { reload_agent("gui/${boxery.CSys.getuid()}", "dev.$u", "${service_dir()}/dev.$u.plist")? }
+	}
+	boxery.sleep_ms(1000)
+}

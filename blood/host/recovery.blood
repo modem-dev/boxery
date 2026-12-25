@@ -1,0 +1,108 @@
+/// Crash recovery and inventory drift (docs/lifecycle.md). Replay finishes or undoes an abandoned operation's
+/// journaled work under that operation's complete lock set. Only artifacts its journal names are removed: an
+/// unfamiliar VM or snapshot is never guessed to be garbage.
+namespace boxery.host
+
+/// Everything boxery keeps about NAME, gone. IMAGES: its images' build records too.
+priv fn forget(rt: Rt, name: str, images: bool) needs { boxery.Sys } fails { boxery.Fail } {
+	delete_record(rt, name)?
+	delete_token(rt, name)?
+	clear_edge(rt, name)?
+	delete_host_key(rt.conf, name)?
+	delete_build(rt, name, images)?
+}
+/// Replay this worker's operation journal, newest intent first. Intent kinds and data are stable: an operation
+/// written by an older (or the Node) boxery-host must still replay.
+pub fn replay_intents(rt: Rt) needs { boxery.Sys } fails { boxery.Fail } {
+	for i in with_db(rt, { mut db => intents(mut db, rt.operation)? })? {
+		replay(rt, i.kind, i.data)?
+		done(rt, i.id)?
+	}
+}
+priv fn replay(rt: Rt, kind: str, data: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = field(data, 0)
+	let clean = "$name@$POOL_SNAP"
+	match kind {
+		"create" => {
+			call(rt, "backend_cleanup_new", [name.clone()])?
+			forget(rt, name, false)?
+		},
+		"auto-delete" | "remove" => {
+			// Nobody asked for an auto-delete now, and the VM may have been used or kept since: if it still exists, leave
+			// it. The reaper decides again from scratch. (From the inventory, which fails when it can't be read: exists
+			// also says no when it can't tell.)
+			if kind == "auto-delete" && find_vm(list_vms(rt, false)?, name) is .Some(_) { return boxery.log("$name: auto-delete didn't finish; the VM is still there") }
+			call(rt, "backend_cleanup_new", [name.clone()])?
+			cleanup_images(rt, name)? // rm can have crashed between deleting the VM and its images
+			forget(rt, name, true)?
+		},
+		"capture" => call(rt, "backend_recover_capture", [name.clone(), field(data, 1), field(data, 2)])?,
+		"fork-image" => call(rt, "backend_cleanup_image", [name.clone()])?,
+		"snapshot-remove" => delete_snapshot(rt, name, field(data, 1))?,
+		"revert" => revert_vm(rt, name, field(data, 1))?,
+		"acquire" => {
+			let gen = std.text.parse_i64(field(data, 1)) ?? -1
+			if matching(rt, name, gen, field(data, 2), "ACQUIRING")? is .Some(_) {
+				let t = with_db(rt, { mut db => begin_reset_name(mut db, name, gen)? })?
+				reset_held(rt, [name.clone(), "${t.gen}", field(data, 2)])?
+			}
+		},
+		"reset" => reset_held(rt, data)?,
+		"pool-add" => {
+			if in_pool(rt, name)? { delete_token(rt, name)? } else {
+				call(rt, "backend_cleanup_image", [clean])?
+				set_pet_keys(rt, name)?
+			}
+		},
+		// A pool VM's patch changed its disk and replaces its clean image. Put the VM back to its clean image,
+		// whichever that is now; without one (the crash fell between removing the old and capturing the new) it can't
+		// be reset: BROKEN.
+		"pool-patch" => {
+			if in_pool(rt, name)? {
+				if image_exists(rt, clean, false)? {
+					restore_vm(rt, name, POOL_SNAP, false)?
+					copy_build(rt, clean, name)?
+				} else {
+					with_db(rt, { mut db => mark_missing(mut db, name)? })?
+					boxery.log("$name: patch interrupted without a clean image → BROKEN (pool rm $name, patch it, pool add $name)")
+				}
+			}
+		},
+		"pool-rm" => {
+			if in_pool(rt, name)? { with_db(rt, { mut db => remove_lease(mut db, name, true)? })? }
+			clear_edge(rt, name)?
+			restore_pet_access(rt, name)?
+			call(rt, "backend_cleanup_image", [clean])?
+		},
+		_ => fail boxery.err("unknown recovery intent: $kind"),
+	}
+}
+priv fn in_pool(rt: Rt, name: str) -> bool needs { boxery.Sys } fails { boxery.Fail } { with_db(rt, { mut db => get_lease(mut db, name)? is .Some(_) })? }
+
+/// Check every VM boxery knows about (backend, pool, tokens). One the inventory shows is present and needs
+/// nothing; the rest are checked again under their lifecycle lock, where repair happens.
+pub fn reconcile_drift(rt: Rt) needs { boxery.Sys } fails { boxery.Fail } {
+	let vms = list_vms(rt, false) ?? fail boxery.err("cannot read backend inventory; refusing drift repair")
+	let names: Vec<str> = [v.name.clone() for v in vms]
+	for r in with_db(rt, { mut db => all_leases(mut db)? })? { names.push(r.name.clone()) }
+	// An unreadable token file is not inventory; token updates report it.
+	if (try boxery.js.parse(boxery.fs.read("${rt.conf}/tokens.json") ?? "{}")) is .Ok(.Object { keys, .. }) { for i in 0..std.buf.len(keys) { names.push(keys[i].clone()) } }
+	let failed: Option<boxery.Fail> = .None // one VM that can't be repaired doesn't keep the others
+	for name in unique(names) {
+		let _ = boxery.valid_name(name)?
+		if find_vm(vms, name) is .None { note(mut failed, try lock(rt, name, "_reconcile_vm", [name.clone()])) }
+	}
+	report(failed)?
+}
+/// Held-lock callback: a VM missing from the backend loses its pool lease (BROKEN), token and routes.
+pub fn reconcile_vm(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = field(args, 0)
+	require_lock(rt, name)?
+	let vms = list_vms(rt, false) ?? fail boxery.err("cannot read backend inventory; refusing drift repair")
+	if find_vm(vms, name) is .Some(_) { return }
+	if in_pool(rt, name)? {
+		with_db(rt, { mut db => mark_missing(mut db, name)? })?
+		boxery.log("$name missing from backend → BROKEN")
+	}
+	forget(rt, name, false)?
+}

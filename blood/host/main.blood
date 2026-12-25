@@ -1,0 +1,15 @@
+/// One program, several front ends: the first argument says which (`host`, later `cli`, `mcp`, `proxy`).
+namespace boxery.host
+
+pub const DEFAULT_OS: str = "linux"
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Signals } {
+	provide { boxery.CSys, std.os.Libc, std.sys.ProcSys, std.os.UnameSys } {
+		let argv = [a.clone() for a in std.os.args()]
+		let part = field(argv, 0)
+		let args = rest(argv, 1)
+		if part == "host" { return (run(args) & 255).to_u8() }
+		boxery.eprint("usage: boxery host COMMAND\n")
+		2
+	}
+}

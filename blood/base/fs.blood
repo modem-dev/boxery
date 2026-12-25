@@ -1,0 +1,93 @@
+/// File helpers over std.sys.Fs, failing with messages a person can act on.
+namespace boxery.fs
+
+priv fn why(e: std.sys.IoError) -> boxery.Fail { boxery.err("$e") }
+
+/// PATH is a file someone may execute (its mode has an x bit), through symlinks.
+pub fn executable(path: str) -> bool needs { std.sys.Fs } {
+	let st = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+	st is .Ok(s) && s.kind is .File && s.mode & 73 != 0
+}
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+	(try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_)
+}
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+	(try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(s) && s.kind is .Dir
+}
+/// A file's text, or None when there is no such file.
+pub fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } fails { boxery.Fail } {
+	try { .Some(boxery.utf8(std.sys.Fs.read(path)?)) } catch {
+		std.sys.IoError { kind: .NotFound, .. } => .None,
+		std.sys.IoError { kind, path } => fail why(std.sys.io(kind, path)),
+	}
+}
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { boxery.Fail } {
+	read_opt(path)? ?? fail boxery.err("$path: no such file")
+}
+/// Write TEXT to PATH with MODE when it is created. Truncates in place, as Node's writeFileSync does.
+pub fn write(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { boxery.Fail } {
+	try {
+		let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode)?
+		defer std.sys.Fs.close_quiet(move fd)
+		std.sys.Fs.write_all(fd, text)?
+	} catch { e => fail why(e) }
+}
+/// PATH := TEXT, atomically, mode 0600.
+pub fn write_atomic(path: str, tmp: str, text: str) needs { std.sys.Fs } fails { boxery.Fail } {
+	write(tmp, text, 384)?
+	rename(tmp, path)?
+}
+pub fn rename(from: str, to: str) needs { std.sys.Fs } fails { boxery.Fail } {
+	try { std.sys.Fs.rename(from, to)? } catch { e => fail why(e) }
+}
+/// mkdir -p, new directories with MODE.
+pub fn mkdirs(path: str, mode: u32) needs { std.sys.Fs } fails { boxery.Fail } {
+	if path.len == 0 || is_dir(path) { return }
+	mkdirs(std.path.parent(path) ?? "", mode)?
+	try { std.sys.Fs.create_dir_mode(path, mode)? } catch {
+		std.sys.IoError { kind: .Exists, .. } => (),
+		e => fail why(e),
+	}
+}
+/// rm -rf: what isn't there is fine.
+pub fn remove(path: str) needs { std.sys.Fs } fails { boxery.Fail } {
+	try {
+		let st = std.sys.Fs.stat(path)?
+		if st.kind is .Dir { std.sys.Fs.remove_tree(path)? } else { std.sys.Fs.remove(path)? }
+	} catch {
+		std.sys.IoError { kind: .NotFound, .. } => (),
+		std.sys.IoError { kind: .NotDir, .. } => (),
+		std.sys.IoError { kind, path } => fail why(std.sys.io(kind, path)),
+	}
+}
+/// The names in DIR, sorted; none when it isn't there or can't be read.
+pub fn names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+	let out: Vec<str> = []
+	if (try std.sys.Fs.list(dir)) is .Ok(entries) { for e in entries { out.push(e.name.clone()) } }
+	out.sort()
+	out
+}
+/// PATH with symlinks resolved, or made absolute and tidy when it isn't there.
+pub fn real(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? absolute(path) }
+/// PATH from the working directory, "." and ".." folded, links left alone (Node's path.resolve).
+pub fn absolute(path: str) -> str needs { std.sys.Fs } {
+	if path.starts_with("/") { return std.path.normalize(path) }
+	std.path.normalize(std.path.join(std.sys.Fs.resolve(".") ?? "/", path))
+}
+/// When PATH was last modified, in unix milliseconds.
+pub fn mtime_ms(path: str) -> Option<i64> needs { std.sys.Fs } {
+	if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(s) { .Some(s.modified.ns / 1000000) } else { .None }
+}
+
+pub fn chmod(path: str, mode: u32) needs { boxery.Sys } fails { boxery.Fail } {
+	try {
+		let fd = std.os.Libc.open(path, 0, 0)?
+		defer boxery.proc.close_raw(fd)
+		let _ = boxery.CSys.fchmod(fd, mode)?
+	} catch { std.os.Errno { code } => fail why(std.sys.io_of(code, path)) }
+}
+/// An fd that appends to PATH (made with MODE); -1 when it can't be opened. The caller closes it.
+pub fn open_append(path: str, mode: u32) -> i32 needs { boxery.Sys } {
+	let flags: i32 = if std.os.linux() { 1 | 64 | 1024 | 524288 } else { 1 | 512 | 8 | 16777216 }
+	std.os.Libc.open(path, flags, mode) ?? -1
+}

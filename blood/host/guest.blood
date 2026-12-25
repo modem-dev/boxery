@@ -1,0 +1,109 @@
+/// ssh from the host into its VMs as `agent`, with the host's own management key. Like backend calls, every
+/// ssh stays in the caller's process group; its stdout goes to our stderr (never our output).
+namespace boxery.host
+
+pub const GUEST_HOME: str = "/home/agent"
+pub const GUEST_PROJECT: str = "/home/agent/project"
+pub const GUEST_CONF: str = "/etc/boxery"
+/// Grants pushed into the VM (tmpfs: never in an image), as a shell expression for the agent user.
+pub const GRANTS_DIR: str = "/run/user/$(id -u)/boxery"
+
+// Replaces authorized_keys atomically (the guest never sees a half-written file).
+priv const WRITE_KEYS: str = "umask 077; mkdir -p ~/.ssh && cat >~/.ssh/authorized_keys.boxery && mv ~/.ssh/authorized_keys.boxery ~/.ssh/authorized_keys"
+
+/// The ssh command line that runs COMMAND in the guest at EP, checking the VM's pinned host key strictly.
+/// A VM without a record is refused; there is no way to reach a VM without checking its key.
+priv fn ssh_argv(rt: Rt, ep: Endpoint, command: str) -> Vec<str> {
+	let a: Vec<str> = ["ssh"]
+	if boxery.env_get(rt.env, "BOXERY_BACKEND") == "openshell" {
+		let words: Vec<str> = ["bash", "${rt.root}/host/backend.sh", "backend_connect", ep.name.clone()]
+		a.append_move(["-F", "/dev/null", "-o", "ProxyCommand=${std.text.join([boxery.shell_quote(w) for w in words], " ")}"])
+	}
+	for o in ["IdentitiesOnly=yes", "IdentityFile=${rt.conf}/mgmt_ed25519", "BatchMode=yes", "LogLevel=ERROR", "ConnectTimeout=5",
+		"StrictHostKeyChecking=yes", "UserKnownHostsFile=${host_key_file(rt.conf, ep.name)}", "GlobalKnownHostsFile=/dev/null",
+		"HostKeyAlias=${ep.name}.boxery", "CheckHostIP=no", "UpdateHostKeys=no", "ForwardAgent=no", "ForwardX11=no"] {
+		a.push("-o")
+		a.push(o.clone())
+	}
+	a.append_move(["-p", ep.port.clone(), "agent@${ep.host}", command.clone()])
+	a
+}
+priv fn ssh_cmd(rt: Rt, ep: Endpoint, command: str, input: Option<str>, quiet: bool, capture: bool) -> boxery.proc.Cmd {
+	.{
+		argv: ssh_argv(rt, ep, command), env: boxery.env_list(rt.env),
+		stdin: if input is .Some(t) { boxery.proc.In.Text { text: t.clone() } } else { boxery.proc.In.Null },
+		stdout: if capture { boxery.proc.Out.Capture } else if quiet { boxery.proc.Out.Null } else { boxery.proc.Out.Stderr },
+		stderr: if quiet { boxery.proc.Out.Null } else { boxery.proc.Out.Stderr },
+	}
+}
+/// Run COMMAND in the guest; its exit status (255: ssh failed, also when the host key isn't the VM's).
+pub fn guest_run(rt: Rt, ep: Endpoint, command: str) -> i32 needs { boxery.Sys } fails { boxery.Fail } { exec(ssh_cmd(rt, ep, command, .None, false, false))?.code }
+pub fn guest_quiet(rt: Rt, ep: Endpoint, command: str) -> i32 needs { boxery.Sys } fails { boxery.Fail } { exec(ssh_cmd(rt, ep, command, .None, true, false))?.code }
+pub fn guest_input(rt: Rt, ep: Endpoint, command: str, input: str) -> i32 needs { boxery.Sys } fails { boxery.Fail } { exec(ssh_cmd(rt, ep, command, .Some(input.clone()), false, false))?.code }
+/// Run COMMAND in the guest and collect its stdout (its stderr is discarded).
+pub fn guest_output(rt: Rt, ep: Endpoint, command: str) -> (i32, str) needs { boxery.Sys } fails { boxery.Fail } {
+	let d = exec(ssh_cmd(rt, ep, command, .None, true, true))?
+	(d.code, boxery.utf8(d.stdout))
+}
+/// guest_output in several guests at once.
+pub fn guest_output_all(rt: Rt, eps: Vec<Endpoint>, command: str) -> Vec<(i32, str)> needs { boxery.Sys } {
+	let cmds: Vec<boxery.proc.Cmd> = []
+	for ep in eps { cmds.push(ssh_cmd(rt, ep, command, .None, true, true)) }
+	[(d.code, boxery.utf8(d.stdout)) for d in boxery.proc.run_all(cmds)]
+}
+
+/// This host's public key; the key pair is created on first use (works without an ssh-agent).
+pub fn host_pubkey(rt: Rt) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let key = "${rt.conf}/mgmt_ed25519"
+	if !boxery.fs.exists(key) {
+		let d = exec(.{ argv: ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "boxery-host@${hostname()}", "-f", key.clone()], env: boxery.env_list(rt.env), stdout: .Stderr })?
+		if d.code != 0 { fail boxery.err("could not create the host's management key") }
+	}
+	boxery.fs.read("$key.pub")?.trim()
+}
+pub fn hostname() -> str needs { boxery.Sys } {
+	let h: str = (boxery.fs.read("/proc/sys/kernel/hostname") ?? "").trim()
+	if h.len > 0 { return h }
+	boxery.utf8((boxery.proc.run(.{ argv: ["hostname"], env: boxery.env_list(boxery.env_vars()) }) ?? return "host").stdout).trim()
+}
+/// Pet VMs accept the host and every controller registered with `add-key`.
+pub fn pet_keys(rt: Rt) -> Vec<str> needs { boxery.Sys } fails { boxery.Fail } {
+	let keys: Vec<str> = [host_pubkey(rt)?]
+	keys.append_move(boxery.lines(boxery.fs.read_opt("${rt.conf}/authorized_keys")? ?? ""))
+	[k.clone() for k in unique(keys) if k.len > 0]
+}
+/// authorized_keys in the guest := exactly these keys.
+pub fn set_keys(rt: Rt, ep: Endpoint, keys: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	if guest_input(rt, ep, WRITE_KEYS, "${std.text.join(keys, "\n")}\n")? != 0 { fail boxery.err("could not set ssh keys on ${ep.host}:${ep.port}") }
+}
+
+/// How many 2 s tries a wait for ssh is worth: BOXERY_SSH_WAIT_TRIES, or USUAL.
+pub fn ssh_tries(rt: Rt, usual: i64) -> i64 { std.text.parse_i64(boxery.env_get(rt.env, "BOXERY_SSH_WAIT_TRIES")) ?? usual }
+/// Wait until NAME's sshd answers: the tries × 2 s budget, probed every 250 ms. Before each try, its host key
+/// is refreshed or, if it has none, pinned through a trusted channel (hostkeys.blood); without one, ssh
+/// refuses NAME and the timeout says how to pin it. Gives up at once when the backend knows there is no way in.
+pub fn wait_ssh(rt: Rt, ep: Endpoint, tries: i64) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = ep.name.clone()
+	let key_problem: str = ""
+	let pinned_at: Option<u64> = .None
+	let why: str = ""
+	let deadline = boxery.mono_ms() + (if tries > 1 { (tries - 1).to_u64() * 2000 } else { 0 })
+	let first = true
+	while tries > 0 && (first || boxery.mono_ms() < deadline) {
+		first = false
+		// Until a key is pinned, look for one on every probe; after that, refresh it at most every 2 s.
+		if pinned_at is .None || (pinned_at is .Some(at) && boxery.mono_ms() - at >= 2000) {
+			key_problem = ensure_host_key(rt, name, ep)? ?? ""
+			if key_problem.len == 0 { pinned_at = .Some(boxery.mono_ms()) }
+		}
+		if guest_quiet(rt, ep, "true")? == 0 { return }
+		why = key_problem.clone()
+		if endpoint_problem(rt, name) is .Some(p) {
+			if p.is_fatal { fail boxery.err(p.message) }
+			why = p.message.clone()
+		}
+		let at = boxery.mono_ms()
+		if at < deadline { boxery.sleep_ms(if deadline - at < 250 { deadline - at } else { 250 }) }
+	}
+	fail boxery.err("timed out waiting for ssh on ${ep.host}:${ep.port}${if why.len > 0 { ": $why" } else { "" }}")
+}

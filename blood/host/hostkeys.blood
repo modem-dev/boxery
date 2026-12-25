@@ -1,0 +1,169 @@
+/// Pinned ssh host keys. Every VM's sshd presents an ed25519 host key that boxery knows, and every ssh to a
+/// VM checks it against the record $CONF/host-keys/NAME (one known_hosts line). A guest that answers on
+/// another VM's address presents the wrong key and is refused, so it never receives that VM's pushed grants,
+/// agent forward or proxy token.
+///
+/// The key is made here and seeded into the VM (every backend but boat), or reported by the platform's API
+/// (boat). A VM made before this has no record. It is pinned automatically only through a channel a guest
+/// can't spoof: the hypervisor or a loopback endpoint the host itself forwards. Otherwise
+/// `boxery-host pin NAME --from-guest` trusts what it answers once (docs/security.md).
+namespace boxery.host
+
+pub struct KeyPair { secret: str, public: str }
+pub struct Trusted { key: str, how: str }
+
+priv fn is_key(k: str) -> bool {
+	if !k.starts_with("ssh-ed25519 ") { return false }
+	let body: str = k[12..k.len].clone()
+	let b = std.text.trim_matches(body, "=")
+	if b.len == 0 || k.len - 12 - b.len > 2 { return false }
+	for i in 0..b.len { let c = b.byte(i); if !std.text.is_ascii_alnum(c) && c != 43 && c != 47 { return false } }
+	true
+}
+/// The type and key of a public key line, without its comment.
+priv fn normal(key: str) -> str {
+	let w = std.text.split_whitespace(key)
+	if w.len() > 1 { "${w[0]} ${w[1]}" } else { key.trim() }
+}
+pub fn host_key_file(conf: str, name: str) -> str { "$conf/host-keys/$name" }
+
+/// NAME's pinned public key ("ssh-ed25519 AAAA…"), or None if it has none.
+pub fn host_key(conf: str, name: str) -> Option<str> needs { boxery.Sys } fails { boxery.Fail } {
+	let .Some(line) = boxery.fs.read_opt(host_key_file(conf, boxery.valid_name(name)?))? else { return .None }
+	let w = std.text.split_whitespace(line)
+	if w.len() < 3 || w[0] != "$name.boxery" { return .None }
+	let k = "${w[1]} ${w[2]}"
+	if is_key(k) { .Some(k) } else { .None }
+}
+/// Record KEY as NAME's host key (atomically). Returns the normalized key.
+pub fn set_host_key(conf: str, name: str, key: str) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let k = normal(key)
+	if !is_key(k) { fail boxery.err("not an ed25519 ssh public key: ${key[0..if key.len > 80 { std.text.floor_char_boundary(key, 80) } else { key.len }].clone()}") }
+	boxery.fs.mkdirs("$conf/host-keys", 448)?
+	let f = host_key_file(conf, boxery.valid_name(name)?)
+	boxery.fs.write_atomic(f, "$f.${boxery.CSys.getpid()}.tmp", "$name.boxery $k\n")?
+	k
+}
+pub fn delete_host_key(conf: str, name: str) needs { boxery.Sys } fails { boxery.Fail } { boxery.fs.remove(host_key_file(conf, boxery.valid_name(name)?))? }
+
+priv fn put(mut b: Vec<u8>, bytes: [u8]) { b.push_u32_be(bytes.len.to_u32()); b.push_bytes(bytes) }
+/// A new ed25519 host key pair for NAME, in OpenSSH's own format ("openssh-key-v1", unencrypted), so making
+/// one needs neither ssh-keygen nor a temporary file holding the private key.
+pub fn new_host_key(name: str) -> KeyPair needs { boxery.Sys } fails { boxery.Fail } {
+	let seed = std.crypto.ed25519_keygen() ?? fail boxery.err("cannot read random bytes")
+	key_pair(seed, std.sys.Random.bytes(4) ?? fail boxery.err("cannot read random bytes"), "boxery:$name")
+}
+pub fn key_pair(seed: [u8; 32], check: Vec<u8>, comment: str) -> KeyPair {
+	let pub_key = std.crypto.ed25519_public(seed)
+	let blob: Vec<u8> = []
+	put(mut blob, "ssh-ed25519")
+	put(mut blob, pub_key)
+	let both: Vec<u8> = []
+	both.push_bytes(seed)
+	both.push_bytes(pub_key)
+	let inner: Vec<u8> = []
+	inner.push_bytes(check.view_of())
+	inner.push_bytes(check.view_of())
+	put(mut inner, "ssh-ed25519")
+	put(mut inner, pub_key)
+	put(mut inner, both.view_of())
+	put(mut inner, comment)
+	let pad: u8 = 1
+	while inner.len() % 8 != 0 { inner.push(pad); pad = pad + 1 }
+	let body: Vec<u8> = []
+	body.push_bytes("openssh-key-v1")
+	body.push(0u8)
+	put(mut body, "none")
+	put(mut body, "none")
+	put(mut body, "")
+	body.push_u32_be(1u32)
+	put(mut body, blob.view_of())
+	put(mut body, inner.view_of())
+	let text = boxery.b64(body.view_of())
+	let pem: str = "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+	let at: u64 = 0
+	while at < text.len {
+		let end = if at + 70 < text.len { at + 70 } else { text.len }
+		pem.push(text[at..end])
+		pem.push("\n")
+		at = end
+	}
+	pem.push("-----END OPENSSH PRIVATE KEY-----\n")
+	KeyPair { secret: pem, public: "ssh-ed25519 ${boxery.b64(blob.view_of())}" }
+}
+
+/// The key's SHA256 fingerprint, as ssh prints it.
+pub fn fingerprint(key: str) -> str {
+	let raw = boxery.unb64(boxery.after(normal(key), " ")) ?? Vec.new()
+	"SHA256:${std.text.trim_matches(boxery.b64(std.crypto.sha256(raw.view_of())), "=")}"
+}
+
+/// The ed25519 key the sshd at EP presents (ssh-keyscan). Over the network: trust on first use.
+pub fn scan_key(ep: Endpoint) -> Option<str> needs { boxery.Sys } {
+	let d = boxery.proc.run(.{ argv: ["ssh-keyscan", "-T", "10", "-t", "ed25519", "-p", ep.port.clone(), ep.host.clone()], env: boxery.env_list(boxery.env_vars()), stderr: .Null }) ?? return .None
+	for l in boxery.lines(boxery.utf8(d.stdout)) { if l.contains(" ssh-ed25519 ") { return .Some(normal(boxery.after(l, " "))) } }
+	.None
+}
+/// The key NAME's guest presents, read through a channel no other guest can answer on: the platform's API,
+/// the hypervisor, or a loopback endpoint the host forwards. None if there is none, or it can't tell (yet).
+pub fn trusted_key(rt: Rt, name: str, ep: Endpoint) -> Option<Trusted> needs { boxery.Sys } fails { boxery.Fail } {
+	for func in ["backend_platform_host_key", "backend_host_key"] {
+		if !has(rt, func)? { continue }
+		// (Not running yet, no guest agent: try the next way.)
+		let k = normal(meta(rt, func, [name.clone()], true) ?? "")
+		if is_key(k) { return .Some(Trusted { key: k, how: if func == "backend_host_key" { "the hypervisor" } else { "the ${rt.backend} API" } }) }
+	}
+	if ep.host == "localhost" || ep.host.starts_with("127.") || ep.host == "::1" {
+		if scan_key(ep) is .Some(key) { return .Some(Trusted { key, how: "its endpoint on this host's loopback (${ep.host}:${ep.port})" }) }
+	}
+	.None
+}
+/// Before boxery's own ssh to NAME: refresh a platform-managed key (boat moves VMs between machines), and pin
+/// a VM that has no record through a trusted channel. Returns why NAME can't be checked, or None.
+pub fn ensure_host_key(rt: Rt, name: str, ep: Endpoint) -> Option<str> needs { boxery.Sys } fails { boxery.Fail } {
+	let before = host_key(rt.conf, name)?
+	let platform = has(rt, "backend_platform_host_key")?
+	if !platform && before is .Some(_) { return .None }
+	if trusted_key(rt, name, ep)? is .Some(t) {
+		let k = set_host_key(rt.conf, name, t.key)?
+		if (before ?? "") != k { boxery.log("$name: pinned ssh host key ${fingerprint(k)} from ${t.how}") }
+		return .None
+	}
+	if platform && before is .Some(_) { return .None } // the API was briefly unavailable: keep the last one
+	.Some("no pinned ssh host key for $name (a VM made before boxery pinned keys, or its record was lost); if you trust the network path to it, run: ${hint("pin $name --from-guest")}")
+}
+
+/// `known-hosts NAME`: NAME's known_hosts line (a controller's KnownHostsCommand). NAME may end in .boxery.
+/// Prints nothing for a VM without a record: ssh then refuses it.
+pub fn known_hosts(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let given = field(args, 0)
+	let n = boxery.valid_name(if given.ends_with(".boxery") { given[0..given.len - 7].clone() } else { given.clone() })?
+	if host_key(rt.conf, n)? is .Some(k) { boxery.print("$n.boxery $k") }
+}
+/// `pin NAME [--from-guest]`: (re-)record running NAME's host key. --from-guest falls back to what NAME's ssh
+/// endpoint answers, trusting it once. Prints the fingerprint.
+pub fn pin(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let names: Vec<str> = []
+	let from_guest = false
+	for a in args {
+		if a == "--from-guest" { from_guest = true } else if a.starts_with("-") { fail boxery.err("unknown flag $a") } else { names.push(a.clone()) }
+	}
+	if names.len() != 1 { fail usage("pin") }
+	let name = boxery.valid_name(names[0])?
+	require_lock(rt, name)?
+	existing(rt, name)?
+	let ep = ssh_endpoint(rt, name, false) ?? fail boxery.err("$name isn't running; start it first")
+	let found = trusted_key(rt, name, ep)?
+	if found is .None {
+		if !from_guest {
+			fail boxery.err("cannot read $name's host key through the ${rt.backend} hypervisor (no guest agent?); if you trust the network path to ${ep.host}:${ep.port}, run: ${hint("pin $name --from-guest")}")
+		}
+		let .Some(key) = scan_key(ep) else { fail boxery.err("no ed25519 ssh host key from ${ep.host}:${ep.port}") }
+		found = .Some(Trusted { key, how: "its ssh endpoint ${ep.host}:${ep.port} (trusted on first use)" })
+	}
+	let .Some(t) = found else { return }
+	let before = host_key(rt.conf, name)? ?? ""
+	let k = set_host_key(rt.conf, name, t.key)?
+	boxery.log("$name: pinned ssh host key ${fingerprint(k)} from ${t.how}${if before.len > 0 && before != k { "; it replaces ${fingerprint(before)}" } else { "" }}")
+	boxery.print(fingerprint(k))
+}

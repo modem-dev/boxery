@@ -1,0 +1,64 @@
+/// Shapes: named VM sizes. Built-ins in host/shapes.json, overridden or extended by $CONF/shapes.json. A user
+/// entry with a built-in's name overrides only the fields it sets; a new name needs all three.
+namespace boxery.host
+
+pub struct Shape { name: str, size: Size }
+pub struct Shapes { default: str, shapes: Vec<Shape> }
+/// A VM's size record. shape None: a custom size.
+pub struct SizeRecord { shape: Option<str>, size: Size }
+
+priv fn is_obj(v: std.json.Value) -> bool { v is .Object { .. } }
+/// Merge and validate. The failure names the user's FILE.
+pub fn merge_shapes(builtin: std.json.Value, user: std.json.Value, file: str) -> Shapes fails { boxery.Fail } {
+	if !is_obj(user) { fail boxery.err("$file is not a JSON object") }
+	let names: Vec<str> = []
+	let merged: Vec<[Option<i64>; 3]> = []
+	for (which, table) in [("", builtin.clone()), ("user", user.clone())] {
+		let .Some(shapes) = table.get_view("shapes") else { continue }
+		if shapes.is_null() { continue }
+		let .Object { keys, values } = shapes else { fail boxery.err("invalid shapes in $file: shapes must be an object") }
+		for i in 0..std.buf.len(keys) {
+			if which == "user" && !is_obj(values[i]) { fail boxery.err("invalid shapes in $file: shape ${boxery.js.s(keys[i]).encode()} must be an object") }
+			let at = names.index_of(keys[i]) ?? names.len()
+			if at == names.len() { names.push(keys[i].clone()); merged.push([.None; 3]) }
+			let fields: [str; 3] = ["cpus", "mem", "disk"]
+			for f in 0..3 { if values[i].get_view(fields[f]) is .Some(_) { merged[at][f] = boxery.js.int_of(values[i], fields[f]) } }
+		}
+	}
+	let given = user.get_view("default")
+	let def = if given is .Some(v) && !v.is_null() && !(v is .Bool { value: false }) { v.to_owned() } else { boxery.js.s(boxery.js.str_of(builtin, "default")) }
+	if !(def.as_str() is .Some(d) && names.contains(d)) { fail boxery.err("invalid shapes in $file: default shape ${def.encode()} is not defined") }
+	if !names.all({ n => boxery.is_name(n) }) { fail boxery.err("invalid shapes in $file: shape names must match [a-z][a-z0-9-]*") }
+	let out: Vec<Shape> = []
+	for i in 0..names.len() {
+		let m = merged[i]
+		let (c, g, d) = (m[0] ?? 0, m[1] ?? 0, m[2] ?? 0)
+		if c < 1 || g < 1 || d < 1 { fail boxery.err("invalid shapes in $file: every shape needs whole-number cpus, mem (MiB) and disk (GiB) >= 1") }
+		out.push(Shape { name: names[i].clone(), size: Size { cpus: c, mem: g, disk: d } })
+	}
+	Shapes { default: def.as_str() ?? "", shapes: out }
+}
+pub fn load_shapes(rt: Rt) -> Shapes needs { boxery.Sys } fails { boxery.Fail } {
+	let builtin = boxery.js.parse(boxery.fs.read("${rt.root}/host/shapes.json")?)?
+	let file = "${rt.conf}/shapes.json"
+	let user = boxery.js.parse(if boxery.fs.exists(file) { boxery.fs.read(file)? } else { "{}" }) ?? fail boxery.err("$file is not a JSON object")
+	merge_shapes(builtin, user, file)?
+}
+/// The size of shape NAME; the failure lists the known shapes.
+pub fn shape_size(s: Shapes, name: str) -> Size fails { boxery.Fail } {
+	for x in s.shapes { if x.name == name { return x.size.clone() } }
+	fail boxery.err("unknown shape '$name' (have: ${std.text.join(unique([x.name.clone() for x in s.shapes]), ", ")})")
+}
+pub fn shapes(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let s = load_shapes(rt)?
+	let arg = field(args, 0)
+	if arg == "--json" {
+		let each: Vec<(str, std.json.Value)> = []
+		for x in s.shapes { each.push((x.name.clone(), boxery.js.obj([("cpus", boxery.js.n(x.size.cpus)), ("mem", boxery.js.n(x.size.mem)), ("disk", boxery.js.n(x.size.disk))]))) }
+		return boxery.print(boxery.js.obj([("default", boxery.js.s(s.default)), ("shapes", boxery.js.obj(each))]).encode())
+	}
+	if arg.len > 0 { fail usage("shapes") }
+	let rows: Vec<Vec<str>> = [["SHAPE", "CPUS", "MEM_MIB", "DISK_GIB"]]
+	for x in s.shapes { rows.push(["${x.name}${if x.name == s.default { " *" } else { "" }}", "${x.size.cpus}", "${x.size.mem}", "${x.size.disk}"]) }
+	boxery.print(boxery.table([16, -5, -9, -9], rows))
+}

@@ -1,0 +1,30 @@
+/// Times as text, read and written the way JavaScript's Date does.
+namespace boxery
+
+priv fn stamp_of(ms: i64) -> std.time.Timestamp { std.time.Timestamp { ns: ms * 1000000 } }
+/// 2026-12-25T03:50:46.123Z
+pub fn boxery.iso(ms: i64) -> str {
+	let frac = "${ms % 1000}"
+	"${std.time.format_civil(std.time.utc(stamp_of(ms)), "%Y-%m-%dT%H:%M:%S")}.${std.text.repeat("0", 3 - frac.len)}${frac}Z"
+}
+/// 2026-12-25T03:50:46Z
+pub fn boxery.iso_s(ms: i64) -> str { std.time.format_civil(std.time.utc(stamp_of(ms)), "%Y-%m-%dT%H:%M:%SZ") }
+
+/// Unix milliseconds of an ISO time; one without a zone is local (a date alone is UTC). None if it isn't one.
+pub fn boxery.parse_time(text: str) -> Option<i64> needs { boxery.Sys } {
+	let t: str = text.trim()
+	if t.len < 10 { return .None }
+	if t.len == 10 { return zoned("${t}T00:00:00Z") }
+	let iso = "${t[0..10]}T${t[11..t.len]}"
+	let last = iso.byte(iso.len - 1)
+	let tail: str = iso[11..iso.len].clone()
+	if last == 90 || tail.contains("+") || tail.contains("-") { return zoned(iso) }
+	let .Some(as_utc) = zoned("${iso}Z") else { return .None }
+	// The local offset at that time: what the local clock shows at it, read back as UTC.
+	let shown = std.time.local(stamp_of(as_utc)) ?? return .Some(as_utc)
+	let .Some(back) = zoned("${std.time.format_civil(shown, "%Y-%m-%dT%H:%M:%S")}Z") else { return .None }
+	.Some(as_utc - (back - as_utc / 1000 * 1000))
+}
+priv fn zoned(iso: str) -> Option<i64> {
+	if (try std.time.parse_rfc3339(iso)) is .Ok(t) { .Some(t.ns / 1000000) } else { .None }
+}

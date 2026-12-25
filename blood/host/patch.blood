@@ -1,0 +1,118 @@
+/// patch NAME | --all [--wait S]: bring VMs' guest software up to this host's image layers. Pushes the host's
+/// layer files into the VM, runs the layers it has again, restarts it if the guest asks to and records the new
+/// build. A pool VM must be free: its lifecycle lock keeps leases off it while it is patched, and its clean image
+/// is captured again. Other snapshots and images keep their old software.
+namespace boxery.host
+
+pub struct PatchArgs { name: str = "", all: bool = false, wait: u64 = 0 }
+pub fn parse_patch(args: Vec<str>) -> PatchArgs needs { boxery.Sys } fails { boxery.Fail } {
+	let o = PatchArgs {}
+	let i: u64 = 0
+	while i < args.len() {
+		if args[i] == "--all" { o.all = true }
+		else if args[i] == "--wait" { o.wait = boxery.valid_num("--wait", field(args, i + 1))?; i = i + 1 }
+		else if args[i].starts_with("-") || o.name.len > 0 { fail usage("patch") }
+		else { o.name = args[i].clone() }
+		i = i + 1
+	}
+	if o.all == (o.name.len > 0) { fail usage("patch") }
+	if o.name.len > 0 { let _ = boxery.valid_name(o.name)? }
+	o
+}
+/// Before taking NAME's lock: wait up to WAIT seconds for a pool VM's lease to end. The patch itself checks again
+/// under the lock (a lease can't start while it is held).
+pub fn wait_for_lease(rt: Rt, name: str, wait: u64) needs { boxery.Sys } fails { boxery.Fail } {
+	let deadline = boxery.mono_ms() + wait * 1000
+	let said = false
+	loop {
+		let .Some(row) = pool_row(rt, name)? else { break }
+		if row.state == "FREE" || row.state == "BROKEN" || boxery.mono_ms() >= deadline { break }
+		if !said { boxery.log("$name is ${std.text.ascii_lower_str(row.state)}; waiting up to ${wait}s for its lease to end"); said = true }
+		boxery.sleep_ms(2000)
+		continue
+	}
+}
+/// The guest script that installs this host's layer files where seeds put them (__layer_files, parsed back from
+/// its write_files entries).
+priv fn push_script(rt: Rt) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let script: str = "set -e\n"
+	let path: str = ""
+	let mode: str = ""
+	let n: u64 = 0
+	for line in layer_files(rt)? {
+		if line.starts_with("  - path: ") { path = line[10..line.len].clone() }
+		else if line.starts_with("    permissions: \"") { mode = boxery.before(line[18..line.len].clone(), "\"") }
+		else if line.starts_with("    content: ") {
+			let b64: str = line[13..line.len].clone()
+			if path.len == 0 || mode.len == 0 || b64.len == 0 { fail boxery.err("could not read this host's image layers") }
+			script.push("mkdir -p \"$$(dirname $path)\"; printf %s '$b64' | base64 -d >$path.new; chmod $mode $path.new; mv -f $path.new $path\n")
+			n = n + 1
+			path = ""
+			mode = ""
+		}
+	}
+	if n == 0 || path.len > 0 { fail boxery.err("could not read this host's image layers") }
+	script
+}
+/// The supervised worker: patch NAME while holding its lifecycle lock.
+pub fn patch_vm(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = parse_patch(args)?.name
+	if name.len == 0 { fail usage("patch") }
+	require_lock(rt, name)?
+	existing(rt, name)?
+	let row = pool_row(rt, name)?
+	if row is .Some(r) {
+		if r.state == "BROKEN" { fail boxery.err("$name is a broken pool VM: fix it first (${hint("pool rm $name")}, then patch it and ${hint("pool add $name")})") }
+		if r.state != "FREE" { fail boxery.err("$name is a pool VM with an active lease (${std.text.ascii_lower_str(r.state)}); patch it after the lease ends (or: ${hint("patch $name --wait S")})") }
+	}
+	let pooled = row is .Some(_)
+	let ep = ssh_endpoint(rt, name, true) ?? fail boxery.err("$name is not running (start it first)")
+	let t0 = boxery.mono_ms()
+	// A crash from here on leaves a pool VM between clean images: recovery puts it back to one (recovery.blood).
+	let action: str = if pooled { intent(rt, "pool-patch", [name.clone()])? } else { "" }
+	if guest_input(rt, ep, "sudo bash -s", push_script(rt)?)? != 0 { fail boxery.err("could not install this host's image layers in $name") }
+	// The layers it has (/etc/boxery/layers); a VM from before that file: its kind's.
+	let fallback = if vm_record(rt, name)?.kind == "headless" { "plumbing devtools" } else { "plumbing devtools desktop" }
+	boxery.log("$name: running its image layers again (log: /var/log/boxery-patch.log in the VM)")
+	let provision = "sudo bash -c 'set -o pipefail; L=$$(tr \"\\n\" \" \" 2>/dev/null <$GUEST_CONF/layers); /usr/local/sbin/boxery-provision $${L:-$fallback} 2>&1 | tee /var/log/boxery-patch.log | while IFS= read -r l; do case $$l in \"==> \"*) printf \"%s\\n\" \"$$l\" ;; esac; done'"
+	if guest_run(rt, ep, provision)? != 0 {
+		let _ = guest_run(rt, ep, "sudo tail -30 /var/log/boxery-patch.log")?
+		fail boxery.err("patching $name failed (log above: /var/log/boxery-patch.log in the VM)")
+	}
+	let restarted = reboot_if_required(rt, name, ep)?
+	if restarted { ep = ssh_endpoint(rt, name, true)? }
+	let rec = refresh_build(rt, name, ep)
+	if pooled {
+		// Like pool add: the clean image holds only the host's key and no pushed grants.
+		let _ = guest_run(rt, ep, "rm -rf \"$GRANTS_DIR\"; sync")?
+		try { set_lease_keys(rt, name, "")? } catch { boxery.Fail { .. } => fail boxery.err("could not lock down ssh keys on $name") }
+		if image_exists(rt, "$name@$POOL_SNAP", false)? { call(rt, "backend_image_rm", ["$name@$POOL_SNAP"])? }
+		capture_vm(rt, name, "$name@$POOL_SNAP")?
+		done(rt, action)?
+		boxery.log("$name: captured its clean image $name@$POOL_SNAP again (the next leases start patched)")
+	}
+	let kernel = if rec is .Some(b) && b.kernel is .Some(k) { ": kernel $k" } else { "" }
+	boxery.log("$name patched in ${since(t0)}s${if restarted { " (restarted)" } else { "" }}$kernel")
+	let snaps: Vec<str> = []
+	for i in list_images(rt, false)? { if i.image.starts_with("$name@") && i.image != "$name@$POOL_SNAP" { snaps.push(i.image[name.len + 1..i.image.len].clone()) } }
+	if snaps.len() > 0 { boxery.log("$name's snapshots were not patched (${std.text.join(snaps, ", ")}): a VM made or reverted from one has its old software until you patch it") }
+}
+/// patch --all: every running VM, one supervised operation at a time; stopped VMs and pool VMs with a lease are
+/// skipped (or waited for, --wait).
+pub fn patch_all(rt: Rt, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let o = parse_patch(args)?
+	if !o.all { fail usage("patch") }
+	let vms = list_vms(rt, false)?
+	let (patched, skipped, failed): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+	for name in unique([v.name.clone() for v in vms]) {
+		let state = (find_vm(vms, name) ?? continue).state
+		if state != "running" && state != "idle" { skipped.push("$name (${if state.len > 0 { state } else { "not running" }})"); continue }
+		if o.wait > 0 { wait_for_lease(rt, name, o.wait)? }
+		if (try pool_row(rt, name)) is .Ok(.Some(r)) && r.state != "FREE" { skipped.push("$name (${std.text.ascii_lower_str(r.state)})"); continue }
+		boxery.log("patching $name")
+		if supervise(rt, [name.clone()], "patch", ["__dispatch", "patch", name.clone()])? == 0 { patched.push(name.clone()) } else { failed.push(name.clone()) }
+	}
+	let tail = "${if skipped.len() > 0 { "; skipped: ${std.text.join(skipped, ", ")}" } else { "" }}${if failed.len() > 0 { "; failed: ${std.text.join(failed, ", ")}" } else { "" }}"
+	boxery.log("patched: ${if patched.len() > 0 { std.text.join(patched, ", ") } else { "-" }}$tail")
+	if failed.len() > 0 { fail boxery.Fail { msg: "patch failed", code: 1, reported: true } }
+}

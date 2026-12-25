@@ -1,0 +1,62 @@
+/// Process and boot identity: what tells an operation's owner from a later process with its pid.
+namespace boxery.host
+
+/// PID's start identity, or None once it is gone (a zombie runs nothing either). Fails when it can't tell.
+pub fn identity(pid: i64) -> Option<str> needs { boxery.Sys } fails { boxery.Fail } {
+	if std.os.linux() {
+		let stat: Vec<u8> = try { std.sys.Fs.read("/proc/$pid/stat")? } catch {
+			std.sys.IoError { kind: .NotFound, .. } => return .None,
+			std.sys.IoError { kind: .Other { code }, path } => {
+				if code == 3 { return .None } // ESRCH: gone between open and read
+				fail boxery.err("cannot inspect process $pid ($path)")
+			},
+			std.sys.IoError { path, .. } => fail boxery.err("cannot inspect process $pid ($path)"),
+		}
+		let text = boxery.utf8(stat)
+		let close = text.rfind(")") ?? fail boxery.err("malformed process start time")
+		let fields = std.text.split_whitespace(text[close + 1..text.len])
+		if fields.len() < 20 || !boxery.is_digits(fields[19]) { fail boxery.err("malformed process start time") }
+		if fields[0] == "Z" || fields[0] == "X" { return .None }
+		return .Some("linux:${fields[19]}")
+	}
+	let r = ps(["-p", "$pid", "-o", "stat=", "-o", "lstart="])?
+	let s = boxery.utf8(r.stdout).trim()
+	if r.code > 1 || (r.code == 1 && boxery.utf8(r.stderr).trim().len > 0) { fail boxery.err("cannot inspect process $pid") }
+	if r.code != 0 || s.len == 0 || s.starts_with("Z") { return .None }
+	let words = std.text.split_whitespace(s)
+	let at = s.find(words[0]) ?? 0
+	.Some(s[at + words[0].len..s.len].clone().trim())
+}
+/// ps in a fixed locale and time zone, so its dates compare.
+priv fn ps(args: Vec<str>) -> boxery.proc.Done needs { boxery.Sys } fails { boxery.Fail } {
+	let env = boxery.env_vars()
+	env.insert("LC_ALL", "C")
+	env.insert("TZ", "UTC")
+	let argv: Vec<str> = ["ps"]
+	argv.append_cloned(args)
+	boxery.proc.run(.{ argv, env: boxery.env_list(env), stderr: .Capture }) ?? fail boxery.err("cannot run ps")
+}
+
+/// The machine's boot identity: the kernel's boot_id, or launchd's start time on macOS.
+pub fn machine_boot_id() -> str needs { boxery.Sys } fails { boxery.Fail } {
+	if boxery.fs.read_opt("/proc/sys/kernel/random/boot_id")? is .Some(id) { return id.trim() }
+	identity(1)? ?? fail boxery.err("cannot determine host boot identity")
+}
+/// Lease fencing: a lease taken before a reboot is void. Tests fake reboots with BOXERY_BOOT_ID.
+pub fn boot_id() -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let faked = boxery.env("BOXERY_BOOT_ID")
+	if faked.len > 0 { faked } else { machine_boot_id()? }
+}
+/// Unix seconds (tests set BOXERY_NOW).
+pub fn now() -> i64 needs { boxery.Sys } { std.text.parse_i64(boxery.env("BOXERY_NOW")) ?? boxery.now_s() }
+
+/// Whether any process of group PGID still runs (zombies don't).
+pub fn group_runs(pgid: i64) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	let r = ps(["-eo", "pgid=,stat="])?
+	if r.code != 0 { fail boxery.err("cannot inspect abandoned worker process group") }
+	for line in std.text.split(boxery.utf8(r.stdout), "\n") {
+		let f = std.text.split_whitespace(line)
+		if f.len() > 1 && f[0] == "$pgid" && !f[1].starts_with("Z") { return true }
+	}
+	false
+}
