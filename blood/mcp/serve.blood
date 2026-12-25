@@ -404,7 +404,7 @@ priv fn start_call(mut sv: Server, k: u64, params: std.json.Value, id: std.json.
 	// The host the call works on, for what it changes in the session: `host`, else the session's.
 	let host = (s.host.clone(), s.dir.clone())
 	if args.get_view("host") is .Some(h) && h.as_str() is .Some(other) && (try boxery.core.resolve_host(other)) is .Ok(r) { host = (r.name.clone(), r.dir.clone()) }
-	let c = Call { work: .Tool, session: sv.sessions[k].id.clone(), conn, slot, id: id.clone(), tool: name, token, notify, host: host.0, dir: host.1, registry: name == "vm_manage" && boxery.js.str_of(args, "action").starts_with("host_") }
+	let c = Call { work: .Tool, session: sv.sessions[k].id.clone(), conn, slot, id: id.clone(), tool: name.clone(), token, notify, host: host.0, dir: host.1, registry: name == "vm_manage" && boxery.js.str_of(args, "action").starts_with("host_") }
 	if !launch(mut sv, move c, req) { fail boxery.err_code("cannot start ${boxery.env("BOXERY_SELF")}", -32603) }
 }
 
