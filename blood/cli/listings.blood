@@ -183,55 +183,29 @@ priv fn name_lines(notes: str, name: str) -> str {
 	std.text.join([if l.starts_with("==> ") { "==> $name: ${l[4..l.len]}" } else { "$name: $l" } for l in std.text.split(notes, "\n")], "\n")
 }
 
-priv fn number_at(v: std.json.Value, key: str) -> Option<f64> { let n = boxery.js.at(v, key); if n is .Number(_) { n.as_f64() } else { .None } }
-priv fn or_dash_at(v: std.json.Value, key: str) -> str { let n = boxery.js.at(v, key); if n is .Null { "-" } else { n.as_str() ?? "-" } }
-/// "45m", "3h", "2d" for S seconds; minutes rounded up with UP.
-priv fn short_time(s: f64, up: bool) -> str {
-	if s < 3600.0 { let m = (s / 60.0).floor(); "${(if up && m * 60.0 < s { m + 1.0 } else { m }).to_i64()}m" }
-	else if s < 172800.0 { "${(s / 3600.0).floor().to_i64()}h" } else { "${(s / 86400.0).floor().to_i64()}d" }
-}
-/// How long ago an epoch-seconds time was; "-" for none.
-pub fn ago(at: Option<f64>, now: f64) -> str {
-	let .Some(t) = at else { return "-" }
-	if now - t < 60.0 { "just now" } else { "${short_time(now - t, false)} ago" }
-}
-/// What ls says about a VM's auto-delete, "" for a VM that is kept.
-pub fn auto_delete_text(v: std.json.Value, now: f64) -> str {
-	if v is .Null { return "" }
-	let .Some(t) = number_at(v, "deletes_at") else { return "auto-delete after ${boxery.js.at(v, "days").encode()}d stopped" }
-	if t <= now { "auto-delete due" } else { "auto-delete in ${short_time(t - now, true)}" }
-}
 /// A VM's row.
 priv fn cells(v: std.json.Value, via: str, now: f64) -> Vec<str> {
-	// A running VM whose tunnel isn't up (exe.dev, boat.dev) shows why instead of an address.
-	let tunnel = boxery.js.str_of(v, "tunnel")
-	let ssh = if boxery.js.str_of(v, "state") == "running" && !(boxery.js.at(v, "tunnel") is .Null) && tunnel != "up" { "tunnel $tunnel" } else { or_dash_at(v, "ssh_addr") }
-	// USED/SIZE in GiB ("0.5/40GiB"), or only the size when the backend can't tell what's used.
-	let size = boxery.js.at(v, "disk_size")
-	let used = number_at(v, "disk_used")
-	let disk = if size is .Null && used is .None { "-" } else { "${if used is .Some(u) { let t = (u * 10.0 + 0.5).floor().to_i64(); "${t / 10}.${t % 10}/" } else { "" }}${if size is .Null { "?" } else { size.encode() }}GiB" }
 	let parts: Vec<str> = []
 	let l = boxery.js.at(v, "lease")
 	if !(l is .Null) {
 		let holder = boxery.js.str_of(l, "holder")
-		let left = if number_at(l, "expires_at") is .Some(t) && t > 0.0 { if t <= now { ", expired" } else { ", ${short_time(t - now, true)} left" } } else { "" }
+		let left = if boxery.core.number_at(l, "expires_at") is .Some(t) && t > 0.0 { if t <= now { ", expired" } else { ", ${boxery.core.short_time(t - now, true)} left" } } else { "" }
 		parts.push(if boxery.js.str_of(l, "state") != "leased" { "pool ${boxery.js.str_of(l, "state")}" } else { "leased${if holder.len > 0 { " by $holder" } else { "" }}$left" })
 	}
-	let auto = auto_delete_text(boxery.js.at(v, "auto_delete"), now)
+	let auto = boxery.core.auto_delete_text(boxery.js.at(v, "auto_delete"), now)
 	if auto.len > 0 { parts.push(auto) }
 	let guest = boxery.js.at(v, "guest")
 	if boxery.js.str_of(guest, "status") == "outdated" { let why = std.text.join(boxery.js.str_list(boxery.js.at(guest, "reasons")), ", "); parts.push("outdated guest${if why.len > 0 { " ($why)" } else { "" }}") }
 	let grants = std.text.join([boxery.core.grant_label(boxery.core.grant_of(g)) for g in boxery.js.items(boxery.js.at(v, "grants"))], ",")
 	if grants.len > 0 { parts.push("grants $grants") }
 	if via.len > 0 { parts.push(via.clone()) }
-	[boxery.js.str_of(v, "name"), or_dash_at(v, "state"), ssh, disk, or_dash_at(v, "shape"), if boxery.js.at(v, "desktop") is .Bool { value: false } { "headless" } else { "desktop" },
-		ago(number_at(v, "last_connected_at"), now), or_dash_at(v, "created_by"), if parts.len() > 0 { std.text.join(parts, "; ") } else { "-" }]
+	[boxery.js.str_of(v, "name"), boxery.core.or_dash_at(v, "state"), boxery.core.address_text(v), boxery.core.disk_text(v), boxery.core.or_dash_at(v, "shape"), if boxery.js.at(v, "desktop") is .Bool { value: false } { "headless" } else { "desktop" },
+		boxery.core.ago(boxery.core.number_at(v, "last_connected_at"), now), boxery.core.or_dash_at(v, "created_by"), if parts.len() > 0 { std.text.join(parts, "; ") } else { "-" }]
 }
 
 // ---------------------------------------------------------------- versions
 
 priv fn release_line(r: boxery.core.Release) -> str { "${r.version}${if r.describe.len > 0 { " (${r.describe})" } else { "" }}" }
-priv fn opt(s: str) -> std.json.Value { if s.len > 0 { boxery.js.s(s) } else { boxery.js.null() } }
 
 /// version [--json]; C is none before setup.
 pub fn version_command(c: Option<boxery.core.Ctx>, args: Vec<str>, route: Route) needs { boxery.Sys } fails { boxery.Fail } {
@@ -239,8 +213,7 @@ pub fn version_command(c: Option<boxery.core.Ctx>, args: Vec<str>, route: Route)
 	if args.len() > 0 && !json { fail usage_of(route, "version", "", "") }
 	let v = boxery.core.versions(c)
 	if json {
-		let h = if v.host is .Some(t) { boxery.js.obj([("name", boxery.js.s(t.0)), ("version", boxery.js.s(t.1.version)), ("describe", opt(t.1.describe)), ("install", boxery.js.s(t.2))]) } else { boxery.js.null() }
-		say(boxery.js.obj([("controller", boxery.js.obj([("version", boxery.js.s(v.controller.version)), ("describe", opt(v.controller.describe))])), ("host", h), ("behind", boxery.js.b(v.note.len > 0))]).encode())
+		say(boxery.core.versions_json(v).encode())
 		return
 	}
 	say("controller  ${release_line(v.controller)}")

@@ -1,0 +1,227 @@
+/// The tools that work in a VM (vm_bash, vm_read, vm_write, vm_edit, vm_jobs) for front-ends without engines of
+/// their own. Arguments come as the client sent them, so each is checked here.
+namespace boxery.core
+
+pub const MAX_BYTES: u64 = 51200
+pub const MAX_LINES: i64 = 2000
+
+/// A word for a remote shell.
+priv fn q(s: str) -> str { boxery.shell_quote(s) }
+priv fn aborted(c: Ctx) -> bool needs { boxery.Sys } { c.watch_fd >= 0 && cancelled(c.watch_fd) }
+
+/// Keep the first LINES lines and MAX_BYTES bytes (file reads). → the text, whether it was cut, lines kept.
+pub fn trunc_head(text: str) -> (str, bool, u64) {
+	let (at, lines): (u64, u64) = (0, 0)
+	loop {
+		if lines >= MAX_LINES.to_u64() { return (if at > 0 { text[0..at - 1].clone() } else { "" }, true, lines) }
+		let end = text.find_from("\n", at) ?? text.len
+		if end + 1 > MAX_BYTES { return (if at > 0 { text[0..at - 1].clone() } else { "" }, true, lines) }
+		lines = lines + 1
+		if end == text.len { return (text.clone(), false, lines) }
+		at = end + 1
+		continue
+	}
+}
+/// Keep the last lines and bytes (command output).
+pub fn trunc_tail(text: str) -> (str, bool) {
+	let from = text.len + 1 // where the kept part starts, plus one
+	let lines: i64 = 0
+	loop {
+		let end = from - 1 // of the next line up
+		let start = end
+		while start > 0 && text.byte(start - 1) != 10 { start = start - 1 }
+		if lines >= MAX_LINES || text.len - start + 1 > MAX_BYTES { return (if from <= text.len { text[from..text.len].clone() } else { "" }, true) }
+		lines = lines + 1
+		if start == 0 { return (text.clone(), false) }
+		from = start
+		continue
+	}
+}
+
+/// vm_bash: COMMAND in its own process group in the VM, so a timeout or cancellation stops what it started too.
+/// Its stdin is /dev/null (tools like rg would otherwise read the ssh pipe).
+pub fn bash_tool(c: Ctx, vm: str, args: std.json.Value, progress_fd: i32) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let t = boxery.js.at(args, "timeout")
+	let shown = if t is .Null { "120" } else { t.encode() }
+	let seconds = t.as_f64() ?? 120.0
+	// setsid makes the inner shell a new session and group leader; it records its PID (= PGID) before running the
+	// command, so cleanup can kill exactly that group.
+	let pidf = "/tmp/boxery-run-${boxery.random_hex(6)?}.pgid"
+	let inner = "echo $$$$ > $pidf; exec bash -lc ${q(boxery.js.str_of(args, "command"))}"
+	let script = "cd ${q(PROJECT)} 2>/dev/null || cd ${q(PROJECT)} 2>/dev/null || cd ~; setsid -w bash -c ${q(inner)} </dev/null; rc=$$?; rm -f $pidf; exit $$rc"
+	let r = try ssh_run(c, vm, script, .{ timeout_ms: if seconds > 0.0 { (seconds * 1000.0).to_u64() } else { 0 }, tail: 4 * MAX_BYTES, progress_fd })
+	let stop = aborted(c) || (r is .Ok(d) && d.timed_out)
+	if stop {
+		// (Not waited for: it gives the group two seconds between TERM and KILL.)
+		let kill = "g=$$(cat $pidf 2>/dev/null); [ -n \"$$g\" ] && { kill -TERM -- -\"$$g\"; sleep 2; kill -KILL -- -\"$$g\"; rm -f $pidf; } 2>/dev/null; true"
+		let _ = try boxery.proc.start(.{ argv: ["ssh", "-F", c.host.ssh_conf.clone(), "-o", "BatchMode=yes", "$vm.boxery", "bash -c ${q(kill)}"], env: boxery.env_list(c.config.env), stdout: .Null, stderr: .Null, detached: true })
+	}
+	if aborted(c) { fail boxery.err("aborted") }
+	let d = r?
+	let (text, cut) = trunc_tail(boxery.utf8(d.stdout))
+	if d.timed_out { return Answer { text: "$text\n\n[command timed out after ${shown}s and was killed]", is_error: true } }
+	Answer { text: "${if cut { "[output truncated to the last $MAX_LINES lines / ${MAX_BYTES / 1024}KB]\n" } else { "" }}${if text.len > 0 { text } else { "(no output)" }}\n[exit ${d.code}]", is_error: d.code != 0 }
+}
+
+pub fn read_tool(c: Ctx, vm: str, args: std.json.Value) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let p = vm_path(boxery.js.str_of(args, "path"))
+	let mime = boxery.utf8(ssh_ok(c, vm, "test -r ${q(p)} || { printf 'cannot read %s\\n' ${q(p)} >&2; exit 1; }; file --mime-type -b -- ${q(p)}", .{})?).trim()
+	if mime == "image/jpeg" || mime == "image/png" || mime == "image/gif" || mime == "image/webp" {
+		// Downscaled in the VM (ImageMagick) so it fits model limits.
+		let data = ssh_ok(c, vm, "convert ${q(p)} -resize '1568x1568>' png:-", .{})?
+		return Answer { text: "$p ($mime, shown as PNG)", image: boxery.b64(data.view_of()) }
+	}
+	let all = boxery.utf8(ssh_ok(c, vm, "[ -f ${q(p)} ] || { printf 'not a regular file: %s\\n' ${q(p)} >&2; exit 1; }; cat -- ${q(p)}", .{ max_bytes: 16777216, timeout_ms: 60000 })?)
+	let lines = std.text.split(all, "\n")
+	let total = lines.len()
+	let start = whole(args, "offset", 1)
+	if start < 1 { start = 1 }
+	let limit = whole(args, "limit", 0)
+	let first = (start - 1).to_u64()
+	let end = if limit > 0 && first + limit.to_u64() < total { first + limit.to_u64() } else { total }
+	let slice = std.text.join([lines[i].clone() for i in (if first < end { first } else { end })..end], "\n")
+	let (text, cut, shown) = trunc_head(slice)
+	let last = start - 1 + shown.to_i64()
+	if cut || (limit > 0 && last < total.to_i64()) { text.push("\n\n[showing lines $start-$last of $total; use offset=${last + 1} to continue]") }
+	Answer { text }
+}
+/// ARGS[KEY] rounded down, OTHER when it isn't a number.
+priv fn whole(args: std.json.Value, key: str, other: i64) -> i64 { if number_at(args, key) is .Some(f) { f.floor().to_i64() } else { other } }
+
+pub fn write_tool(c: Ctx, vm: str, args: std.json.Value) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let p = vm_path(boxery.js.str_of(args, "path"))
+	let content = boxery.js.str_of(args, "content")
+	let bytes: Vec<u8> = []
+	bytes.push_bytes(content)
+	let _ = ssh_ok(c, vm, "f=${q(p)}; mkdir -p \"$$(dirname \"$$f\")\" && cat > \"$$f\"", .{ input: .Some(bytes) })?
+	Answer { text: "wrote ${content.len} bytes to $p" }
+}
+
+/// vm_edit: core/atomic-edit.mjs runs in the VM, under a lock there, with APPLY (the JavaScript that replaces text).
+pub fn edit_tool(c: Ctx, vm: str, args: std.json.Value, apply: str) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	if aborted(c) { fail boxery.err("edit cancelled") }
+	let p = vm_path(boxery.js.str_of(args, "path"))
+	let edits = boxery.js.items(boxery.js.at(args, "edits"))
+	if edits.len() == 0 && !(boxery.js.at(args, "oldText") is .Null) { edits.push(boxery.js.obj([("oldText", boxery.js.at(args, "oldText")), ("newText", boxery.js.at(args, "newText"))])) }
+	if edits.len() == 0 { fail boxery.err("provide edits: [{oldText, newText}]") }
+	let n = edits.len()
+	let input = boxery.js.obj([("path", boxery.js.s(p)), ("edits", boxery.js.list(edits))]).encode()
+	if input.len > 50331648 { fail boxery.err("edit request too large") }
+	let program = "${boxery.fs.read("${root()}/core/atomic-edit.mjs")?}\nawait main($apply);"
+	let script = "set -e; umask 077
+ d=\"$$HOME/.boxery-edit\"
+ [ ! -L \"$$d\" ]; mkdir -m 700 -p \"$$d\"
+ [ -d \"$$d\" ] && [ -O \"$$d\" ] && [ \"$$(stat -c %a \"$$d\")\" = 700 ] || { echo 'unsafe edit lock directory' >&2; exit 1; }
+ l=\"$$d/edit.lock\"
+ [ ! -L \"$$l\" ] && { [ ! -e \"$$l\" ] || [ -f \"$$l\" ]; } || { echo 'unsafe edit lock file' >&2; exit 1; }
+ exec flock -w 60 \"$$l\" node --input-type=module -e ${q(program)}"
+	let bytes: Vec<u8> = []
+	bytes.push_bytes(input)
+	let done = try {
+		let d = ssh_run(c, vm, script, .{ input: .Some(bytes), timeout_ms: 120000, max_bytes: 65536 })?
+		if aborted(c) { fail boxery.err("edit cancelled") }
+		let said = boxery.utf8(d.stderr).trim()
+		if d.code != 0 { fail boxery.err(if said.len > 0 { said } else { "edit interrupted (exit ${d.code})" }) }
+		let ack = boxery.js.parse(boxery.utf8(d.stdout)) ?? boxery.js.null()
+		if !boxery.js.is_true(ack, "committed") { fail boxery.err("invalid edit acknowledgement") }
+	}
+	if done is .Err(e) { fail boxery.err("${e.msg}; commit outcome may be unknown; reread before retrying") }
+	Answer { text: "edited $p: $n replacement(s)" }
+}
+
+// ---------------------------------------------------------------- background jobs (vm_jobs; same helper as `boxery run --bg`)
+
+/// Run the helper in VM: core/boxery-jobs.ts, piped over ssh on each call. ARGS are validated or base64.
+priv fn jobs_helper(c: Ctx, vm: str, args: Vec<str>, timeout_ms: u64, max_bytes: u64) -> boxery.proc.Done needs { boxery.Sys } fails { boxery.Fail } {
+	let source: Vec<u8> = []
+	source.push_bytes(boxery.fs.read("${root()}/core/boxery-jobs.ts")?)
+	let r = try ssh_run(c, vm, "$JOBS_NODE ${std.text.join(args, " ")}", .{ input: .Some(source), timeout_ms, max_bytes })
+	if aborted(c) { fail boxery.err("aborted (the job itself was not stopped)") }
+	let d = r?
+	if d.code == 0 && !d.timed_out { return d }
+	let said = boxery.utf8(d.stderr).trim()
+	if said.starts_with("boxery jobs: ") { said = said[13..said.len].clone() }
+	fail boxery.err(if said.len > 0 { said } else if d.timed_out { "timed out waiting for the VM" } else { "job operation failed (exit ${d.code})" })
+}
+priv fn jobs_json(c: Ctx, vm: str, args: Vec<str>, timeout_ms: u64) -> std.json.Value needs { boxery.Sys } fails { boxery.Fail } {
+	let text = boxery.utf8(jobs_helper(c, vm, args, timeout_ms, 67108864)?.stdout).trim() // (wait's heartbeat newlines are whitespace)
+	if text.len == 0 { fail boxery.err("job operation failed (exit 0)") }
+	boxery.js.parse(text)?
+}
+/// ARGS[KEY] as a whole number from MIN to MAX, OTHER when absent.
+priv fn bounded(args: std.json.Value, key: str, other: i64, min: i64, max: i64) -> i64 fails { boxery.Fail } {
+	let v = boxery.js.at(args, key)
+	if v is .Null { return other }
+	let n = if v is .Number(_) { v.as_i64() ?? min - 1 } else { min - 1 }
+	if n < min || n > max { fail boxery.err("$key must be an integer from $min to $max") }
+	n
+}
+/// A job record without what only the helper uses.
+priv fn record(j: std.json.Value, without: str) -> std.json.Value {
+	boxery.js.obj([(k.clone(), v.clone()) for (k, v) in boxery.host.entries(j) if k != "argv" && k != "log" && k != without])
+}
+/// The end of BYTES as text: no partial character first, MAX_BYTES at most once decoded.
+priv fn bounded_text(bytes: Vec<u8>) -> (str, bool) {
+	let from: u64 = 0
+	while from < bytes.len() && bytes[from] >= 128 && bytes[from] < 192 { from = from + 1 }
+	let text = std.text.from_utf8_lossy(bytes.view_of()[from..bytes.len()])
+	if text.len <= MAX_BYTES { return (text, false) }
+	let cut = text.len - MAX_BYTES
+	while cut < text.len && text.byte(cut) >= 128 && text.byte(cut) < 192 { cut = cut + 1 }
+	(text[cut..text.len].clone(), true)
+}
+
+/// vm_jobs: background jobs in tmux in the VM. Cancelling or timing out a call stops observing, never the job.
+pub fn jobs_tool(c: Ctx, vm: str, args: std.json.Value) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let action = boxery.js.str_of(args, "action")
+	let id = boxery.js.str_of(args, "job")
+	if (action == "logs" || action == "wait" || action == "kill") && !is_job(id) { fail boxery.err("invalid job ID (see vm_jobs {action:\"list\"})") }
+	match action {
+		"start" => {
+			let (command, cwd) = (boxery.js.str_of(args, "command"), boxery.js.at(args, "cwd"))
+			if command.trim().len == 0 || command.contains("\u{0}") { fail boxery.err("start requires a command") }
+			if !(cwd is .Null) && (!(cwd is .Str { .. }) || (cwd.as_str() ?? "").contains("\u{0}")) { fail boxery.err("invalid cwd") }
+			let dir = cwd.as_str() ?? ""
+			// A shell line, like vm_bash. The job's runner is already a login shell (profile, PATH, grants).
+			let runner = boxery.b64(boxery.fs.read("${root()}/core/boxery-job-runner.sh")?)
+			let j = jobs_json(c, vm, ["start", boxery.b64("bash\u{0}-c\u{0}$command\u{0}"), if dir.len > 0 { boxery.b64(dir) } else { "-" }, runner], 120000)?
+			let started = boxery.js.obj([(k.clone(), boxery.js.at(j, k)) for k in ["id", "state", "cwd"]])
+			Answer { text: started.encode(), structured: started }
+		},
+		"list" => {
+			let jobs = boxery.js.list([record(j, "") for j in boxery.js.items(jobs_json(c, vm, ["list"], 120000)?)])
+			Answer { text: jobs.encode(), structured: boxery.js.obj([("jobs", jobs.clone())]) }
+		},
+		"logs" => {
+			let n = bounded(args, "lines", 200, 0, MAX_LINES)?
+			// The VM clips raw bytes before selecting lines or stripping ANSI: a huge log moves ≤ 50KB.
+			let w: Vec<str> = ["logs", id, "--lines", "$n", "--bytes", "$MAX_BYTES"]
+			if boxery.js.is_true(args, "stripAnsi") { w.push("--strip-ansi") }
+			let d = jobs_helper(c, vm, w, 120000, 2 * MAX_BYTES)?
+			let (text, cut) = bounded_text(d.stdout)
+			let clipped = cut || boxery.utf8(d.stderr).contains("output byte-truncated")
+			Answer { text: "${if clipped { "[output truncated]\n" } else { "" }}${if text.len > 0 { text.clone() } else { "(no output)" }}", structured: boxery.js.obj([("log", boxery.js.s(text)), ("truncated", boxery.js.b(clipped))]) }
+		},
+		"wait" => {
+			// MCP clients time tool calls out after a few minutes; past that, poll with repeated waits.
+			let secs = bounded(args, "timeout", 60, 0, 600)?
+			let n = bounded(args, "lines", 20, 0, MAX_LINES)?
+			let j = jobs_json(c, vm, ["wait", id, "--timeout", "$secs", "--output", "$n", "--exit0"], (secs + 60).to_u64() * 1000)?
+			let rec = record(j, "output")
+			let said = boxery.js.at(j, "output")
+			let bytes: Vec<u8> = []
+			bytes.push_bytes(said.as_str() ?? "")
+			let (out, _) = bounded_text(bytes)
+			let all = rec.clone()
+			if !(said is .Null) { boxery.js.set(mut all, "output", boxery.js.s(out)) }
+			let state = boxery.js.str_of(j, "state")
+			Answer { text: "${rec.encode()}${if out.len > 0 { "\n--- last $n lines ---\n$out" } else { "" }}", structured: all, is_error: state == "lost" || (state == "exited" && (boxery.js.int_of(j, "exit_code") ?? -1) != 0) }
+		},
+		"kill" => {
+			let g = bounded(args, "grace", 5, 0, 60)?
+			let j = record(jobs_json(c, vm, ["kill", id, "--grace", "$g"], 120000)?, "")
+			Answer { text: j.encode(), structured: j, is_error: boxery.js.str_of(j, "state") == "running" }
+		},
+		_ => { fail boxery.err("unknown jobs action: $action (start | list | logs | wait | kill)") },
+	}
+}

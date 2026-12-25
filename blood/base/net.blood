@@ -65,3 +65,34 @@ pub fn port_free(port: u16) -> bool needs { boxery.Sys } {
 	defer boxery.proc.close_raw(fd)
 	(try std.os.Libc.bind(fd, loopback(port), 16u32)) is .Ok(_) && (try std.os.Libc.listen(fd, 1)) is .Ok(_)
 }
+
+/// Bytes waiting to go somewhere.
+pub struct Queue { data: Vec<u8> = Vec.new(), at: u64 = 0 }
+pub fn size(q: Queue) -> u64 { q.data.len() - q.at }
+pub fn put(mut q: Queue, bytes: [u8]) { q.data.push_bytes(bytes) }
+pub fn skip(mut q: Queue, n: u64) {
+	q.at = q.at + n
+	if q.at == q.data.len() { q.data.clear(); q.at = 0 }
+	else if q.at > 262144 { let rest: Vec<u8> = []; rest.push_bytes(q.data.view_of()[q.at..q.data.len()]); q.data = rest; q.at = 0 }
+}
+/// Write what a queue holds; false when the other end is gone.
+pub fn flush(fd: i32, mut q: Queue) -> bool needs { boxery.Sys } {
+	while size(q) > 0 {
+		match try std.os.Libc.write(fd, q.data.view_of()[q.at..q.data.len()]) {
+			.Ok(n) => skip(mut q, n.to_u64()),
+			.Err(e) => { if e.code == 4 { continue }; return e.code == std.os.EAGAIN },
+		}
+	}
+	true
+}
+/// Where the blank line after a head starts (BYTES.len when it isn't in yet).
+pub fn head_end(bytes: [u8]) -> u64 {
+	let i: u64 = 0
+	loop {
+		i = std.bytes.find_byte(bytes, i, bytes.len, 13)
+		if i + 3 >= bytes.len { return bytes.len }
+		if bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 { return i }
+		i = i + 1
+		continue
+	}
+}

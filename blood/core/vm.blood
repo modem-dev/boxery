@@ -28,6 +28,9 @@ pub struct Ssh {
 	detached: bool = false,
 	/// Not stopped by the context's cancellation.
 	keep: bool = false,
+	/// stdout and stderr as one stream, of which only about the last this many bytes are kept; 0 for neither.
+	tail: u64 = 0,
+	progress_fd: i32 = -1,
 }
 pub fn need_set_up(c: Ctx) needs { boxery.Sys } fails { boxery.Fail } {
 	if !boxery.fs.exists(c.host.ssh_conf) { fail boxery.err("boxery not set up (${c.host.ssh_conf} missing); run: boxery setup user@host") }
@@ -42,7 +45,7 @@ pub fn ssh_run(c: Ctx, vm: str, script: str, how: Ssh) -> boxery.proc.Done needs
 	argv.push("$vm.boxery")
 	argv.push("bash -c ${boxery.shell_quote(script)}")
 	let d = boxery.proc.run(.{ argv, env: boxery.env_list(c.config.env), stdin: if how.input is .Some(b) { boxery.proc.In.Bytes { bytes: b.clone() } } else { boxery.proc.In.Null },
-		stderr: .Capture, timeout_ms: how.timeout_ms, max_output: how.max_bytes, detached: how.detached, watch_fd: if how.keep { -1 } else { c.watch_fd }, linger_ms: 1000 }) ?? fail boxery.err("cannot run ssh")
+		stderr: if how.tail > 0 { boxery.proc.Out.Merge } else { boxery.proc.Out.Capture }, timeout_ms: how.timeout_ms, max_output: if how.tail > 0 { 0 } else { how.max_bytes }, tail: how.tail, progress_fd: how.progress_fd, detached: how.detached, watch_fd: if how.keep { -1 } else { c.watch_fd }, linger_ms: 1000 }) ?? fail boxery.err("cannot run ssh")
 	if d.too_much { fail boxery.err("output exceeded ${how.max_bytes / 1048576} MiB; refusing to buffer more") }
 	if d.code != 255 || d.signal != 0 || d.stopped || d.timed_out { return d }
 	if vm_problem(c, vm)? is .Some(p) { fail boxery.err(p.message) }

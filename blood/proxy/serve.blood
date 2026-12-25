@@ -15,15 +15,6 @@
 /// response's headers to fd 4 and its body to stdout.
 namespace boxery.proxy
 
-/// Bytes waiting to go somewhere.
-priv struct Queue { data: Vec<u8> = Vec.new(), at: u64 = 0 }
-priv fn size(q: Queue) -> u64 { q.data.len() - q.at }
-priv fn put(mut q: Queue, bytes: [u8]) { q.data.push_bytes(bytes) }
-priv fn skip(mut q: Queue, n: u64) {
-	q.at = q.at + n
-	if q.at == q.data.len() { q.data.clear(); q.at = 0 }
-	else if q.at > 262144 { let rest: Vec<u8> = []; rest.push_bytes(q.data.view_of()[q.at..q.data.len()]); q.data = rest; q.at = 0 }
-}
 /// Hold no more than this in either direction; past it, stop reading the side that is ahead.
 priv const HIGH: u64 = 262144
 priv const MAX_HEAD: u64 = 65536
@@ -33,10 +24,10 @@ priv const IDLE_MS: u64 = 65000
 /// reading: a request's head; busy: curl is on it; replied: the answer is queued, the rest of the body is skipped.
 @derive(Copy, Eq) priv enum State { Reading, Busy, Replied, Closed }
 priv struct Conn {
-	fd: i32, state: State = State.Reading, input: Queue = Queue {}, output: Queue = Queue {}, eof: bool = false, deadline: u64 = 0,
+	fd: i32, state: State = State.Reading, input: boxery.net.Queue = boxery.net.Queue {}, output: boxery.net.Queue = boxery.net.Queue {}, eof: bool = false, deadline: u64 = 0,
 	keep: bool = true, minor: i64 = 1, body: Body = Body {}, max_body: u64 = 0,
 	pid: i32 = -1, to: i32 = -1, from: i32 = -1, heads: i32 = -1, errors: i32 = -1,
-	send: Queue = Queue {}, head: str = "", answered: bool = false, chunked: bool = false, bare: bool = false,
+	send: boxery.net.Queue = boxery.net.Queue {}, head: str = "", answered: bool = false, chunked: bool = false, bare: bool = false,
 	vm: str = "", tag: str = "", what: str = "", started: u64 = 0, status: str = "",
 	/// An edge request's lease, token as sent, host, path and Host header, for rewriting redirects.
 	lease: str = "", token: str = "", host: str = "", path: str = "", authority: str = "",
@@ -50,7 +41,7 @@ priv fn edge_only(k: str) -> bool { match k { "authorization" | "proxy-authoriza
 
 /// Queue a whole answer; the connection then skips what is left of the request's body.
 priv fn answer(mut c: Conn, status: str, more: str, text: str) {
-	put(mut c.output, "HTTP/1.1 $status\r\n${more}content-length: ${text.len}\r\nconnection: ${if c.keep { "keep-alive" } else { "close" }}\r\n\r\n${if c.bare { "" } else { text }}")
+	boxery.net.put(mut c.output, "HTTP/1.1 $status\r\n${more}content-length: ${text.len}\r\nconnection: ${if c.keep { "keep-alive" } else { "close" }}\r\n\r\n${if c.bare { "" } else { text }}")
 	c.answered = true
 	c.state = .Replied
 	c.deadline = boxery.mono_ms() + (if c.keep { 30000 } else { 2000 }) // how long a body nobody wants may take
@@ -65,7 +56,7 @@ priv fn hang_up(mut c: Conn) needs { boxery.Sys } {
 priv fn release(mut c: Conn) needs { boxery.Sys } {
 	for fd in [c.to, c.from, c.heads, c.errors] { boxery.proc.close_raw(fd) }
 	c.pid = -1; c.to = -1; c.from = -1; c.heads = -1; c.errors = -1
-	c.send = Queue {}
+	c.send = boxery.net.Queue {}
 }
 priv fn close(mut c: Conn) needs { boxery.Sys } { hang_up(mut c); boxery.proc.close_raw(c.fd); c.state = .Closed }
 priv fn took(c: Conn) -> str { "${boxery.mono_ms() - c.started}ms" }
@@ -152,7 +143,7 @@ priv fn admit(s: Settings, mut c: Conn, who: Who, max_body: u64, busy: [str]) ->
 	true
 }
 /// A client that asked first may send its body now.
-priv fn welcome(mut c: Conn, h: Head) { if !c.body.done && std.text.ascii_lower_str(header(h.headers, "expect")) == "100-continue" { put(mut c.output, "HTTP/1.1 100 Continue\r\n\r\n") } }
+priv fn welcome(mut c: Conn, h: Head) { if !c.body.done && std.text.ascii_lower_str(header(h.headers, "expect")) == "100-continue" { boxery.net.put(mut c.output, "HTTP/1.1 100 Continue\r\n\r\n") } }
 
 /// Edge grants: per-VM credential injection for arbitrary HTTPS APIs. `boxery-host edge-set NAME` writes
 /// $CONF/edge/NAME.json: {"hosts": {"github.com": {"headers": {"authorization": "Basic …"}, "readonly": false}}}.
@@ -241,7 +232,7 @@ priv fn relay_head(s: Settings, mut c: Conn) needs { boxery.Sys } {
 	if !sized && !none && !c.bare && c.minor == 0 { c.keep = false }
 	if c.chunked { out.push("transfer-encoding: chunked\r\n") }
 	out.push("connection: ${if c.keep { "keep-alive" } else { "close" }}\r\n\r\n")
-	put(mut c.output, out)
+	boxery.net.put(mut c.output, out)
 	c.answered = true
 }
 /// Read more of the response's headers (blocking when WAIT: curl writes them before any of the body).
@@ -267,9 +258,9 @@ priv fn read_body(s: Settings, mut c: Conn, mut chunk: buf<u8>) needs { boxery.S
 	if !c.answered { read_heads(s, mut c, true, mut chunk2()) }
 	if n > 0 {
 		if !c.answered { return give_up(mut c, "fetch failed: no response headers") }
-		if c.chunked { put(mut c.output, "${hex(n.to_u64())}\r\n") }
-		put(mut c.output, chunk.view_of()[0..n.to_u64()])
-		if c.chunked { put(mut c.output, "\r\n") }
+		if c.chunked { boxery.net.put(mut c.output, "${hex(n.to_u64())}\r\n") }
+		boxery.net.put(mut c.output, chunk.view_of()[0..n.to_u64()])
+		if c.chunked { boxery.net.put(mut c.output, "\r\n") }
 		return
 	}
 	let ended = boxery.proc.wait(c.pid, false)
@@ -279,7 +270,7 @@ priv fn read_body(s: Settings, mut c: Conn, mut chunk: buf<u8>) needs { boxery.S
 		let why: str = boxery.read_fd(c.errors, 4096, false).trim()
 		return give_up(mut c, "fetch failed${if why.len > 0 { ": $why" } else { "" }}")
 	}
-	if c.chunked { put(mut c.output, "0\r\n\r\n") }
+	if c.chunked { boxery.net.put(mut c.output, "0\r\n\r\n") }
 	log("${c.tag} ${c.what} ${c.status} ${took(c)}")
 	release(mut c)
 	c.state = .Replied
@@ -294,65 +285,25 @@ priv fn hex(n: u64) -> str {
 
 /// Move what has arrived of the request's body to curl, or drop it once the request is answered.
 priv fn move_body(mut c: Conn) needs { boxery.Sys } {
-	while !c.body.done && size(c.input) > 0 {
-		if c.state == .Busy && size(c.send) >= HIGH { return }
-		let have = c.input.data.view_of()[c.input.at..c.input.data.len()]
-		if c.body.chunked && c.body.phase != 1 {
-			let at = std.bytes.find_byte(have, 0, have.len, 10)
-			if at == have.len { if at > 1024 { bad_body(mut c) }; return }
-			let line: str = std.text.from_utf8_lossy(have[0..at]).trim()
-			skip(mut c.input, at + 1)
-			if c.body.phase == 2 { if line.len > 0 { return bad_body(mut c) }; c.body.phase = 0; continue }
-			if c.body.phase == 3 { if line.len == 0 { c.body.done = true }; continue }
-			let digits: str = boxery.before(line, ";").trim()
-			let good = digits.len > 0 && digits.len <= 12
-			for i in 0..digits.len { let d = digits.byte(i); if !((d >= 48 && d <= 57) || (d >= 65 && d <= 70) || (d >= 97 && d <= 102)) { good = false } }
-			if !good { return bad_body(mut c) }
-			c.body.left = boxery.hex_value(digits)
-			c.body.phase = if c.body.left == 0 { 3 } else { 1 }
-			continue
-		}
-		let n = if have.len < c.body.left { have.len } else { c.body.left }
-		if n > 65536 { n = 65536 }
-		c.body.seen = c.body.seen + n
-		if c.state == .Busy && c.body.seen > c.max_body { c.keep = false; return give_up(mut c, "request body too large") }
-		if c.state == .Busy && c.to >= 0 { put(mut c.send, have[0..n]) }
-		skip(mut c.input, n)
-		c.body.left = c.body.left - n
-		if c.body.left == 0 { if c.body.chunked { c.body.phase = 2 } else { c.body.done = true } }
+	while !c.body.done && boxery.net.size(c.input) > 0 {
+		if c.state == .Busy && boxery.net.size(c.send) >= HIGH { return }
+		let piece: Vec<u8> = []
+		match next_piece(mut c.input, mut c.body, mut piece) { .Wait => return, .Bad => return bad_body(mut c), .Got => {} }
+		if c.state != .Busy { continue }
+		if c.body.seen > c.max_body { c.keep = false; return give_up(mut c, "request body too large") }
+		if c.to >= 0 { boxery.net.put(mut c.send, piece.view_of()) }
 	}
-	if c.state == .Busy && c.to >= 0 && c.body.done && size(c.send) == 0 { boxery.proc.close_raw(c.to); c.to = -1 }
+	if c.state == .Busy && c.to >= 0 && c.body.done && boxery.net.size(c.send) == 0 { boxery.proc.close_raw(c.to); c.to = -1 }
 }
 /// Nothing after a broken chunk can be trusted to be a request.
 priv fn bad_body(mut c: Conn) needs { boxery.Sys } {
 	c.keep = false
 	c.body.done = true
-	c.input = Queue {}
+	c.input = boxery.net.Queue {}
 	if c.state != .Busy { return }
 	log("${c.tag} ERROR ${c.what} ${took(c)} bad request body")
 	hang_up(mut c)
 	if c.answered { close(mut c) } else { answer(mut c, "400 Bad Request", "", "") }
-}
-/// Write what a queue holds; false when the other end is gone.
-priv fn flush(fd: i32, mut q: Queue) -> bool needs { boxery.Sys } {
-	while size(q) > 0 {
-		match try std.os.Libc.write(fd, q.data.view_of()[q.at..q.data.len()]) {
-			.Ok(n) => skip(mut q, n.to_u64()),
-			.Err(e) => { if e.code == 4 { continue }; return e.code == std.os.EAGAIN },
-		}
-	}
-	true
-}
-/// Where the blank line after a head starts (BYTES.len when it isn't in yet).
-priv fn head_end(bytes: [u8]) -> u64 {
-	let i: u64 = 0
-	loop {
-		i = std.bytes.find_byte(bytes, i, bytes.len, 13)
-		if i + 3 >= bytes.len { return bytes.len }
-		if bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 { return i }
-		i = i + 1
-		continue
-	}
 }
 /// Take C as far as it goes without waiting.
 priv fn advance(s: Settings, mut c: Conn, busy: [str]) needs { boxery.Sys } {
@@ -361,16 +312,16 @@ priv fn advance(s: Settings, mut c: Conn, busy: [str]) needs { boxery.Sys } {
 		if c.eof && c.state == .Busy { return give_up(mut c, "client disconnected") }
 		move_body(mut c)
 		if c.state == .Closed { return }
-		if c.to >= 0 && size(c.send) > 0 {
+		if c.to >= 0 && boxery.net.size(c.send) > 0 {
 			// Not writable any more: curl has its answer already and stopped reading. Skip the rest.
-			if !flush(c.to, mut c.send) { boxery.proc.close_raw(c.to); c.to = -1; c.send = Queue {} }
+			if !boxery.net.flush(c.to, mut c.send) { boxery.proc.close_raw(c.to); c.to = -1; c.send = boxery.net.Queue {} }
 			// Room again for what already arrived, which no poll would report.
-			if size(c.send) < HIGH && size(c.input) > 0 && !c.body.done { continue }
+			if boxery.net.size(c.send) < HIGH && boxery.net.size(c.input) > 0 && !c.body.done { continue }
 		}
-		if c.to >= 0 && c.body.done && size(c.send) == 0 { boxery.proc.close_raw(c.to); c.to = -1 }
-		if !flush(c.fd, mut c.output) { if c.state == .Busy { return give_up(mut c, "client disconnected") }; return close(mut c) }
+		if c.to >= 0 && c.body.done && boxery.net.size(c.send) == 0 { boxery.proc.close_raw(c.to); c.to = -1 }
+		if !boxery.net.flush(c.fd, mut c.output) { if c.state == .Busy { return give_up(mut c, "client disconnected") }; return close(mut c) }
 		if c.state == .Replied {
-			if size(c.output) > 0 || (!c.body.done && !c.eof) { return }
+			if boxery.net.size(c.output) > 0 || (!c.body.done && !c.eof) { return }
 			if !c.keep || c.eof { return close(mut c) }
 			c.state = .Reading
 			c.host = ""
@@ -378,16 +329,16 @@ priv fn advance(s: Settings, mut c: Conn, busy: [str]) needs { boxery.Sys } {
 		}
 		if c.state != .Reading { return }
 		// A blank line before a request is allowed, and ignored.
-		while size(c.input) > 0 && (c.input.data[c.input.at] == 13 || c.input.data[c.input.at] == 10) { skip(mut c.input, 1) }
+		while boxery.net.size(c.input) > 0 && (c.input.data[c.input.at] == 13 || c.input.data[c.input.at] == 10) { boxery.net.skip(mut c.input, 1) }
 		let have = c.input.data.view_of()[c.input.at..c.input.data.len()]
-		let end = head_end(have)
+		let end = boxery.net.head_end(have)
 		if end == have.len {
 			if c.eof { return close(mut c) }
-			if have.len > MAX_HEAD { c.keep = false; c.body = Body {}; c.input = Queue {}; answer(mut c, "431 Request Header Fields Too Large", "", ""); continue }
+			if have.len > MAX_HEAD { c.keep = false; c.body = Body {}; c.input = boxery.net.Queue {}; answer(mut c, "431 Request Header Fields Too Large", "", ""); continue }
 			return
 		}
 		let text = std.text.from_utf8_lossy(have[0..end])
-		skip(mut c.input, end + 4)
+		boxery.net.skip(mut c.input, end + 4)
 		handle(s, mut c, text, busy)
 		continue
 	}
@@ -415,11 +366,11 @@ pub fn serve() -> u8 needs { boxery.Sys } {
 			let c = conns[i]
 			let k = 1 + i * 4
 			let want: i16 = 0
-			if !c.eof && size(c.input) < HIGH { want = want | std.os.POLLIN }
-			if size(c.output) > 0 { want = want | std.os.POLLOUT }
+			if !c.eof && boxery.net.size(c.input) < HIGH { want = want | std.os.POLLIN }
+			if boxery.net.size(c.output) > 0 { want = want | std.os.POLLOUT }
 			set.items[k] = std.os.PollFd { fd: c.fd, events: want, revents: 0 }
-			if c.to >= 0 && size(c.send) > 0 { set.items[k + 1] = std.os.PollFd { fd: c.to, events: std.os.POLLOUT, revents: 0 } }
-			if c.from >= 0 && size(c.output) < HIGH { set.items[k + 2] = std.os.PollFd { fd: c.from, events: std.os.POLLIN, revents: 0 } }
+			if c.to >= 0 && boxery.net.size(c.send) > 0 { set.items[k + 1] = std.os.PollFd { fd: c.to, events: std.os.POLLOUT, revents: 0 } }
+			if c.from >= 0 && boxery.net.size(c.output) < HIGH { set.items[k + 2] = std.os.PollFd { fd: c.from, events: std.os.POLLIN, revents: 0 } }
 			if c.heads >= 0 && !c.answered { set.items[k + 3] = std.os.PollFd { fd: c.heads, events: std.os.POLLIN, revents: 0 } }
 			let left: i64 = if c.deadline > now { (c.deadline - now).to_i64() + 1 } else { 0 }
 			if wait < 0 || left < wait { wait = left }
@@ -458,7 +409,7 @@ pub fn serve() -> u8 needs { boxery.Sys } {
 }
 priv fn receive(mut c: Conn, mut chunk: buf<u8>) needs { boxery.Sys } {
 	match try std.os.Libc.read(c.fd, mut chunk.view_of_mut()) {
-		.Ok(n) => { if n <= 0 { c.eof = true } else { put(mut c.input, chunk.view_of()[0..n.to_u64()]) } },
+		.Ok(n) => { if n <= 0 { c.eof = true } else { boxery.net.put(mut c.input, chunk.view_of()[0..n.to_u64()]) } },
 		.Err(e) => { if e.code != std.os.EAGAIN && e.code != 4 { c.eof = true } },
 	}
 }

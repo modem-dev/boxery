@@ -11,6 +11,8 @@ pub fn executable(path: str) -> bool needs { std.sys.Fs } {
 pub fn exists(path: str) -> bool needs { std.sys.Fs } {
 	(try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_)
 }
+/// PATH with every link followed; None when nothing is there. (std's resolve answers for a missing last part too.)
+pub fn realpath(path: str) -> Option<str> needs { std.sys.Fs } { if exists(path) { (try std.sys.Fs.resolve(path)).ok() } else { .None } }
 pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
 	(try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(s) && s.kind is .Dir
 }

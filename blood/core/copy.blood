@@ -8,7 +8,13 @@
 namespace boxery.core
 
 /// What an operation answers: text for people and models, and data (null for none).
-pub struct Answer { text: str, is_error: bool = false, structured: std.json.Value = std.json.Value.Null }
+pub struct Answer {
+	text: str, is_error: bool = false, structured: std.json.Value = std.json.Value.Null,
+	/// An image beside the text, base64; "" for none.
+	image: str = "", mime: str = "image/png",
+	/// How wide the screen is, when a screenshot was taken; 0 otherwise. Clicks are scaled by it.
+	screen: i64 = 0,
+}
 
 /// A location: a VM on a host, or this machine (vm "").
 pub struct Loc { c: Ctx, vm: str, path: str }
@@ -46,6 +52,13 @@ pub fn parse_loc(c: Ctx, spec: str, current: str) -> Loc needs { boxery.Sys } fa
 
 // ---------------------------------------------------------------- confined local paths
 
+/// A --copy-root directory's real path.
+pub fn copy_root(dir: str, deny: Vec<str>) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let real = boxery.fs.realpath(boxery.fs.absolute(expand_home(dir))) ?? fail boxery.err("--copy-root: no such directory: $dir")
+	if !boxery.fs.is_dir(real) { fail boxery.err("--copy-root: not a directory: $dir") }
+	for d in denied_dirs(deny) { if is_within(real, d.dir) { fail boxery.err("--copy-root: $real is inside boxery's own configuration or a key directory") } }
+	real
+}
 /// A policy confined to ROOT (a real directory path), and what it never copies.
 pub struct Confined { root: str, denied: Vec<str> }
 pub fn confine(root: str, deny: Vec<str>) -> Confined needs { boxery.Sys } { .{ root: root.clone(), denied: [d.dir.clone() for d in denied_dirs(deny)] } }
@@ -63,8 +76,8 @@ priv fn Confined.resolve(k: Confined, p: str) -> str needs { boxery.Sys } fails 
 /// real; the entry itself is checked by its target too.
 pub fn Confined.source(k: Confined, p: str) -> str needs { boxery.Sys } fails { boxery.Fail } {
 	let lexical = k.resolve(p)?
-	let real = std.sys.Fs.resolve(lexical) ?? fail boxery.err("local:$p: no such file or directory")
-	let dir = std.sys.Fs.resolve(std.path.parent(lexical) ?? "/") ?? fail boxery.err("local:$p: no such file or directory")
+	let real = boxery.fs.realpath(lexical) ?? fail boxery.err("local:$p: no such file or directory")
+	let dir = boxery.fs.realpath(std.path.parent(lexical) ?? "/") ?? fail boxery.err("local:$p: no such file or directory")
 	let named = std.path.normalize("$dir/${std.path.file_name(lexical) ?? ""}")
 	k.check(named, p)?
 	k.check(real, p)?
@@ -75,7 +88,7 @@ pub fn Confined.destination(k: Confined, p: str, base: str) -> str needs { boxer
 	let cur = k.resolve(p)?
 	let missing: str = ""
 	let real = loop {
-		if (try std.sys.Fs.resolve(cur)) is .Ok(r) { break std.path.normalize("$r$missing") }
+		if boxery.fs.realpath(cur) is .Some(r) { break std.path.normalize("$r$missing") }
 		if (try std.sys.Fs.stat(cur)) is .Ok(_) { fail boxery.err("$cur is a symlink to a missing path") } // a write would follow it
 		missing = "/${std.path.file_name(cur) ?? ""}$missing"
 		cur = std.path.parent(cur) ?? "/"

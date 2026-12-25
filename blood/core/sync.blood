@@ -106,7 +106,7 @@ priv fn check_confined_repo(from: str, k: Confined, env: Map<str, str>) needs { 
 		let a = raw.trim()
 		if a.len > 0 && !a.starts_with("#") { dirs.push(std.path.normalize(if a.starts_with("/") { a } else { "$objects/$a" })) }
 	}
-	for d in dirs { if (try std.sys.Fs.resolve(d)) is .Ok(real) { k.check(real, "$from (its repository uses $d)")? } }
+	for d in dirs { if boxery.fs.realpath(d) is .Some(real) { k.check(real, "$from (its repository uses $d)")? } }
 	let filters = boxery.or_empty(try_git(from, ["config", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$$"], env))
 	if filters.len > 0 { fail boxery.err("vm_sync refused: the repository at $from configures a git filter driver (${boxery.before(filters, "\n")}), which this server won't run") }
 }

@@ -1,0 +1,153 @@
+/// `boxery mcp-tool`: one tool call in a process of its own, started by the server. A crash or a hang in it is one
+/// failed call, and cancelling it is a signal. The request is a JSON line on stdin, where the user's answer to a
+/// prompt comes later. On stdout: "+TEXT" for progress, and JSON lines for what changes in the session, a prompt
+/// to show ({ask}) and, last, the result ({done}).
+namespace boxery.mcp
+
+/// The first line on stdin.
+priv fn read_request() -> str needs { boxery.Sys } {
+	let all: Vec<u8> = []
+	let chunk = std.buf.filled<u8>(65536, 0u8)
+	loop {
+		let n: i64 = std.os.Libc.read(0, mut chunk.view_of_mut()) ?? 0
+		if n <= 0 { break }
+		all.push_bytes(chunk.view_of()[0..n.to_u64()])
+		if chunk.view_of()[n.to_u64() - 1] == 10 { break }
+	}
+	boxery.utf8(all)
+}
+pub fn session_json(s: boxery.core.Session) -> std.json.Value {
+	boxery.js.obj([("host", boxery.js.s(s.host)), ("dir", boxery.js.s(s.dir)), ("current", boxery.js.s(s.current)), ("current_host", boxery.js.s(s.current_host)), ("current_dir", boxery.js.s(s.current_dir)), ("leases", boxery.js.list([boxery.core.held_json(l) for l in s.leases]))])
+}
+priv fn session_of(v: std.json.Value) -> boxery.core.Session {
+	.{ host: boxery.js.str_of(v, "host"), dir: boxery.js.str_of(v, "dir"), current: boxery.js.str_of(v, "current"), current_host: boxery.js.str_of(v, "current_host"), current_dir: boxery.js.str_of(v, "current_dir"), leases: [boxery.core.held_of(l) for l in boxery.js.items(boxery.js.at(v, "leases"))] }
+}
+/// What `local:` may mean: "" is anything.
+pub fn local_json(l: boxery.core.Local) -> std.json.Value {
+	match l {
+		.Any => boxery.js.null(),
+		.Refused => boxery.js.b(false),
+		.Root { root, deny } => boxery.js.obj([("root", boxery.js.s(root)), ("deny", boxery.js.strs(deny))]),
+	}
+}
+priv fn local_of(v: std.json.Value) -> boxery.core.Local {
+	match v {
+		.Null => .Any,
+		.Object { .. } => .Root { root: boxery.js.str_of(v, "root"), deny: boxery.js.str_list(boxery.js.at(v, "deny")) },
+		_ => .Refused,
+	}
+}
+
+/// Show the user PROMPT through the server and wait for what they make of it.
+priv fn ask(prompt: str, watch: i32) -> boxery.core.Verdict needs { boxery.Sys } {
+	boxery.write_fd(1, "${boxery.js.obj([("ask", boxery.js.s(prompt))]).encode()}\n")
+	let set = std.os.poll_batch(0, std.os.POLLIN)
+	set.items[1] = std.os.PollFd { fd: watch, events: std.os.POLLIN, revents: 0 }
+	loop {
+		if (std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(2), -1) ?? 0) > 0 { break }
+	}
+	if set.items[1].revents != 0 { return .Aborted }
+	let v = boxery.js.parse(read_request().trim()) ?? return .Aborted
+	if boxery.js.is_true(v, "busy") { return .Busy }
+	if boxery.js.at(v, "failed").as_str() is .Some(why) { return .Failed { why } }
+	match boxery.js.str_of(v, "answer") { "accept" => .Accept, "decline" => .Decline, _ => .Cancel }
+}
+
+/// A tool that works in VM.
+priv fn in_vm(c: boxery.core.Ctx, tool: str, vm: str, args: std.json.Value, req: std.json.Value) -> boxery.core.Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let screen = boxery.js.int_of(boxery.js.at(req, "screens"), screen_key(c.host.dir, vm)) ?? 1600
+	match tool {
+		"vm_bash" => boxery.core.bash_tool(c, vm, args, if boxery.js.is_true(req, "progress") { 1 } else { -1 })?,
+		"vm_jobs" => boxery.core.jobs_tool(c, vm, args)?,
+		"vm_read" => boxery.core.read_tool(c, vm, args)?,
+		"vm_write" => boxery.core.write_tool(c, vm, args)?,
+		"vm_edit" => boxery.core.edit_tool(c, vm, args, APPLY_EDITS)?,
+		"vm_sync" => boxery.core.sync_tool(c, vm, boxery.js.str_of(args, "from"), boxery.js.str_of(args, "to"), local_of(boxery.js.at(req, "local")))?,
+		"vm_screenshot" => boxery.core.screenshot_tool(c, vm)?,
+		"vm_click" => boxery.core.click(c, vm, args, screen)?,
+		"vm_type" => boxery.core.type_text(c, vm, args)?,
+		"vm_key" => boxery.core.press_keys(c, vm, args)?,
+		"vm_scroll" => boxery.core.scroll(c, vm, args, screen)?,
+		"vm_browser" => boxery.core.browser(c, vm, args)?,
+		"vm_grant" => match boxery.core.grant_request(c, vm, args, boxery.js.is_true(req, "elicit"))? {
+			.Done { answer } => answer.clone(),
+			.Ask { prompt, spec } => boxery.core.grant_answered(c, vm, spec, ask(prompt, c.watch_fd))?,
+		},
+		"vm_view" => {
+			let s = boxery.core.screenshot(c, vm, true)? // fails early if the desktop is unreachable
+			let fields: Vec<(str, std.json.Value)> = [("vm", boxery.js.s(vm)), ("host", boxery.js.s(c.host.name))]
+			for (k, v) in boxery.host.entries(boxery.core.shot_size(s)) { fields.push((k.clone(), v.clone())) }
+			boxery.core.Answer { text: "Showing the user a live view of VM \"$vm\" (${s.screen_width}x${s.screen_height}). Outside a chat client, `boxery desktop $vm` opens it in a browser.", structured: boxery.js.obj(fields), screen: s.screen_width }
+		},
+		"vm_view_frame" => {
+			let s = boxery.core.screenshot(c, vm, true)?
+			boxery.core.Answer { text: "${s.width}x${s.height}", image: s.image.clone(), mime: s.mime.clone(), structured: boxery.core.shot_size(s), screen: s.screen_width }
+		},
+		_ => { fail boxery.err("unknown tool $tool") },
+	}
+}
+pub fn screen_key(dir: str, vm: str) -> str { "$dir\t$vm" }
+
+/// The call's host (`host`, else the session's), its current VM there, and its VM (`vm`, else the current one).
+/// → the answer and, when it took a screenshot, whose.
+priv fn call(req: std.json.Value, watch: i32) -> (boxery.core.Answer, str) needs { boxery.Sys } fails { boxery.Fail } {
+	let tool = boxery.js.str_of(req, "tool")
+	let args = boxery.js.at(req, "args")
+	let s = session_of(boxery.js.at(req, "session"))
+	let named = boxery.js.at(args, "host")
+	let host = if args.get_view("host") is .Some(_) { boxery.core.resolve_host(boxery.core.assert_host(named.as_str() ?? named.encode())?)? } else { boxery.core.profile_from(s.host, s.dir)? }
+	let c = boxery.core.Ctx { host: host.clone(), config: boxery.core.load_config(host, "")?, client: boxery.js.str_of(req, "client"), watch_fd: watch }
+	let current = if s.current_host == host.name && s.current_dir == host.dir { s.current.clone() } else { "" }
+	let report = boxery.core.Report { fd: 1, progress: if boxery.js.is_true(req, "progress") { 1 } else { -1 } }
+	match tool {
+		"vm_manage" => return (boxery.core.manage_action(c, args, s, report)?, ""),
+		"vm_info" => return (boxery.core.info_action(c, args, current)?, ""),
+		"vm_lease" => return (boxery.core.lease_action(c, args, s, current, report)?, ""),
+		"vm_copy" => {
+			let vm = boxery.js.at(args, "vm")
+			return (boxery.core.copy_tool(c, boxery.js.str_of(args, "from"), boxery.js.str_of(args, "to"), if vm is .Null { current } else { vm.as_str() ?? "" }, local_of(boxery.js.at(req, "local")))?, "")
+		},
+		_ => {},
+	}
+	let given = boxery.js.at(args, "vm")
+	let vm = given.as_str() ?? (if given is .Null { "" } else { given.encode() })
+	if vm.len == 0 { vm = current }
+	if vm.len == 0 { fail boxery.err("No VM given and no current VM. Pass `vm`, or select one with vm_manage {action:'use', vm:…}.") }
+	(in_vm(c, tool, boxery.core.assert_name(vm)?, args, req)?, screen_key(host.dir, vm))
+}
+/// The session's own work: keep lease L, or give it back.
+priv fn keep(req: std.json.Value) -> boxery.core.Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let l = boxery.core.held_of(boxery.js.at(req, "lease"))
+	let host = boxery.core.profile_from(l.host, l.dir)?
+	let c = boxery.core.Ctx { host: host.clone(), config: boxery.core.load_config(host, "")? }
+	if boxery.js.str_of(req, "tool") == "renew" {
+		let n = boxery.core.renew_held(c, l, l.ttl)?
+		boxery.write_fd(1, "${boxery.js.obj([("leased", boxery.core.held_json(n))]).encode()}\n")
+	} else {
+		let log = boxery.core.Log {}
+		let _ = boxery.core.release_lease(c, l.id, .{ timeout_ms: 180000 }, mut log)?
+	}
+	.{ text: "" }
+}
+
+pub fn tool_main() -> u8 needs { boxery.Sys } {
+	std.sys.Process.ignore_sigpipe()
+	let req = boxery.js.parse(read_request().trim()) ?? return 2
+	let tool = boxery.js.str_of(req, "tool")
+	let watch = try { std.sys.Signals.open([.Term])? } catch { std.sys.IoError { .. } => return 2 }
+	let fd: i32 = if std.sys.Signals.poll_fd(watch) is .Some(f) { f.raw_fd() } else { -1 }
+	let r = try { if tool == "renew" || tool == "release" { (keep(req)?, "") } else { call(req, fd)? } }
+	let fields: Vec<(str, std.json.Value)> = []
+	match r {
+		.Ok((a, shot)) => {
+			fields.append_move([("text", boxery.js.s(a.text)), ("isError", boxery.js.b(a.is_error))])
+			if a.image.len > 0 { fields.append_move([("image", boxery.js.s(a.image)), ("mime", boxery.js.s(a.mime))]) }
+			if !(a.structured is .Null) { fields.push(("structured", a.structured.clone())) }
+			if a.screen > 0 { fields.append_move([("screen", boxery.js.n(a.screen)), ("shot", boxery.js.s(shot))]) }
+		},
+		.Err(e) => fields.append_move([("text", boxery.js.s(e.msg)), ("isError", boxery.js.b(true))]),
+	}
+	boxery.write_fd(1, "${boxery.js.obj([("done", boxery.js.obj(fields))]).encode()}\n")
+	let _ = try std.sys.Signals.close(move watch)
+	0
+}

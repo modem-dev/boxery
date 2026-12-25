@@ -1,0 +1,109 @@
+/// VMs, sizes, snapshots, versions and leases as text, for people and for agents.
+namespace boxery.core
+
+pub fn number_at(v: std.json.Value, key: str) -> Option<f64> { let n = boxery.js.at(v, key); if n is .Number(_) { n.as_f64() } else { .None } }
+pub fn or_dash_at(v: std.json.Value, key: str) -> str { let n = boxery.js.at(v, key); if n is .Null { "-" } else { n.as_str() ?? "-" } }
+/// "45m", "3h", "2d" for S seconds; minutes rounded up with UP.
+pub fn short_time(s: f64, up: bool) -> str {
+	if s < 3600.0 { let m = (s / 60.0).floor(); "${(if up && m * 60.0 < s { m + 1.0 } else { m }).to_i64()}m" }
+	else if s < 172800.0 { "${(s / 3600.0).floor().to_i64()}h" } else { "${(s / 86400.0).floor().to_i64()}d" }
+}
+/// How long ago an epoch-seconds time was; "-" for none.
+pub fn ago(at: Option<f64>, now: f64) -> str {
+	let .Some(t) = at else { return "-" }
+	if now - t < 60.0 { "just now" } else { "${short_time(now - t, false)} ago" }
+}
+/// What ls says about a VM's auto-delete, "" for a VM that is kept.
+pub fn auto_delete_text(v: std.json.Value, now: f64) -> str {
+	if v is .Null { return "" }
+	let .Some(t) = number_at(v, "deletes_at") else { return "auto-delete after ${boxery.js.at(v, "days").encode()}d stopped" }
+	if t <= now { "auto-delete due" } else { "auto-delete in ${short_time(t - now, true)}" }
+}
+/// The VM's ssh endpoint. A running VM whose tunnel isn't up (exe.dev, boat.dev) shows why instead.
+pub fn address_text(v: std.json.Value) -> str {
+	let tunnel = boxery.js.str_of(v, "tunnel")
+	if boxery.js.str_of(v, "state") == "running" && !(boxery.js.at(v, "tunnel") is .Null) && tunnel != "up" { return "tunnel $tunnel" }
+	let a = or_dash_at(v, "ssh_addr")
+	if a == "-" { or_dash_at(v, "addr") } else { a } // (addr: hosts from before ssh_addr)
+}
+/// USED/SIZE in GiB ("0.5/40GiB"), or only the size when the backend can't tell what's used.
+pub fn disk_text(v: std.json.Value) -> str {
+	let size = boxery.js.at(v, "disk_size")
+	let used = number_at(v, "disk_used")
+	if size is .Null && used is .None { "-" } else { "${if used is .Some(u) { let t = (u * 10.0 + 0.5).floor().to_i64(); "${t / 10}.${t % 10}/" } else { "" }}${if size is .Null { "?" } else { size.encode() }}GiB" }
+}
+/// Rows under a header, columns padded to their widest cell.
+pub fn columns(rows: Vec<Vec<str>>) -> str {
+	let widths: Vec<u64> = []
+	for r in rows { for i in 0..r.len() { let n = boxery.js_len(r[i]); if i == widths.len() { widths.push(n) } else if n > widths[i] { widths[i] = n } } }
+	std.text.join([std.text.join([if i + 1 < r.len() { "${r[i]}${std.text.repeat(" ", widths[i] - boxery.js_len(r[i]))}" } else { r[i].clone() } for i in 0..r.len()], "  ") for r in rows], "\n")
+}
+
+priv fn long_label(v: std.json.Value) -> str { let g = grant_of(v); if g.kind == "file" { "file:${g.remote}" } else { grant_label(g) } }
+priv fn any_has(vms: Vec<std.json.Value>, key: str) -> bool { vms.any({ v => v.get_view(key) is .Some(_) }) }
+pub fn format_vms(c: Ctx, vms: Vec<std.json.Value>) -> str needs { boxery.Sys } {
+	if vms.len() == 0 { return "(no VMs)" }
+	// Hosts from before build records and usage: no columns.
+	let guest = vms.any({ v => !(boxery.js.at(v, "guest") is .Null) })
+	let usage = any_has(vms, "last_connected_at")
+	let now = boxery.now_ms().to_f64() / 1000.0
+	let head: Vec<str> = ["NAME", "STATE", "SSH", "DISK", "SHAPE", "KIND", "LEASE"]
+	if guest { head.push("GUEST") }
+	if usage { head.append_cloned(["CONNECTED", "CREATED BY"]) }
+	head.push("GRANTS")
+	let rows: Vec<Vec<str>> = [head]
+	let (temporary, outdated): (str, Vec<str>) = ("", [])
+	for v in vms {
+		let name = boxery.js.str_of(v, "name")
+		let g = boxery.js.at(v, "guest")
+		let r: Vec<str> = [name.clone(), or_dash_at(v, "state"), address_text(v), disk_text(v), or_dash_at(v, "shape"), if boxery.js.at(v, "desktop") is .Bool { value: false } { "headless" } else { "desktop" }, std.text.ascii_lower_str(or_dash_at(boxery.js.at(v, "lease"), "state"))]
+		if guest { r.push(or_dash_at(g, "status")) }
+		if usage { r.append_move([ago(number_at(v, "last_connected_at"), now), or_dash_at(v, "created_by")]) }
+		let grants = std.text.join([long_label(x) for x in boxery.js.items(boxery.js.at(v, "grants"))], ",")
+		r.push(if grants.len > 0 { grants } else { "-" })
+		rows.push(r)
+		let auto = boxery.js.at(v, "auto_delete")
+		if !(auto is .Null) { temporary.push("\n$name: ${auto_delete_text(auto, now)}") }
+		if boxery.js.str_of(g, "status") == "outdated" { outdated.push("$name (${std.text.join(boxery.js.str_list(boxery.js.at(g, "reasons")), ", ")})") }
+	}
+	let table = "${columns(rows)}$temporary"
+	// Patching restarts VMs and is the user's call: agents only point it out.
+	if outdated.len() > 0 { table.push("\noutdated guest software: ${std.text.join(outdated, "; ")}. Tell the user; they can update it with: ${cli_hint(c, "patch NAME")}") }
+	table
+}
+
+/// Age in days and the guest software an image holds (hosts from before build records send neither).
+priv fn image_age(s: std.json.Value) -> str {
+	if s.get_view("age_days") is .None && s.get_view("guest") is .None { return "" }
+	"\t${if number_at(s, "age_days") is .Some(_) { "${boxery.js.at(s, "age_days").encode()}d" } else { "-" }}\t${or_dash_at(boxery.js.at(s, "guest"), "status")}"
+}
+/// Snapshots or images, a line each; KEY is what names one, NONE what to say of an empty list.
+pub fn format_images(images: std.json.Value, key: str, none: str) -> str {
+	let all = boxery.js.items(images)
+	if all.len() == 0 { return none.clone() }
+	std.text.join(["${boxery.js.str_of(i, key)}\t${or_dash_at(i, "created")}\t${or_dash_at(i, "size")}${image_age(i)}" for i in all], "\n")
+}
+pub fn format_shapes(v: std.json.Value) -> str {
+	let default = boxery.js.str_of(v, "default")
+	let rows: Vec<Vec<str>> = [["SHAPE", "CPUS", "MEM", "DISK"]]
+	for (n, s) in boxery.host.entries(boxery.js.at(v, "shapes")) {
+		let mem = boxery.js.hundredths((boxery.js.int_of(s, "mem") ?? 0) * 100 / 1024).encode()
+		rows.push(["$n${if n == default { " (default)" } else { "" }}", boxery.js.at(s, "cpus").encode(), "$mem GiB", "${boxery.js.at(s, "disk").encode()} GiB"])
+	}
+	columns(rows)
+}
+
+priv fn release_text(r: Release) -> str { "${r.version}${if r.describe.len > 0 && r.describe != r.version { " (${r.describe})" } else { "" }}" }
+priv fn opt_text(s: str) -> std.json.Value { if s.len > 0 { boxery.js.s(s) } else { boxery.js.null() } }
+pub fn format_versions(v: Versions) -> str needs { boxery.Sys } {
+	let lines: Vec<str> = ["controller: ${release_text(v.controller)}"]
+	lines.push(if v.host is .Some(h) { "host ${h.0}: ${release_text(h.1)} (${h.2} install)" } else { "host: unknown (it predates boxery-host version)" })
+	if v.note.len > 0 { lines.push("The host is older than the controller. Tell the user; they can upgrade it with: ${if v.host is .Some(h) { upgrade_hint(h.0) } else { "a manual update (git pull or npm update -g boxery-vm, then boxery-host init) on the host" }}") }
+	std.text.join(lines, "\n")
+}
+pub fn versions_json(v: Versions) -> std.json.Value {
+	boxery.js.obj([
+		("controller", boxery.js.obj([("version", boxery.js.s(v.controller.version)), ("describe", opt_text(v.controller.describe))])),
+		("host", if v.host is .Some(t) { boxery.js.obj([("name", boxery.js.s(t.0)), ("version", boxery.js.s(t.1.version)), ("describe", opt_text(t.1.describe)), ("install", boxery.js.s(t.2))]) } else { boxery.js.null() }),
+		("behind", boxery.js.b(v.note.len > 0))])
+}

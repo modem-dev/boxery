@@ -10,7 +10,7 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 (cd "$ROOT" && tar cf - --exclude=./node_modules --exclude=./blood/.blood .) | tar xf - -C "$work"
 for s in "$ROOT"/blood/shims/*; do
 	n=$(basename "$s")
-	case $n in boxery-host) cp "$s" "$work/host/$n" ;; boxery) cp "$s" "$work/controller/$n" ;; boxery-proxy.mjs) cp "$s" "$work/proxy/$n" ;; esac
+	case $n in boxery-host) cp "$s" "$work/host/$n" ;; boxery) cp "$s" "$work/controller/$n" ;; boxery-proxy.mjs) cp "$s" "$work/proxy/$n" ;; boxery-mcp.mjs) cp "$s" "$work/mcp/$n" ;; esac
 done
 if [ -d "$ROOT/node_modules" ]; then ln -s "$ROOT/node_modules" "$work/node_modules"; fi
 if [ $# -eq 0 ]; then exec bash "$work/test/shell/run.sh"; fi

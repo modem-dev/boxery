@@ -5,11 +5,12 @@
 namespace boxery.core
 
 /// Lines for a person: straight to the terminal (the CLI), or kept (a tool's answer).
-pub struct Log { direct: bool = false, lines: Vec<str> = Vec.new() }
+/// PROGRESS_FD hears each as it comes.
+pub struct Log { direct: bool = false, lines: Vec<str> = Vec.new(), progress_fd: i32 = -1 }
 /// A warning or diagnostic: stderr in the terminal.
-pub fn Log.line(mut l: Log, s: str) needs { boxery.Sys } { if l.direct { boxery.eprint(if s.ends_with("\n") { s } else { "$s\n" }) } else { l.lines.push(s.clone()) } }
+pub fn Log.line(mut l: Log, s: str) needs { boxery.Sys } { if l.direct { boxery.eprint(if s.ends_with("\n") { s } else { "$s\n" }) } else { boxery.proc.tell(l.progress_fd, s); l.lines.push(s.clone()) } }
 /// A result beside the host's: stdout in the terminal.
-pub fn Log.say(mut l: Log, s: str) needs { boxery.Sys } { if l.direct { boxery.print(s) } else { l.lines.push(s.clone()) } }
+pub fn Log.say(mut l: Log, s: str) needs { boxery.Sys } { if l.direct { boxery.print(s) } else { boxery.proc.tell(l.progress_fd, s); l.lines.push(s.clone()) } }
 
 /// A VM operation that restarts or replaces it: its shared connection is stale before and after.
 priv fn around(c: Ctx, vm: str, args: Vec<str>, how: Call) -> str needs { boxery.Sys } fails { boxery.Fail } {
@@ -122,6 +123,21 @@ pub fn resize_vm(c: Ctx, name: str, size: Size, how: Call, mut log: Log) -> str 
 	let out = around(c, name, args, how)?
 	reapply_pushed(c, name, false, false, mut log)
 	out
+}
+pub fn snap_vm(c: Ctx, name: str, snap: str, how: Call) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let args: Vec<str> = ["snap", assert_name(name)?]
+	if snap.len > 0 { args.push(assert_snap(snap)?) }
+	host_run(c, args, how)?
+}
+pub fn snap_rm(c: Ctx, name: str, snap: str, how: Call) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let args: Vec<str> = ["snap-rm", assert_name(name)?, assert_snap(snap)?]
+	host_run(c, args, how)?
+}
+/// Delete NAME once it has been stopped for DAYS (-1: the host's default; 0: keep it).
+pub fn auto_delete_vm(c: Ctx, name: str, days: i64, how: Call) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let args: Vec<str> = ["auto-delete", assert_name(name)?]
+	if days >= 0 { args.push(if days == 0 { "off" } else { "$days" }) }
+	host_run(c, args, how)?
 }
 /// Back to snapshot SNAP. Its tmpfs comes back too: grants are always reconciled to the current ones.
 pub fn revert_vm(c: Ctx, name: str, snap: str, how: Call, mut log: Log) -> str needs { boxery.Sys } fails { boxery.Fail } {

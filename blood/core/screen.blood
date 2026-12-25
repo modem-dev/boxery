@@ -1,0 +1,134 @@
+/// Computer use: screenshots, mouse, keyboard and the browser on a VM's desktop.
+namespace boxery.core
+
+/// Desktop tools on a headless VM (boxery new --headless) fail with this, not with an X11 error.
+priv const HEADLESS_EXIT: i32 = 64
+priv const X: str = "[ ! -e /etc/boxery/headless ] || exit 64; export DISPLAY=:1; "
+priv const CDP: str = "9222"
+
+priv fn desktop_run(c: Ctx, vm: str, script: str, how: Ssh) -> boxery.proc.Done needs { boxery.Sys } fails { boxery.Fail } {
+	let d = ssh_run(c, vm, script, how)?
+	if d.code == HEADLESS_EXIT { fail boxery.err("VM \"$vm\" is headless (created with --headless): it has no desktop, so screenshots, mouse/keyboard input and vm_browser don't work there. Use a desktop VM (vm_manage {action:'new'} without headless) for GUI or browser work.") }
+	d
+}
+priv fn desktop_ok(c: Ctx, vm: str, script: str, how: Ssh) needs { boxery.Sys } fails { boxery.Fail } {
+	let d = desktop_run(c, vm, script, how)?
+	let said = boxery.utf8(d.stderr).trim()
+	if d.code != 0 { fail boxery.err(if said.len > 0 { said } else { "command failed (exit ${d.code})" }) }
+}
+
+/// A screenshot, and the sizes of the shot and the screen.
+pub struct Shot { text: str, image: str, mime: str, width: i64, height: i64, screen_width: i64, screen_height: i64 }
+/// The VM's desktop, downscaled to 1280 wide (model image limits; clicks scale back). JPEG is for the live view.
+pub fn screenshot(c: Ctx, vm: str, jpeg: bool) -> Shot needs { boxery.Sys } fails { boxery.Fail } {
+	// Geometry on stderr, image on stdout.
+	let d = desktop_run(c, vm, "${X}xdotool getdisplaygeometry >&2; import -window root -resize '1280x>' ${if jpeg { "-quality 70 jpeg:-" } else { "png:-" }}", .{ timeout_ms: 30000 })?
+	let said = boxery.utf8(d.stderr)
+	if d.code != 0 { fail boxery.err(if said.trim().len > 0 { said.trim() } else { "screenshot failed" }) }
+	// Find the "W H" line: X11 warnings can come first while the desktop starts. Without it there is no scale for
+	// clicks, so fail rather than guess.
+	let (sw, sh): (i64, i64) = (0, 0)
+	for l in std.text.split(said, "\n") {
+		let (a, b) = (boxery.before(l, " "), boxery.after(l, " "))
+		if sw == 0 && a.len > 0 && b.len > 0 && boxery.is_digits(a) && boxery.is_digits(b) { sw = std.text.parse_i64(a) ?? 0; sh = std.text.parse_i64(b) ?? 0 }
+	}
+	if sw == 0 {
+		let why = boxery.before(said.trim(), "\n")
+		fail boxery.err("VM \"$vm\": desktop not ready, couldn't read the screen size${if why.len > 0 { " ($why)" } else { "" }}. If the VM just started, try again in a few seconds.")
+	}
+	let width = if sw < 1280 { sw } else { 1280 }
+	let scale = sw.to_f64() / width.to_f64()
+	let height = (sh.to_f64() / scale + 0.5).floor().to_i64()
+	Shot { text: "Screen of VM \"$vm\": ${sw}x$sh, shown at ${width}x$height. Use coordinates in this screenshot's pixels.", image: boxery.b64(d.stdout.view_of()), mime: if jpeg { "image/jpeg" } else { "image/png" }, width, height, screen_width: sw, screen_height: sh }
+}
+pub fn shot_size(s: Shot) -> std.json.Value {
+	boxery.js.obj([("width", boxery.js.n(s.width)), ("height", boxery.js.n(s.height)), ("screenWidth", boxery.js.n(s.screen_width)), ("screenHeight", boxery.js.n(s.screen_height))])
+}
+pub fn screenshot_tool(c: Ctx, vm: str) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let s = screenshot(c, vm, false)?
+	Answer { text: s.text, image: s.image, mime: s.mime, screen: s.screen_width }
+}
+
+/// What an action did, with a screenshot of the result unless ARGS say not to.
+priv fn after_action(c: Ctx, vm: str, msg: str, args: std.json.Value) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	if boxery.js.at(args, "screenshot") is .Bool { value: false } { return Answer { text: msg.clone() } }
+	boxery.sleep_ms(500)
+	let a = screenshot_tool(c, vm)?
+	a.text = "$msg\n${a.text}"
+	a
+}
+/// ARGS[KEY], in the pixels of a screenshot of a desktop SCREEN wide, on that screen.
+priv fn on_screen(args: std.json.Value, key: str, screen: i64) -> str fails { boxery.Fail } {
+	let n = boxery.js.at(args, key).as_f64() ?? fail boxery.err("$key must be a number")
+	let scale = if screen > 1280 { screen.to_f64() / 1280.0 } else { 1.0 }
+	"${(n * scale + 0.5).floor().to_i64()}"
+}
+/// SCREEN: how wide the last screenshot's was.
+pub fn click(c: Ctx, vm: str, args: std.json.Value, screen: i64) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let button = boxery.js.str_of(args, "button")
+	if button.len == 0 { button = "left" }
+	let b: i64 = match button { "middle" => 2, "right" => 3, _ => 1 }
+	desktop_ok(c, vm, "${X}xdotool mousemove ${on_screen(args, "x", screen)?} ${on_screen(args, "y", screen)?} click ${if boxery.js.is_true(args, "double") { "--repeat 2 " } else { "" }}$b", .{})?
+	after_action(c, vm, "clicked $button at (${boxery.js.at(args, "x").encode()}, ${boxery.js.at(args, "y").encode()})", args)?
+}
+pub fn type_text(c: Ctx, vm: str, args: std.json.Value) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let text = boxery.js.str_of(args, "text")
+	let bytes: Vec<u8> = []
+	bytes.push_bytes(text)
+	desktop_ok(c, vm, "${X}xdotool type --clearmodifiers --delay 8 --file -", .{ input: .Some(bytes) })?
+	after_action(c, vm, "typed ${boxery.js_len(text)} chars", args)?
+}
+pub fn press_keys(c: Ctx, vm: str, args: std.json.Value) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let keys = boxery.js.str_of(args, "keys")
+	let list = std.text.split_whitespace(keys)
+	let good = list.len() > 0
+	for k in list { for i in 0..k.len { let b = k.byte(i); if !std.text.is_ascii_alnum(b) && b != 95 && b != 43 && b != 45 { good = false } } }
+	if !good { fail boxery.err("invalid key spec: $keys") }
+	let words = std.text.join(list, " ")
+	desktop_ok(c, vm, "${X}xdotool key --clearmodifiers -- $words", .{})?
+	after_action(c, vm, "pressed $words", args)?
+}
+pub fn scroll(c: Ctx, vm: str, args: std.json.Value, screen: i64) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let direction = boxery.js.str_of(args, "direction")
+	let button: i64 = match direction { "up" => 4, "down" => 5, "left" => 6, "right" => 7, _ => { fail boxery.err("direction must be up, down, left or right") } }
+	let n = whole(args, "amount", 5)
+	n = if n < 1 { 1 } else if n > 50 { 50 } else { n }
+	desktop_ok(c, vm, "${X}xdotool mousemove ${on_screen(args, "x", screen)?} ${on_screen(args, "y", screen)?} click --repeat $n $button", .{})?
+	after_action(c, vm, "scrolled $direction x$n", args)?
+}
+
+/// vm_browser: CODE in Chrome on the desktop, through Playwright in the VM.
+pub fn browser(c: Ctx, vm: str, args: std.json.Value) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let program = "
+const { chromium } = await import(process.env.BOXERY_PW);
+// Wait until the result is written before exiting (exit drops what a pipe hasn't taken yet), but never linger
+// in the VM if the reader is gone without closing (a dropped connection): give up after 30 s.
+const out = (o) => new Promise(resolve => { setTimeout(() => process.exit(1), 30000).unref(); process.stdout.write('\\n__BOXERY__' + JSON.stringify(o) + '\\n', resolve); });
+try {
+  const browser = await chromium.connectOverCDP('http://127.0.0.1:$CDP');
+  const context = browser.contexts()[0] ?? await browser.newContext();
+  const page = context.pages().filter((pg) => !pg.url().startsWith('devtools:')).at(-1) ?? await context.newPage();
+  await page.bringToFront().catch(() => {});
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const result = await new AsyncFunction('page', 'context', 'browser', ${boxery.js.s(boxery.js.str_of(args, "code")).encode()})(page, context, browser);
+  const shot = ${if boxery.js.is_true(args, "screenshot") { "(await page.screenshot()).toString('base64')" } else { "null" }};
+  await out({ ok: true, result: result === undefined ? null : result, url: page.url(), shot });
+} catch (e) { await out({ ok: false, error: String(e && e.stack || e) }); }
+process.exit(0);"
+	let script = "${X}if ! curl -fs -m1 127.0.0.1:$CDP/json/version >/dev/null; then setsid nohup google-chrome --remote-debugging-port=$CDP --remote-debugging-address=127.0.0.1 --user-data-dir=$$HOME/.config/boxery-chrome --no-first-run --no-default-browser-check --password-store=basic --start-maximized about:blank >/tmp/boxery-chrome.log 2>&1 & for i in $$(seq 75); do curl -fs -m1 127.0.0.1:$CDP/json/version >/dev/null && break; sleep 0.2; done; fi; cd /opt/boxery && BOXERY_PW=/opt/boxery/node_modules/playwright-core/index.mjs exec node --input-type=module"
+	let bytes: Vec<u8> = []
+	bytes.push_bytes(program)
+	let seconds = number_at(args, "timeout") ?? 60.0
+	let d = desktop_run(c, vm, script, .{ input: .Some(bytes), timeout_ms: if seconds > 0.0 { (seconds * 1000.0).to_u64() } else { 0 } })?
+	let said = boxery.utf8(d.stdout)
+	if !said.contains("__BOXERY__") {
+		let err = boxery.utf8(d.stderr)
+		let from = if err.len > 2000 { err.len - 2000 } else { 0 }
+		while from < err.len && err.byte(from) >= 128 && err.byte(from) < 192 { from = from + 1 }
+		fail boxery.err("browser script produced no result (exit ${if d.timed_out || d.signal > 0 { "null" } else { "${d.code}" }}): ${err[from..err.len]}")
+	}
+	let r = boxery.js.parse(boxery.after(said, "__BOXERY__").trim())?
+	if !boxery.js.is_true(r, "ok") { fail boxery.err(boxery.js.str_of(r, "error")) }
+	let (text, _, _) = trunc_head("url: ${boxery.js.str_of(r, "url")}\nresult: ${boxery.js.pretty(boxery.js.at(r, "result"), 0)}")
+	Answer { text, image: boxery.js.str_of(r, "shot") }
+}

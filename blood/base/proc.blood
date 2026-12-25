@@ -32,7 +32,30 @@ pub struct Cmd {
 	timeout_ms: u64 = 0,
 	/// Stop the child (SIGTERM) once this descriptor is readable: a signal watcher's; -1 for none.
 	watch_fd: i32 = -1,
+	/// Keep only about this much of the end of stdout; 0 for all of it.
+	tail: u64 = 0,
+	/// Say what it prints as it goes: each chunk's last line, as "+LINE", on this descriptor; -1 for no one.
+	progress_fd: i32 = -1,
 }
+/// The last line of TEXT with something on it, 200 characters at most.
+pub fn last_line(text: str) -> str {
+	let end = text.len
+	while end > 0 {
+		let nl = end
+		while nl > 0 && text.byte(nl - 1) != 10 { nl = nl - 1 }
+		let l = text[nl..end].trim()
+		if l.len > 0 { return boxery.utf8_cut(l, 200) }
+		end = if nl > 0 { nl - 1 } else { 0 }
+	}
+	""
+}
+/// Report TEXT's last line on FD, when there is one to hear it.
+pub fn tell(fd: i32, text: str) needs { boxery.Sys } {
+	if fd < 0 { return }
+	let l = last_line(text)
+	if l.len > 0 { boxery.write_fd(fd, "+$l\n") }
+}
+priv fn tell_from(fd: i32, all: Vec<u8>, from: u64) needs { boxery.Sys } { if fd >= 0 && from < all.len() { tell(fd, std.text.from_utf8_lossy(all.view_of()[from..all.len()])) } }
 
 /// How a child ended. `code` is what a shell would report as $? except that a signal gives `signal` too.
 pub struct Done {
@@ -263,8 +286,12 @@ pub fn run(cmd: Cmd) -> Done needs { boxery.Sys } fails { SpawnError } {
 			let n: i64 = std.os.Libc.write(fin, input.view_of()[sent..input.len()]) ?? -1
 			if n < 0 { close_raw(fin); fin = -1 } else { sent = sent + n.to_u64() }
 		}
+		let (had, had_err) = (out.len(), err.len())
 		if fout >= 0 && batch.items[1].revents != 0 && !read_more(fout, mut out, mut chunk) { close_raw(fout); fout = -1 }
 		if ferr >= 0 && batch.items[2].revents != 0 && !read_more(ferr, mut err, mut chunk) { close_raw(ferr); ferr = -1 }
+		tell_from(cmd.progress_fd, out, had)
+		tell_from(cmd.progress_fd, err, had_err)
+		if cmd.tail > 0 && out.len() > 2 * cmd.tail { let end: Vec<u8> = []; end.push_bytes(out.view_of()[out.len() - cmd.tail..out.len()]); out = end }
 		if cmd.max_output > 0 && out.len() > cmd.max_output { too_much = true; let _ = kill(s.pid, 15); break }
 	}
 	close_raw(fin)

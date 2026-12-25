@@ -60,6 +60,38 @@ pub fn body_of(h: Head) -> Body fails { boxery.Fail } {
 	Body { left, done: left == 0 }
 }
 
+/// Got: a piece of the body (perhaps an empty one, at a boundary); Wait: more input is needed; Bad: broken framing.
+pub enum Step { Got, Wait, Bad }
+/// Take the next piece of body B, 64 KiB at most, from INPUT onto INTO.
+pub fn next_piece(mut input: boxery.net.Queue, mut b: Body, mut into: Vec<u8>) -> Step {
+	if b.done { return .Got }
+	let have = input.data.view_of()[input.at..input.data.len()]
+	if have.len == 0 { return .Wait }
+	if b.chunked && b.phase != 1 {
+		let at = std.bytes.find_byte(have, 0, have.len, 10)
+		if at == have.len { return if at > 1024 { .Bad } else { .Wait } }
+		let line: str = std.text.from_utf8_lossy(have[0..at]).trim()
+		boxery.net.skip(mut input, at + 1)
+		if b.phase == 2 { if line.len > 0 { return .Bad }; b.phase = 0; return .Got }
+		if b.phase == 3 { if line.len == 0 { b.done = true }; return .Got }
+		let digits: str = boxery.before(line, ";").trim()
+		let good = digits.len > 0 && digits.len <= 12
+		for i in 0..digits.len { if !std.text.is_ascii_hexdigit(digits.byte(i)) { good = false } }
+		if !good { return .Bad }
+		b.left = boxery.hex_value(digits)
+		b.phase = if b.left == 0 { 3 } else { 1 }
+		return .Got
+	}
+	let n = if have.len < b.left { have.len } else { b.left }
+	if n > 65536 { n = 65536 }
+	b.seen = b.seen + n
+	into.push_bytes(have[0..n])
+	boxery.net.skip(mut input, n)
+	b.left = b.left - n
+	if b.left == 0 { if b.chunked { b.phase = 2 } else { b.done = true } }
+	.Got
+}
+
 priv fn percent(c: u8) -> str { let d = "0123456789ABCDEF"; let (hi, lo) = ((c >> 4).to_u64(), (c & 15).to_u64()); "%${d[hi..hi + 1]}${d[lo..lo + 1]}" }
 /// S with the bytes in EXTRA, controls, spaces and non-ASCII percent-encoded.
 priv fn escape(s: str, extra: str) -> str {

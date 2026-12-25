@@ -1,0 +1,416 @@
+/// vm_manage, vm_info, vm_lease and vm_grant for an agent's session. What they change in the session (its current
+/// VM and host, its leases) is said in `Changed`, for the front-end that keeps it.
+namespace boxery.core
+
+/// A lease a session holds, and the host it came from. expires_ms: wall clock.
+pub struct Held { name: str, id: str, ttl: i64, expires_ms: i64, host: str, dir: str }
+/// A session as a call sees it. CURRENT is on the host NAME/DIR given by current_host/current_dir.
+pub struct Session { host: str, dir: str, current: str = "", current_host: str = "", current_dir: str = "", leases: Vec<Held> = Vec.new() }
+/// What a call does to its session, as it happens.
+pub enum Changed {
+	/// VM on the call's host is current, and that host the session's.
+	Adopt { vm: str },
+	Clear,
+	/// VM on the call's host is gone: no current VM, if it was that.
+	Gone { vm: str },
+	/// The call's host is the session's, with no current VM.
+	SelectHost,
+	Leased { lease: Held },
+	Forgot { id: str },
+}
+/// Where a call says so. FD: what hears it (as JSON lines); PROGRESS: what hears status lines, -1 for no one.
+pub struct Report { fd: i32, progress: i32 = -1 }
+priv fn Report.say(r: Report, what: Changed) needs { boxery.Sys } {
+	let v = match what {
+		.Adopt { vm } => boxery.js.obj([("adopt", boxery.js.s(vm))]),
+		.Clear => boxery.js.obj([("clear", boxery.js.b(true))]),
+		.Gone { vm } => boxery.js.obj([("gone", boxery.js.s(vm))]),
+		.SelectHost => boxery.js.obj([("select", boxery.js.b(true))]),
+		.Leased { lease } => boxery.js.obj([("leased", held_json(lease))]),
+		.Forgot { id } => boxery.js.obj([("forgot", boxery.js.s(id))]),
+	}
+	boxery.write_fd(r.fd, "${v.encode()}\n")
+}
+pub fn held_json(l: Held) -> std.json.Value {
+	boxery.js.obj([("name", boxery.js.s(l.name)), ("id", boxery.js.s(l.id)), ("ttl", boxery.js.n(l.ttl)), ("expires", boxery.js.n(l.expires_ms)), ("host", boxery.js.s(l.host)), ("dir", boxery.js.s(l.dir))])
+}
+pub fn held_of(v: std.json.Value) -> Held {
+	.{ name: boxery.js.str_of(v, "name"), id: boxery.js.str_of(v, "id"), ttl: boxery.js.int_of(v, "ttl") ?? 0, expires_ms: boxery.js.int_of(v, "expires") ?? 0, host: boxery.js.str_of(v, "host"), dir: boxery.js.str_of(v, "dir") }
+}
+priv fn find_held(c: Ctx, s: Session, vm: str) -> Option<Held> {
+	for l in s.leases { if l.name == vm && l.host == c.host.name && l.dir == c.host.dir { return .Some(l.clone()) } }
+	.None
+}
+
+// ---------------------------------------------------------------- vm_info
+
+/// vm_info hosts: the registered hosts, C's marked current.
+priv fn hosts_answer(c: Ctx) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let lines: Vec<str> = ["NAME\tDESTINATION\tBACKEND\tNOTES\tPROFILE"]
+	let rows: Vec<std.json.Value> = []
+	for h in describe_hosts()? {
+		let here = h.name == c.host.name
+		let notes: Vec<str> = []
+		if h.is_default { notes.push("default") }
+		if h.same_as.len() > 0 { notes.push("same host as ${std.text.join(h.same_as, ", ")}") }
+		let dash: Vec<str> = [h.destination.clone(), h.backend.clone(), std.text.join(notes, "; ")]
+		lines.push("${h.name}${if here { " *" } else { "" }}\t${std.text.join([if d.len > 0 { d.clone() } else { "-" } for d in dash], "\t")}\t${h.dir}")
+		rows.push(boxery.js.obj([("name", boxery.js.s(h.name)), ("destination", opt_text(h.destination)), ("backend", opt_text(h.backend)), ("current", boxery.js.b(here)), ("default", boxery.js.b(h.is_default)), ("same_as", boxery.js.strs(h.same_as)), ("dir", boxery.js.s(h.dir))]))
+	}
+	lines.push("(* = this session's host; destination local = the machine running this controller; backend - = not recorded, run boxery --host NAME backend)")
+	Answer { text: std.text.join(lines, "\n"), structured: boxery.js.obj([("hosts", boxery.js.list(rows))]) }
+}
+priv fn field(key: str, v: std.json.Value) -> std.json.Value { boxery.js.obj([(key.clone(), v.clone())]) }
+/// ARGS.vm, else CURRENT.
+priv fn info_vm(args: std.json.Value, current: str) -> str fails { boxery.Fail } {
+	let v = boxery.js.at(args, "vm")
+	if v is .Null && current.len == 0 { fail boxery.err("No VM given and no current VM. Pass `vm`.") }
+	assert_name(if v is .Null { current.clone() } else { v.as_str() ?? v.encode() })?
+}
+pub fn info_action(c: Ctx, args: std.json.Value, current: str) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let action = boxery.js.str_of(args, "action")
+	match action {
+		"list" => {
+			let vms = list_vms(c, false, .{})?
+			let shown = if current.len > 0 { current.clone() } else { "(none)" }
+			Answer { text: "${format_vms(c, vms)}\ncurrent: $shown (host: ${c.host.name})", structured: boxery.js.obj([("vms", boxery.js.list(vms)), ("current", opt_text(current)), ("host", boxery.js.s(c.host.name))]) }
+		},
+		"shapes" => { let v = host_json(c, ["shapes"])?; Answer { text: format_shapes(v), structured: v } },
+		"grants" => {
+			let vm = info_vm(args, current)?
+			let g = vm_grants(c, vm)?
+			Answer { text: format_grants(vm, g), structured: boxery.js.obj([("vm", boxery.js.s(vm)), ("grants", boxery.js.list([grant_json(x) for x in g]))]) }
+		},
+		"snaps" => {
+			let vm = info_vm(args, current)?
+			let v = host_json(c, ["snaps", vm.clone()])?
+			Answer { text: format_images(v, "name", "no snapshots of $vm"), structured: boxery.js.obj([("vm", boxery.js.s(vm)), ("snapshots", v.clone())]) }
+		},
+		"images" => { let v = host_json(c, ["images"])?; Answer { text: format_images(v, "image", "no images (snapshots) on the host"), structured: field("images", v) } },
+		"version" => { let v = versions(.Some(c.clone())); Answer { text: format_versions(v), structured: versions_json(v) } },
+		"capabilities" => { let v = host_json(c, ["capabilities"])?; Answer { text: boxery.js.pretty(v, 0), structured: field("capabilities", v) } },
+		"host_stats" => { let v = boxery.js.parse(host_stats(c.host, c.config, ["--json"])?)?; Answer { text: v.encode(), structured: field("stats", v) } },
+		"hosts" => hosts_answer(c)?,
+		_ => { fail unknown_action(args) },
+	}
+}
+priv fn unknown_action(args: std.json.Value) -> boxery.Fail {
+	let a = boxery.js.at(args, "action")
+	boxery.err("unknown action ${if a is .Null { "undefined" } else { a.as_str() ?? a.encode() }}")
+}
+priv fn is_info(action: str) -> bool { match action { "list" | "shapes" | "grants" | "snaps" | "images" | "version" | "hosts" | "capabilities" | "host_stats" => true, _ => false } }
+
+// ---------------------------------------------------------------- vm_manage
+
+pub fn new_name() -> str needs { boxery.Sys } fails { boxery.Fail } { "pi-${boxery.random_hex(3)?}" }
+/// The VM ARGS name, which ACTION must have.
+priv fn need_vm(args: std.json.Value, action: str) -> str fails { boxery.Fail } {
+	let v = boxery.js.at(args, "vm")
+	if v is .Null || (v.as_str() ?? "-").len == 0 { fail boxery.err("$action needs `vm`, the VM to act on") }
+	assert_name(v.as_str() ?? v.encode())?
+}
+priv fn has(args: std.json.Value, key: str) -> bool { args.get_view(key) is .Some(_) }
+/// ARGS[KEY] when it is there and says something (JavaScript's truthiness).
+priv fn given(args: std.json.Value, key: str) -> bool {
+	match boxery.js.at(args, key) { .Null => false, .Bool { value } => value, .Str { value } => value.len > 0, .Number(_) => (boxery.js.at(args, key).as_f64() ?? 0.0) != 0.0, _ => true }
+}
+priv fn text_arg(args: std.json.Value, key: str) -> str { let v = boxery.js.at(args, key); if v is .Null { "" } else { v.as_str() ?? v.encode() } }
+priv fn size_of(args: std.json.Value) -> Size fails { boxery.Fail } {
+	let z = Size { shape: text_arg(args, "shape") }
+	for k in ["cpus", "mem", "disk"] {
+		let v = boxery.js.at(args, k)
+		if v is .Null { continue }
+		let n = if v is .Number(_) { v.as_i64() ?? 0 } else { 0 }
+		if n < 1 { fail boxery.err("$k must be a positive integer") }
+		match k { "cpus" => { z.cpus = "$n" }, "mem" => { z.mem = "$n" }, _ => { z.disk = "$n" } }
+	}
+	if z.shape.len > 0 && !boxery.is_name(z.shape) { fail boxery.err("invalid shape name: ${z.shape}") }
+	z
+}
+/// Make sure VM exists (create it if not) and answers over ssh.
+priv fn ensure_vm(c: Ctx, vm: str, progress: i32) needs { boxery.Sys } fails { boxery.Fail } {
+	if !list_vms(c, false, .{})?.any({ v => boxery.js.str_of(v, "name") == vm }) {
+		boxery.proc.tell(progress, "boxery: creating VM \"$vm\" (~15s)…")
+		let log = Log {}
+		let _ = new_vm(c, vm, .{}, .{ timeout_ms: 300000 }, mut log)?
+	}
+	let _ = ssh_ok(c, vm, "true", .{ timeout_ms: 30000 })?
+}
+/// The end of what the host wrote on stderr: a long run (build-base) writes too much for a tool's answer. The last
+/// 40 lines, each \r-redrawn one (progress bars) as it ended.
+priv fn host_said(raw: str) -> str {
+	let lines = std.text.split(raw.trim(), "\n")
+	let from = if lines.len() > 40 { lines.len() - 40 } else { 0 }
+	let out: Vec<str> = []
+	for i in from..lines.len() {
+		let last: str = ""
+		for p in std.text.split(lines[i], "\r") { if p.len > 0 { last = p.clone() } }
+		out.push(last)
+	}
+	std.text.join(out, "\n")
+}
+/// Do a lifecycle action: what the host printed (its stdout, then its stderr, where it reports most results) and the
+/// grant notes, as one text. A failure says which operation failed, with the host's last lines.
+priv fn operate(c: Ctx, args: std.json.Value, action: str, vm: str, progress: i32) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let tmp = boxery.env("TMPDIR")
+	let file = "${if tmp.len > 0 { tmp } else { "/tmp" }}/boxery-said-${boxery.random_hex(12)?}"
+	let _ = boxery.fs.create_new(file, "")?
+	defer { let _ = try boxery.fs.remove(file) }
+	let log = Log {}
+	let r = try lifecycle(c, args, action, vm, .{ progress_fd: progress, transcript: file.clone() }, mut log)
+	let raw = boxery.fs.read(file) ?? ""
+	let said = host_said(raw)
+	let parts: Vec<str> = []
+	match r {
+		.Ok(out) => { parts.append_cloned([out.clone(), said]) },
+		.Err(e) => {
+			// (The host's own failure is its stderr; ours is said as it is.)
+			let why = std.text.split(if said.len > 0 && raw.trim().ends_with(e.msg) { said } else { e.msg.clone() }, "\n")
+			let from = if why.len() > 20 { why.len() - 20 } else { 0 }
+			parts.push("boxery $action${if vm.len > 0 { " $vm" } else { "" }}: ${std.text.join([why[i].clone() for i in from..why.len()], "\n")}")
+		},
+	}
+	parts.append_cloned(log.lines)
+	let text = std.text.join([p.clone() for p in parts if p.len > 0], "\n").trim()
+	if r is .Err(_) { fail boxery.err(text) }
+	text
+}
+priv fn lifecycle(c: Ctx, args: std.json.Value, action: str, vm: str, how: Call, mut log: Log) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let h = how.clone()
+	h.timeout_ms = match action { "fork" => 900000, "resize" | "snap" | "revert" => 600000, "build-base" => 1800000, "new" | "start" | "stop" => 300000, _ => 120000 }
+	let snapshot = text_arg(args, "snapshot")
+	match action {
+		"fork" => fork_vm(c, vm, fork_names(args)?, size_of(args)?, [], h, mut log)?,
+		"new" => new_vm(c, vm, .{ size: size_of(args)?, from: if given(args, "from") { assert_image(text_arg(args, "from"))? } else { "" }, headless: given(args, "headless"), auto_delete: given(args, "autoDelete") }, h, mut log)?,
+		"rm" => rm_vm(c, vm, h)?,
+		"start" => start_vm(c, vm, h, mut log)?,
+		"stop" => stop_vm(c, vm, h)?,
+		"auto-delete" => auto_delete_vm(c, vm, boxery.js.int_of(args, "days") ?? -1, h)?,
+		"resize" => resize_vm(c, vm, size_of(args)?, h, mut log)?,
+		"snap" => snap_vm(c, vm, snapshot, h)?,
+		"revert" => revert_vm(c, vm, snapshot, h, mut log)?,
+		"snap-rm" => snap_rm(c, vm, snapshot, h)?,
+		_ => host_run(c, ["build-base"], h)?,
+	}
+}
+/// fork's `to`: one name or a list.
+priv fn fork_names(args: std.json.Value) -> Vec<str> fails { boxery.Fail } {
+	let to = boxery.js.at(args, "to")
+	let names: Vec<str> = if to is .List { .. } { [x.as_str() ?? x.encode() for x in boxery.js.items(to)] } else { [text_arg(args, "to")] }
+	let out: Vec<str> = []
+	for n in names { out.push(assert_name(n)?) }
+	if out.len() > 8 { fail boxery.err("fork: at most 8 copies at once") }
+	out
+}
+/// What is wrong with ARGS, before anything runs.
+priv fn check_manage(args: std.json.Value, action: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let auto = boxery.js.at(args, "autoDelete")
+	let days = boxery.js.at(args, "days")
+	// Each works with one action. Ignored elsewhere, {action:"auto-delete", autoDelete:false} would turn it on.
+	// (Harmless values elsewhere pass: some clients fill in every parameter.)
+	if !(auto is .Null) && (action == "auto-delete" || (given(args, "autoDelete") && action != "new")) { fail boxery.err("autoDelete is for new; for an existing VM use action:'auto-delete' with days (0 keeps the VM)") }
+	if (given(args, "days") && action != "auto-delete") || (days is .Number(_) && action == "new" && given(args, "autoDelete")) { fail boxery.err("days is for action:'auto-delete'; new with autoDelete:true uses 7 days") }
+	match action {
+		"auto-delete" => { if !(days is .Null) && (if days is .Number(_) { days.as_i64() ?? -1 } else { -1 }) < 0 { fail boxery.err("days must be a whole number (0 turns auto-delete off)") } },
+		"resize" => { let z = size_of(args)?; if z.cpus.len + z.mem.len + z.disk.len == 0 { fail boxery.err("resize needs cpus, mem and/or disk") } },
+		"revert" | "snap-rm" => { let _ = assert_snap(text_arg(args, "snapshot"))? },
+		"snap" => { if given(args, "snapshot") { let _ = assert_snap(text_arg(args, "snapshot"))? } },
+		"new" => { let _ = size_of(args)?; if given(args, "from") { let _ = assert_image(text_arg(args, "from"))? } },
+		"fork" => { let _ = size_of(args)?; if given(args, "to") { let _ = fork_names(args)? } },
+		_ => {},
+	}
+}
+
+pub fn manage_action(c: Ctx, args: std.json.Value, s: Session, r: Report) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let action = boxery.js.str_of(args, "action")
+	match action {
+		"use" => {
+			let vm = need_vm(args, action)?
+			ensure_vm(c, vm, r.progress)?
+			let applied = try apply_grants(c, vm)
+			r.say(.Adopt { vm: vm.clone() })
+			Answer { text: "current VM: $vm${if applied is .Err(e) { "\ngrants not applied: ${e.msg}" } else { "" }}" }
+		},
+		"none" => { r.say(.Clear); Answer { text: "no current VM" } },
+		"new" => {
+			let vm = if given(args, "vm") { need_vm(args, action)? } else { new_name()? }
+			check_manage(args, action)?
+			let out = operate(c, args, action, vm, r.progress)?
+			let use = given(args, "use")
+			if use { r.say(.Adopt { vm: vm.clone() }) }
+			Answer { text: "$out${if use { "\ncurrent VM: $vm" } else { "" }}" }
+		},
+		"rm" => {
+			let vm = need_vm(args, action)?
+			if find_held(c, s, vm) is .Some(_) { fail boxery.err("$vm is leased from the pool; release it with vm_lease {action:\"release\"}") }
+			check_manage(args, action)?
+			let out = operate(c, args, action, vm, r.progress)?
+			r.say(.Gone { vm: vm.clone() })
+			Answer { text: out }
+		},
+		"host" => {
+			if !given(args, "host") { fail boxery.err("host selection requires host:NAME") }
+			r.say(.SelectHost)
+			Answer { text: "current host: ${c.host.name}; no current VM" }
+		},
+		"host_add" => add_host(c, args, r)?,
+		"host_rm" => {
+			if has(args, "host") { fail boxery.err("host_rm takes the host's alias as name, not host") }
+			let name = assert_host(text_arg(args, "name"))?
+			let log = Log {}
+			if (try change_registry(.Remove { name: name.clone() }, mut log)) is .Err(e) { fail boxery.err("host rm $name: ${e.msg}") }
+			let out = std.text.join(log.lines, "\n").trim()
+			// Resolved sessions keep their profile directory; say so when this session is one of them.
+			Answer { text: "$out${if s.host == name { "\nthis session still uses $name until you select another host" } else { "" }}" }
+		},
+		"fork" | "start" | "stop" | "auto-delete" | "resize" | "snap" | "revert" | "snap-rm" => {
+			check_manage(args, action)?
+			let vm = need_vm(args, action)?
+			let a = args.clone()
+			if action == "fork" && !given(args, "to") { boxery.js.set(mut a, "to", boxery.js.s(new_name()?)) }
+			Answer { text: operate(c, a, action, vm, r.progress)? }
+		},
+		"build-base" => { check_manage(args, action)?; Answer { text: operate(c, args, action, "", r.progress)? } },
+		_ => {
+			if is_info(action) { fail boxery.err("vm_manage has no $action; use vm_info {action:\"$action\"}") }
+			fail unknown_action(args)
+		},
+	}
+}
+priv fn add_host(c: Ctx, args: std.json.Value, r: Report) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	if has(args, "host") { fail boxery.err("host_add takes the new host's alias as name, not host") }
+	let name = assert_host(text_arg(args, "name"))?
+	let dest = text_arg(args, "dest")
+	if !valid_dest(dest) { fail boxery.err("invalid destination \"$dest\" (local, or an ssh destination such as user@host)") }
+	let (backend, profile) = (text_arg(args, "backend"), text_arg(args, "profile"))
+	if has(args, "backend") && !(boxery.js.at(args, "backend") is .Null) && !boxery.is_name(backend) { fail boxery.err("invalid backend \"$backend\"") }
+	if has(args, "profile") && !(boxery.js.at(args, "profile") is .Null) && !boxery.is_name(profile) { fail boxery.err("invalid host profile \"$profile\"") }
+	let log = Log { progress_fd: r.progress }
+	let added = try change_registry(.Add { name: name.clone(), dest, opts: .{ backend, host_profile: profile } }, mut log)
+	let said = std.text.join(log.lines, "\n").trim()
+	if added is .Err(e) { fail boxery.err("host add $name: ${e.msg}${if said.len > 0 { "\n$said" } else { "" }}") }
+	if given(args, "buildBase") {
+		let h = resolve_host(name)?
+		let there = Ctx { host: h.clone(), config: load_config(h, "")?, client: c.client.clone(), watch_fd: c.watch_fd }
+		said = "$said\n${operate(there, args, "build-base", "", r.progress)?}"
+	}
+	Answer { text: "$said\nselect it with vm_manage {action:\"host\", host:\"$name\"}" }
+}
+
+// ---------------------------------------------------------------- vm_lease
+
+priv fn lease_seconds(args: std.json.Value, key: str, other: i64, min: i64, max: i64) -> i64 fails { boxery.Fail } {
+	let v = boxery.js.at(args, key)
+	if v is .Null { return other }
+	let n = if v is .Number(_) { v.as_i64() ?? -1 } else { -1 }
+	if n < min || n > max { fail boxery.err("$key must be a whole number of seconds, $min–$max") }
+	n
+}
+/// Extend lease L; its new record. The lease is forgotten when that fails: the VM may already be someone else's.
+pub fn renew_held(c: Ctx, l: Held, ttl: i64) -> Held needs { boxery.Sys } fails { boxery.Fail } {
+	let _ = try { renew_lease(c, l.id, "$ttl", .{})? } catch { e => fail e.why }
+	let out = l.clone()
+	out.ttl = ttl
+	out.expires_ms = boxery.now_ms() + ttl * 1000
+	out
+}
+pub fn lease_action(c: Ctx, args: std.json.Value, s: Session, current: str, r: Report) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let action = boxery.js.str_of(args, "action")
+	let target = text_arg(args, "vm")
+	if boxery.js.at(args, "vm") is .Null { target = current.clone() }
+	match action {
+		"acquire" => {
+			let ttl = lease_seconds(args, "ttl", 1800, 60, 28800)?
+			let wait = lease_seconds(args, "wait", 60, 0, 3600)?
+			let log = Log {}
+			let l = try { acquire_lease(c, "$ttl", "$wait", default_holder(), .{}, mut log)? } catch { e => fail e.why }
+			r.say(.Leased { lease: .{ name: l.name.clone(), id: l.id.clone(), ttl, expires_ms: boxery.now_ms() + ttl * 1000, host: c.host.name.clone(), dir: c.host.dir.clone() } })
+			let use = !(boxery.js.at(args, "use") is .Bool { value: false })
+			if use { r.say(.Adopt { vm: l.name.clone() }) }
+			Answer { text: "leased ${l.name} (lease ${l.id}, ttl ${ttl}s, renewed automatically while this session is active)${if use { "\ncurrent VM: ${l.name}" } else { "" }}" }
+		},
+		"renew" => {
+			let name = assert_name(target)?
+			let l = find_held(c, s, name) ?? fail boxery.err("this session holds no lease on $name")
+			let ttl = lease_seconds(args, "ttl", l.ttl, 60, 28800)?
+			match try renew_held(c, l, ttl) {
+				.Ok(n) => r.say(.Leased { lease: n.clone() }),
+				.Err(e) => { r.say(.Forgot { id: l.id.clone() }); fail boxery.err("lease on $name is gone (${e.msg}); the VM may already be reset") },
+			}
+			Answer { text: "renewed $name for ${ttl}s" }
+		},
+		"release" => {
+			let name = assert_name(target)?
+			let l = find_held(c, s, name) ?? fail boxery.err("this session holds no lease on $name")
+			r.say(.Forgot { id: l.id.clone() })
+			let log = Log {}
+			let _ = release_lease(c, l.id, .{ timeout_ms: 180000 }, mut log)?
+			if current == name { r.say(.Clear) }
+			Answer { text: "released $name; the host resets it to its clean image${if current == name { "\nno current VM" } else { "" }}" }
+		},
+		"list" => {
+			if s.leases.len() == 0 { return Answer { text: "this session holds no leases" } }
+			let now = boxery.now_ms()
+			Answer { text: std.text.join(["${l.name}\t${l.id}\texpires in ${if l.expires_ms > now { (l.expires_ms - now + 500) / 1000 } else { 0 }}s (ttl ${l.ttl}s, renewed automatically)${if l.name == current { "\tcurrent" } else { "" }}" for l in s.leases], "\n") }
+		},
+		_ => { fail unknown_action(args) },
+	}
+}
+
+// ---------------------------------------------------------------- vm_grant
+//
+// An agent asks; the user decides in a prompt the front-end shows, which the agent cannot answer. Only what
+// `boxery grant` could add without a --cmd is requestable: a command run on the user's machine is theirs to write.
+
+priv fn granted_already(g: Spec, grants: Vec<Grant>) -> bool needs { boxery.Sys } {
+	if g.kind == "github" {
+		for h in ["github.com", "api.github.com"] { if !grants.any({ x => x.kind == "http" && x.host == h && (!x.readonly || g.readonly) }) { return false } }
+		return true
+	}
+	for x in grants {
+		if x.kind != g.kind { continue }
+		let same = match g.kind {
+			"ssh-agent" => true,
+			"llm" => x.provider == g.provider,
+			"env" => x.var == g.var,
+			// A stored file grant counts by the file it reads now: the CLI stores paths as given.
+			"file" => boxery.fs.real(x.local) == g.local && x.remote == "$VM_HOME/${g.remote}",
+			_ => false,
+		}
+		if same { return true }
+	}
+	false
+}
+/// What the user made of a prompt.
+pub enum Verdict { Accept, Decline, Cancel, Busy, Failed { why: str }, Aborted }
+/// The first half of vm_grant: the prompt to show, or the answer when there is nothing to ask.
+/// CAN_ASK: the front-end can prompt; without that the user gets the command.
+pub enum Asking { Done { answer: Answer }, Ask { prompt: str, spec: Spec } }
+pub fn grant_request(c: Ctx, vm: str, args: std.json.Value, can_ask: bool) -> Asking needs { boxery.Sys } fails { boxery.Fail } {
+	let g = parse_grant(c, .{ spec: text_arg(args, "spec"), readonly: given(args, "readonly") })?
+	let command = grant_command("grant", vm, c.host.name, g)
+	if g.kind == "env" && !boxery.env_vars().contains_str(g.var) {
+		return .Done { answer: .{ text: "$$${g.var} isn't set where boxery runs, so there is nothing to grant. Ask the user to grant it from a command that prints the value, e.g.:\n  $command --cmd '…'", is_error: true } }
+	}
+	if granted_already(g, list_grants(c, vm)?) {
+		return .Done { answer: .{ text: "$vm already has ${g.spec}; login shells (and vm_bash) have it. If it still fails, the problem is elsewhere: tell the user what you saw." } }
+	}
+	if !can_ask { return .Done { answer: .{ text: "This client can't show the user an approval prompt, so nothing was granted. ${manual(command)}", is_error: true } } }
+	.Ask { prompt: grant_prompt(c, vm, g, text_arg(args, "reason")), spec: g }
+}
+priv fn manual(command: str) -> str { "Ask the user to run this on their machine:\n  $command" }
+/// The second half: act on the user's answer.
+pub fn grant_answered(c: Ctx, vm: str, g: Spec, v: Verdict) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let no: str = match v {
+		.Accept => {
+			let out = add_grants(c, vm, [g.clone()])?
+			return .{ text: "The user approved: $vm now has ${g.spec}. New login shells (vm_bash runs one) pick it up.\n$out" }
+		},
+		.Aborted => { fail boxery.err("aborted") },
+		.Busy => { return .{ text: "Another grant request is waiting for the user's answer. Wait for it before asking again.", is_error: true } },
+		.Failed { why } => { return .{ text: "The approval prompt failed ($why), so nothing was granted. ${manual(grant_command("grant", vm, c.host.name, g))}", is_error: true } },
+		.Decline => "declined",
+		.Cancel => "dismissed",
+	}
+	.{ text: "The user $no the request; $vm did not get ${g.spec}. Don't ask for it again unless the user brings it up, and don't get it into the VM another way (vm_copy, vm_write, vm_bash): carry on without it, or ask them how to proceed." }
+}

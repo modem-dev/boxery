@@ -1,0 +1,767 @@
+/// boxery's MCP server: the vm_* tools over stdio (the default) or Streamable HTTP (`--http`, at /mcp).
+///
+/// One thread, one poll loop. Each tools/call is a child process (mcp/tool.blood), so calls run at once, one that
+/// crashes fails alone, and the loop never waits. Sessions, leases, progress and prompts are kept here.
+namespace boxery.mcp
+
+priv const UI_EXT: str = "io.modelcontextprotocol/ui"
+priv const UI_MIME: str = "text/html;profile=mcp-app"
+priv const VIEW_URI: str = "ui://boxery/desktop"
+/// At most one status line this often per call, and one with the elapsed time when a call was quiet this long.
+priv const PROGRESS_MS: u64 = 1000
+priv const HEARTBEAT_MS: u64 = 5000
+priv const MAX_BODY: u64 = 33554432
+/// Calls and connections at once: what the poll set holds.
+priv const MAX_CALLS: u64 = 340
+priv const MAX_CONNS: u64 = 300
+
+/// How the server was started.
+priv struct Options {
+	host: boxery.core.Host, vm: str, ui: bool, local: boxery.core.Local, copy_root: str,
+	listen: str, token: str, no_auth: bool, users: Vec<str>, origins: Vec<str>, version: str,
+}
+/// One client's session. renew: when each lease (by id) is next extended.
+priv struct Session {
+	id: str, s: boxery.core.Session, version: str = "2024-11-05", client: str = "", ui: bool = false, elicit: bool = false,
+	seq: i64 = 0, active: u64 = 0, renew: Map<str, u64> = Map.new(),
+}
+@derive(Copy, Eq) priv enum Work { Tool, Renew, Release }
+/// A call under way. CONN and SLOT: which HTTP request it answers part of (conn 0: stdio).
+priv struct Call {
+	work: Work, session: str, conn: u64 = 0, slot: u64 = 0, id: std.json.Value = std.json.Value.Null, tool: str = "",
+	pid: i32 = -1, to: i32 = -1, from: i32 = -1, send: boxery.net.Queue = boxery.net.Queue {}, got: Vec<u8> = Vec.new(),
+	token: std.json.Value = std.json.Value.Null, notify: bool = false, started: u64 = 0, last: u64 = 0, tick: u64 = 0, n: i64 = 0,
+	/// The host it works on, and that host's profile directory.
+	host: str = "", dir: str = "",
+	/// The prompt being shown for it.
+	asked: str = "", result: Option<std.json.Value> = Option<std.json.Value>.None, lease: Option<boxery.core.Held> = Option<boxery.core.Held>.None, over: bool = false,
+	/// It holds the host registry, so the server stops it and waits before it exits.
+	registry: bool = false,
+}
+/// An HTTP connection, for one request at a time.
+priv struct Conn {
+	id: u64, fd: i32, input: boxery.net.Queue = boxery.net.Queue {}, output: boxery.net.Queue = boxery.net.Queue {}, eof: bool = false, closed: bool = false,
+	deadline: u64 = 0, keep: bool = true, minor: i64 = 1, body: boxery.proxy.Body = boxery.proxy.Body {},
+	/// reading a head; taking the body in; waiting for calls; answered.
+	phase: u8 = 0,
+	text: Vec<u8> = Vec.new(), session: str = "", accept: str = "", stream: bool = false, batch: bool = false,
+	answers: Vec<Option<std.json.Value>> = Vec.new(), left: u64 = 0, deleting: bool = false, ids: Vec<str> = Vec.new(),
+}
+priv struct Server {
+	o: Options, table: Vec<std.json.Value>, sessions: Vec<Session> = Vec.new(), calls: Vec<Call> = Vec.new(), conns: Vec<Conn> = Vec.new(),
+	/// stdout, in stdio mode.
+	out: boxery.net.Queue = boxery.net.Queue {}, broken: bool = false,
+	/// How wide the screen was in each VM's last screenshot.
+	screens: Map<str, i64> = Map.new(), next_conn: u64 = 1, closing: bool = false,
+}
+
+priv fn log(s: str) needs { boxery.Sys } { boxery.eprint("[boxery-mcp] $s\n") }
+priv fn rpc(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+	let all: Vec<(str, std.json.Value)> = [("jsonrpc", boxery.js.s("2.0"))]
+	for f in fields { all.push((f.0.clone(), f.1.clone())) }
+	boxery.js.obj(all)
+}
+priv fn rpc_error(id: std.json.Value, code: i64, message: str) -> std.json.Value {
+	rpc([("id", id.clone()), ("error", boxery.js.obj([("code", boxery.js.n(code)), ("message", boxery.js.s(message))]))])
+}
+/// JSON as JavaScript would put it in a message.
+priv fn shown(v: std.json.Value) -> str { if v is .Null { "undefined" } else { v.as_str() ?? v.encode() } }
+
+// ---------------------------------------------------------------- sessions
+
+priv fn session_at(sv: Server, id: str) -> i64 { for i in 0..sv.sessions.len() { if sv.sessions[i].id == id { return i.to_i64() } }; -1 }
+priv fn new_session(mut sv: Server) -> str needs { boxery.Sys } {
+	let id = boxery.uuid() ?? "${boxery.now_ms()}"
+	let h = sv.o.host.clone()
+	let vm = sv.o.vm.clone()
+	let has = vm.len > 0
+	sv.sessions.push(.{ id: id.clone(), active: boxery.mono_ms(), s: .{ host: h.name.clone(), dir: h.dir.clone(), current: vm, current_host: if has { h.name.clone() } else { "" }, current_dir: if has { h.dir.clone() } else { "" } } })
+	id
+}
+/// Forget session ID and give its leases back (the host resets those VMs). CONN waits for that.
+priv fn end_session(mut sv: Server, id: str, conn: u64) -> u64 needs { boxery.Sys } {
+	let at = session_at(sv, id)
+	if at < 0 { return 0 }
+	let ended = sv.sessions.remove(at.to_u64()) ?? return 0
+	let n: u64 = 0
+	for l in ended.s.leases { if keep_lease(mut sv, .Release, l, id, conn) { n = n + 1 } }
+	n
+}
+/// Start extending lease L, or giving it back.
+priv fn keep_lease(mut sv: Server, work: Work, l: boxery.core.Held, session: str, conn: u64) -> bool needs { boxery.Sys } {
+	let c = Call { work, session: session.clone(), conn, lease: .Some(l.clone()) }
+	launch(mut sv, move c, boxery.js.obj([("tool", boxery.js.s(if work == .Renew { "renew" } else { "release" })), ("lease", boxery.core.held_json(l))]))
+}
+/// Extend the leases that are due, while their session is in use: a call is running, or something came within the
+/// TTL. An abandoned one's leases run out, and the host resets the VMs.
+priv fn renew_due(mut sv: Server, now: u64) needs { boxery.Sys } {
+	let due: Vec<(boxery.core.Held, str)> = []
+	for i in 0..sv.sessions.len() {
+		let id = sv.sessions[i].id.clone()
+		let busy = sv.calls.any({ c => c.work == .Tool && c.session == id })
+		for l in sv.sessions[i].s.leases.clone() {
+			if now < (sv.sessions[i].renew.lookup_str(l.id) ?? 0) { continue }
+			sv.sessions[i].renew.insert(l.id.clone(), now + renew_after(l.ttl))
+			if busy || now - sv.sessions[i].active < l.ttl.to_u64() * 1000 { due.push((l.clone(), id.clone())) }
+		}
+	}
+	for (l, id) in due { let _ = keep_lease(mut sv, .Renew, l, id, 0) }
+}
+priv fn renew_after(ttl: i64) -> u64 { (if ttl > 60 { ttl * 1000 / 3 } else { 20000 }).to_u64() }
+
+// ---------------------------------------------------------------- calls
+
+/// Start C's process with REQ. False when it can't be.
+priv fn launch(mut sv: Server, move c: Call, req: std.json.Value) -> bool needs { boxery.Sys } {
+	let self_bin = boxery.env("BOXERY_SELF")
+	let call = move c
+	let child = (try boxery.proc.start(.{ argv: [self_bin, "mcp-tool"], env: boxery.env_list(boxery.env_vars()), stdin: .Bytes { bytes: [] }, detached: true })).ok() ?? return false
+	call.pid = child.pid
+	call.to = child.stdin
+	call.from = child.stdout
+	let _ = try std.os.fcntl_nonblocking(child.stdin, true)
+	call.started = boxery.mono_ms()
+	call.tick = call.started + PROGRESS_MS
+	boxery.net.put(mut call.send, "${req.encode()}\n")
+	sv.calls.push(move call)
+	true
+}
+/// Pass a message to the client on C's channel: stdout, or its HTTP request's event stream.
+priv fn send(mut sv: Server, conn: u64, m: std.json.Value) {
+	if conn == 0 { return boxery.net.put(mut sv.out, "${m.encode()}\n") }
+	for i in 0..sv.conns.len() { if sv.conns[i].id == conn && sv.conns[i].stream { event(mut sv.conns[i], m) } }
+}
+priv fn event(mut c: Conn, m: std.json.Value) { chunk(mut c, "event: message\ndata: ${m.encode()}\n\n") }
+priv fn chunk(mut c: Conn, text: str) { boxery.net.put(mut c.output, if c.minor == 1 { "${hex(text.len)}\r\n$text\r\n" } else { text.clone() }) }
+priv fn hex(n: u64) -> str {
+	let out: str = ""
+	let left = n
+	loop { let d = left % 16; out = "${"0123456789abcdef"[d..d + 1]}$out"; left = left / 16; if left == 0 { return out }; continue }
+}
+priv fn progress(mut sv: Server, i: u64, message: str, now: u64) {
+	sv.calls[i].last = now
+	sv.calls[i].n = sv.calls[i].n + 1
+	let (conn, token, n) = (sv.calls[i].conn, sv.calls[i].token.clone(), sv.calls[i].n)
+	send(mut sv, conn, rpc([("method", boxery.js.s("notifications/progress")), ("params", boxery.js.obj([("progressToken", token), ("progress", boxery.js.n(n)), ("message", boxery.js.s(message))]))]))
+}
+
+/// Something the child said: LINE.
+priv fn hear(mut sv: Server, i: u64, line: str) needs { boxery.Sys } {
+	let now = boxery.mono_ms()
+	if line.starts_with("+") {
+		if !(sv.calls[i].token is .Null) && sv.calls[i].notify && (sv.calls[i].n == 0 || now - sv.calls[i].last >= PROGRESS_MS) { progress(mut sv, i, line[1..line.len].clone(), now) }
+		return
+	}
+	let v = boxery.js.parse(line) ?? return
+	if v.get_view("done") is .Some(d) {
+		let r = d.to_owned()
+		let shot = boxery.js.str_of(r, "shot")
+		if shot.len > 0 { sv.screens.insert(shot, boxery.js.int_of(r, "screen") ?? 1600) }
+		sv.calls[i].result = .Some(r)
+		return
+	}
+	if boxery.js.at(v, "ask").as_str() is .Some(prompt) { return show_prompt(mut sv, i, prompt) }
+	let at = session_at(sv, sv.calls[i].session)
+	let leased = boxery.js.at(v, "leased")
+	if at < 0 {
+		// The session ended while this lease was being acquired: nobody holds it.
+		if !(leased is .Null) && sv.calls[i].work == .Tool { let id = sv.calls[i].session.clone(); let _ = keep_lease(mut sv, .Release, boxery.core.held_of(leased), id, 0) }
+		return
+	}
+	let k = at.to_u64()
+	let host = (sv.calls[i].host.clone(), sv.calls[i].dir.clone())
+	if !(leased is .Null) {
+		let l = boxery.core.held_of(leased)
+		let kept = [x.clone() for x in sv.sessions[k].s.leases if x.id != l.id]
+		// (A renewal that finished after the lease was given back doesn't bring it back.)
+		if sv.calls[i].work == .Renew && kept.len() == sv.sessions[k].s.leases.len() { return }
+		sv.sessions[k].renew.insert(l.id.clone(), now + renew_after(l.ttl))
+		kept.push(l)
+		sv.sessions[k].s.leases = kept
+	}
+	else if boxery.js.at(v, "forgot").as_str() is .Some(id) { sv.sessions[k].s.leases = [x.clone() for x in sv.sessions[k].s.leases if x.id != id] }
+	else if boxery.js.at(v, "adopt").as_str() is .Some(vm) {
+		sv.sessions[k].s.host = host.0.clone()
+		sv.sessions[k].s.dir = host.1.clone()
+		set_current(mut sv.sessions[k], vm, host.0, host.1)
+	}
+	else if boxery.js.is_true(v, "clear") { set_current(mut sv.sessions[k], "", "", "") }
+	else if boxery.js.is_true(v, "select") {
+		sv.sessions[k].s.host = host.0.clone()
+		sv.sessions[k].s.dir = host.1.clone()
+		set_current(mut sv.sessions[k], "", "", "")
+	}
+	else if boxery.js.at(v, "gone").as_str() is .Some(vm) { drop_current(mut sv.sessions[k], vm, host.0, host.1) }
+}
+priv fn set_current(mut s: Session, vm: str, host: str, dir: str) { s.s.current = vm.clone(); s.s.current_host = host.clone(); s.s.current_dir = dir.clone() }
+priv fn drop_current(mut s: Session, vm: str, host: str, dir: str) { if s.s.current == vm && s.s.current_host == host && s.s.current_dir == dir { set_current(mut s, "", "", "") } }
+
+/// Ask the user, for call I: an elicitation with no fields, only accept or decline. One at a time per session.
+priv fn show_prompt(mut sv: Server, i: u64, message: str) needs { boxery.Sys } {
+	let (id, conn) = (sv.calls[i].session.clone(), sv.calls[i].conn)
+	let at = session_at(sv, id)
+	if at < 0 || sv.calls.any({ c => c.session == id && c.asked.len > 0 }) { boxery.net.put(mut sv.calls[i].send, "{\"busy\":true}\n"); return }
+	let k = at.to_u64()
+	sv.sessions[k].seq = sv.sessions[k].seq + 1
+	let ask = "boxery-${sv.sessions[k].seq}"
+	sv.calls[i].asked = ask.clone()
+	let params: Vec<(str, std.json.Value)> = []
+	if sv.sessions[k].version >= "2025-11-25" { params.push(("mode", boxery.js.s("form"))) }
+	params.append_move([("message", boxery.js.s(message)), ("requestedSchema", boxery.js.obj([("type", boxery.js.s("object")), ("properties", boxery.js.obj([]))]))])
+	send(mut sv, conn, rpc([("id", boxery.js.s(ask)), ("method", boxery.js.s("elicitation/create")), ("params", boxery.js.obj(params))]))
+}
+/// The client answered a prompt.
+priv fn answered(mut sv: Server, session: str, m: std.json.Value) {
+	let id = boxery.js.str_of(m, "id")
+	if id.len == 0 { return }
+	for i in 0..sv.calls.len() {
+		if sv.calls[i].session != session || sv.calls[i].asked != id { continue }
+		sv.calls[i].asked = ""
+		let e = boxery.js.at(m, "error")
+		let said = if !(e is .Null) { let why = boxery.js.str_of(e, "message"); ("failed", if why.len > 0 { why } else { "client error" }) } else { ("answer", boxery.js.str_of(boxery.js.at(m, "result"), "action")) }
+		boxery.net.put(mut sv.calls[i].send, "${boxery.js.obj([(said.0, boxery.js.s(said.1))]).encode()}\n")
+	}
+}
+/// Stop call I, if it is one that can be stopped halfway: a VM operation on the host runs to its end.
+priv fn cancel(mut sv: Server, i: u64) needs { boxery.Sys } {
+	if sv.calls[i].asked.len > 0 {
+		let (conn, ask) = (sv.calls[i].conn, sv.calls[i].asked.clone())
+		sv.calls[i].asked = ""
+		send(mut sv, conn, rpc([("method", boxery.js.s("notifications/cancelled")), ("params", boxery.js.obj([("requestId", boxery.js.s(ask)), ("reason", boxery.js.s("tool call cancelled"))]))]))
+	}
+	match sv.calls[i].tool { "vm_bash" | "vm_jobs" | "vm_edit" | "vm_copy" | "vm_sync" | "vm_browser" | "vm_grant" => { let _ = boxery.proc.kill(sv.calls[i].pid, 15) }, _ => {} }
+}
+priv fn cancel_ids(mut sv: Server, session: str, ids: Vec<str>) needs { boxery.Sys } {
+	for i in 0..sv.calls.len() {
+		if sv.calls[i].work != .Tool || sv.calls[i].session != session || sv.calls[i].over { continue }
+		let mine = sv.calls[i].id.encode()
+		if ids.any({ x => x == mine }) { cancel(mut sv, i) }
+	}
+}
+/// Read what the child of call I wrote; at its end, finish the call.
+priv fn listen(mut sv: Server, i: u64, mut buf: buf<u8>) needs { boxery.Sys } {
+	let n: i64 = std.os.Libc.read(sv.calls[i].from, mut buf.view_of_mut()) ?? 0
+	if n > 0 {
+		let got = buf.view_of()[0..n.to_u64()]
+		sv.calls[i].got.push_bytes(got)
+		if std.bytes.find_byte(got, 0, got.len, 10) == got.len { return }
+		let all = sv.calls[i].got.clone()
+		sv.calls[i].got = []
+		let at: u64 = 0
+		loop {
+			let end = std.bytes.find_byte(all.view_of(), at, all.len(), 10)
+			if end == all.len() { break }
+			hear(mut sv, i, std.text.from_utf8_lossy(all.view_of()[at..end]))
+			at = end + 1
+			continue
+		}
+		sv.calls[i].got.push_bytes(all.view_of()[at..all.len()])
+		return
+	}
+	boxery.proc.close_raw(sv.calls[i].from)
+	boxery.proc.close_raw(sv.calls[i].to)
+	sv.calls[i].from = -1
+	sv.calls[i].to = -1
+	let ended = boxery.proc.wait(sv.calls[i].pid, false)
+	sv.calls[i].over = true
+	let how = if ended is .Some(e) && e.signal != 0 { "signal ${boxery.proc.signal_name(e.signal)}" } else { "no result" }
+	let r = sv.calls[i].result ?? boxery.js.obj([("text", boxery.js.s("the tool stopped unexpectedly ($how)")), ("isError", boxery.js.b(true))])
+	finish(mut sv, i, r)
+}
+priv fn finish(mut sv: Server, i: u64, r: std.json.Value) needs { boxery.Sys } {
+	let (id, conn, slot) = (sv.calls[i].session.clone(), sv.calls[i].conn, sv.calls[i].slot)
+	let at = session_at(sv, id)
+	match sv.calls[i].work {
+		.Renew => {
+			if !boxery.js.is_true(r, "isError") || at < 0 { return }
+			let .Some(l) = sv.calls[i].lease.clone() else { return }
+			let k = at.to_u64()
+			let kept = [x.clone() for x in sv.sessions[k].s.leases if x.id != l.id]
+			if kept.len() == sv.sessions[k].s.leases.len() { return }
+			sv.sessions[k].s.leases = kept
+			log("lost lease on ${l.name} (${boxery.js.str_of(r, "text")})")
+			drop_current(mut sv.sessions[k], l.name, l.host, l.dir)
+		},
+		.Release => deliver(mut sv, conn, 0, .None),
+		.Tool => {
+			let content: Vec<std.json.Value> = [boxery.js.obj([("type", boxery.js.s("text")), ("text", boxery.js.at(r, "text"))])]
+			if r.get_view("image") is .Some(_) { content.push(boxery.js.obj([("type", boxery.js.s("image")), ("data", boxery.js.at(r, "image")), ("mimeType", boxery.js.at(r, "mime"))])) }
+			let fields: Vec<(str, std.json.Value)> = [("content", boxery.js.list(content))]
+			let modern = if at < 0 { true } else { sv.sessions[at.to_u64()].version >= "2025-06-18" }
+			if modern && r.get_view("structured") is .Some(_) { fields.push(("structuredContent", boxery.js.at(r, "structured"))) }
+			fields.push(("isError", boxery.js.at(r, "isError")))
+			let rid = sv.calls[i].id.clone()
+			deliver(mut sv, conn, slot, if rid is .Null { .None } else { .Some(rpc([("id", rid), ("result", boxery.js.obj(fields))])) })
+		},
+	}
+}
+
+// ---------------------------------------------------------------- JSON-RPC
+
+/// A message's answer: now, none, or when its call ends.
+priv enum Reply { Now { m: std.json.Value }, None, Later }
+/// Handle message M of session SESSION (which exists). NOTIFY: its channel can carry messages before the answer.
+priv fn handle(mut sv: Server, session: str, m: std.json.Value, conn: u64, slot: u64, notify: bool) -> Reply needs { boxery.Sys } {
+	let k = session_at(sv, session).to_u64()
+	sv.sessions[k].active = boxery.mono_ms()
+	let id = boxery.js.at(m, "id")
+	let request = !(id is .Null)
+	let method = boxery.js.at(m, "method")
+	let params = boxery.js.at(m, "params")
+	if method is .Null && request && (m.get_view("result") is .Some(_) || m.get_view("error") is .Some(_)) { answered(mut sv, session, m); return .None }
+	let result: std.json.Value = match method.as_str() ?? "" {
+		"initialize" => initialize(mut sv, k, params),
+		"notifications/initialized" => return .None,
+		"notifications/cancelled" => { cancel_ids(mut sv, session, [boxery.js.at(params, "requestId").encode()]); return .None },
+		"ping" => boxery.js.obj([]),
+		"tools/list" => boxery.js.obj([("tools", list_tools(sv, sv.sessions[k]))]),
+		"resources/list" => boxery.js.obj([("resources", if sv.sessions[k].ui { boxery.js.list([boxery.js.parse(VIEW_RESOURCE) ?? boxery.js.null()]) } else { boxery.js.list([]) })]),
+		"resources/templates/list" => boxery.js.obj([("resourceTemplates", boxery.js.list([]))]),
+		"resources/read" => {
+			let uri = boxery.js.at(params, "uri")
+			if (uri.as_str() ?? "") != VIEW_URI { return if request { .Now { m: rpc_error(id, -32002, "resource not found: ${shown(uri)}") } } else { .None } }
+			let page = match try boxery.fs.read("${boxery.core.root()}/mcp/desktop-view.html") { .Ok(t) => t.clone(), .Err(e) => { return if request { .Now { m: rpc_error(id, -32603, e.msg) } } else { .None } } }
+			boxery.js.obj([("contents", boxery.js.list([boxery.js.obj([("uri", boxery.js.s(VIEW_URI)), ("mimeType", boxery.js.s(UI_MIME)), ("text", boxery.js.s(page)), ("_meta", boxery.js.obj([("ui", boxery.js.obj([("prefersBorder", boxery.js.b(true))]))]))])]))])
+		},
+		"tools/call" => {
+			let r = try start_call(mut sv, k, params, id, conn, slot, notify && request)
+			if r is .Ok(_) { return .Later }
+			let .Err(e) = r else { return .None }
+			return if request { .Now { m: rpc_error(id, e.code.to_i64(), e.msg) } } else { .None }
+		},
+		_ => {
+			if (method.as_str() ?? "").starts_with("notifications/") || !request { return .None }
+			return .Now { m: rpc_error(id, -32601, "method not found: ${shown(method)}") }
+		},
+	}
+	if request { .Now { m: rpc([("id", id), ("result", result)]) } } else { .None }
+}
+priv fn initialize(mut sv: Server, k: u64, params: std.json.Value) -> std.json.Value needs { boxery.Sys } {
+	let want = boxery.js.str_of(params, "protocolVersion")
+	let version = match want { "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" => want, _ => "2025-11-25" }
+	let caps = boxery.js.at(params, "capabilities")
+	// Recorded as who made the VMs this session makes (ls: created_by "user@machine via NAME").
+	let client = boxery.js.str_of(boxery.js.at(params, "clientInfo"), "name")
+	if client.len > 0 { sv.sessions[k].client = client }
+	sv.sessions[k].version = version.clone()
+	sv.sessions[k].ui = sv.o.ui || boxery.js.str_list(boxery.js.at(boxery.js.at(boxery.js.at(caps, "extensions"), UI_EXT), "mimeTypes")).any({ x => x == UI_MIME })
+	// Form elicitation: `elicitation: {}` (2025-06-18; form is implied) or `{form: {}, …}`.
+	let el = boxery.js.at(caps, "elicitation")
+	sv.sessions[k].elicit = if el is .Object { keys, .. } { keys.len() == 0 || !(boxery.js.at(el, "form") is .Null) } else { false }
+	let info: Vec<(str, std.json.Value)> = [("name", boxery.js.s("boxery")), ("title", boxery.js.s("boxery VMs")), ("version", boxery.js.s(sv.o.version))]
+	if version >= "2025-11-25" { info.append_move([("description", boxery.js.s("Self-hosted Ubuntu desktop VMs for coding agents: shell, files, computer use and Chrome.")), ("websiteUrl", boxery.js.s("https://github.com/modem-dev/boxery"))]) }
+	let can: Vec<(str, std.json.Value)> = [("tools", boxery.js.obj([("listChanged", boxery.js.b(false))]))]
+	if sv.sessions[k].ui { can.push(("resources", boxery.js.obj([]))) }
+	let s = sv.sessions[k].s.clone()
+	let text = boxery.core.guidance(.{ name: s.host.clone(), dir: s.dir.clone(), ssh_conf: "" }, s.current, "Your other tools (shell, files) act on this machine, not a VM; use them only when you mean to work here.")
+	if copy_note(sv.o).len > 0 { text.push("\nvm_copy: ${copy_note(sv.o)}\nvm_sync: ${sync_note(sv.o)}") }
+	boxery.js.obj([("protocolVersion", boxery.js.s(version)), ("capabilities", boxery.js.obj(can)), ("serverInfo", boxery.js.obj(info)), ("instructions", boxery.js.s(text))])
+}
+/// What `local:` means on this server, "" when it is the client's own machine.
+priv fn copy_note(o: Options) -> str {
+	match o.local {
+		.Any => "",
+		.Refused => "On this server `local:` endpoints are disabled: it runs on the boxery control plane, not your machine. Copy between VMs, or use vm_read/vm_write for small files.",
+		.Root { .. } => "On this server `local:` means the machine it runs on, confined to ${o.copy_root} (relative paths resolve there; no \"..\", symlinks may not leave it, boxery's config and key directories are refused). Copies into it never merge into or replace an existing directory.",
+	}
+}
+priv fn sync_note(o: Options) -> str {
+	match o.local {
+		.Any => "",
+		.Refused => "On this server vm_sync is disabled: it runs on the boxery control plane, not your machine.",
+		.Root { .. } => "On this server `from` is a checkout on the machine it runs on, confined to ${o.copy_root} (relative paths resolve there).",
+	}
+}
+/// tools/list: title and outputSchema only for clients on 2025-06-18 or later; the live view only for MCP Apps clients.
+priv fn list_tools(sv: Server, s: Session) -> std.json.Value {
+	let out: Vec<std.json.Value> = []
+	for t in sv.table {
+		let name = boxery.js.str_of(t, "name")
+		if name.starts_with("vm_view") && !s.ui { continue }
+		let note = if name == "vm_copy" { copy_note(sv.o) } else if name == "vm_sync" { sync_note(sv.o) } else { "" }
+		let fields: Vec<(str, std.json.Value)> = []
+		for (k, v) in boxery.host.entries(t) {
+			if k == "noVm" || (s.version < "2025-06-18" && (k == "title" || k == "outputSchema")) { continue }
+			fields.push((k.clone(), if k == "description" && note.len > 0 { boxery.js.s("${v.as_str() ?? ""} $note") } else { v.clone() }))
+		}
+		out.push(boxery.js.obj(fields))
+	}
+	boxery.js.list(out)
+}
+priv fn start_call(mut sv: Server, k: u64, params: std.json.Value, id: std.json.Value, conn: u64, slot: u64, notify: bool) needs { boxery.Sys } fails { boxery.Fail } {
+	let tool = boxery.js.at(params, "name")
+	let name = tool.as_str() ?? ""
+	if !sv.table.any({ t => boxery.js.str_of(t, "name") == name }) { fail boxery.err_code("unknown tool ${shown(tool)}", -32602) }
+	if sv.calls.len() >= MAX_CALLS { fail boxery.err_code("too many calls at once", -32603) }
+	let args = boxery.js.at(params, "arguments")
+	if !(args is .Object { .. }) { args = boxery.js.obj([]) }
+	let s = sv.sessions[k].s.clone()
+	let token = boxery.js.at(boxery.js.at(params, "_meta"), "progressToken")
+	let screens: Vec<(str, std.json.Value)> = []
+	if name == "vm_click" || name == "vm_scroll" { sv.screens.for_each { d, w => screens.push((d.clone(), boxery.js.n(w))) } }
+	let req = boxery.js.obj([("tool", boxery.js.s(name)), ("args", args.clone()), ("session", session_json(s)), ("client", boxery.js.s(sv.sessions[k].client)), ("elicit", boxery.js.b(notify && sv.sessions[k].elicit)),
+		("progress", boxery.js.b(notify && !(token is .Null))), ("local", local_json(sv.o.local)), ("screens", boxery.js.obj(screens))])
+	// The host the call works on, for what it changes in the session: `host`, else the session's.
+	let host = (s.host.clone(), s.dir.clone())
+	if args.get_view("host") is .Some(h) && h.as_str() is .Some(other) && (try boxery.core.resolve_host(other)) is .Ok(r) { host = (r.name.clone(), r.dir.clone()) }
+	let c = Call { work: .Tool, session: sv.sessions[k].id.clone(), conn, slot, id: id.clone(), tool: name, token, notify, host: host.0, dir: host.1, registry: name == "vm_manage" && boxery.js.str_of(args, "action").starts_with("host_") }
+	if !launch(mut sv, move c, req) { fail boxery.err_code("cannot start ${boxery.env("BOXERY_SELF")}", -32603) }
+}
+
+// ---------------------------------------------------------------- HTTP
+
+/// Queue an answer to C's request; what is left of its body is skipped.
+priv fn respond(mut c: Conn, status: str, more: str, body: str) {
+	let none = status.starts_with("204")
+	boxery.net.put(mut c.output, "HTTP/1.1 $status\r\ncontent-type: application/json\r\n$more${if none { "" } else { "content-length: ${body.len}\r\n" }}connection: ${if c.keep { "keep-alive" } else { "close" }}\r\n\r\n$body")
+	c.phase = 3
+	c.deadline = boxery.mono_ms() + 30000
+}
+priv fn refuse(mut c: Conn, status: str, more: str, why: str) { respond(mut c, status, more, boxery.js.obj([("error", boxery.js.s(why))]).encode()) }
+/// A constant-time comparison: of equal-length digests, so neither length nor content shows in its timing.
+priv fn same_secret(a: str, b: str) -> bool {
+	let (x, y) = (digest(a), digest(b))
+	std.crypto.ct_eq(x.view_of(), y.view_of())
+}
+priv fn digest(s: str) -> Vec<u8> { let out: Vec<u8> = []; out.push_bytes(boxery.sha256_hex(s)); out }
+
+/// A request's head is in.
+priv fn begin(mut sv: Server, i: u64, text: str) needs { boxery.Sys } {
+	sv.conns[i].keep = false
+	sv.conns[i].body = .{}
+	let parsed = try { let h = boxery.proxy.parse_head(text)?; let b = boxery.proxy.body_of(h)?; (h, b) }
+	let h = if parsed is .Ok((head, body)) { sv.conns[i].body = body.clone(); head.clone() } else { return respond(mut sv.conns[i], "400 Bad Request", "", "") }
+	sv.conns[i].minor = h.minor
+	sv.conns[i].keep = h.minor == 1 && !std.text.ascii_lower_str(boxery.proxy.header(h.headers, "connection")).contains("close")
+	sv.conns[i].accept = boxery.proxy.header(h.headers, "accept")
+	if h.path == "/healthz" { return respond(mut sv.conns[i], "200 OK", "", "{\"ok\":true}") }
+	if h.path != "/mcp" { return refuse(mut sv.conns[i], "404 Not Found", "", "not found") }
+	// DNS-rebinding guard: browsers send Origin; reject unknown ones.
+	let origin = boxery.proxy.header(h.headers, "origin")
+	if origin.len > 0 && !sv.o.origins.any({ o => o == origin }) { return refuse(mut sv.conns[i], "403 Forbidden", "", "origin not allowed: $origin") }
+	if !sv.o.no_auth && !same_secret(boxery.proxy.header(h.headers, "authorization"), "Bearer ${sv.o.token}") { return refuse(mut sv.conns[i], "401 Unauthorized", "www-authenticate: Bearer\r\n", "unauthorized") }
+	if sv.o.users.len() > 0 {
+		// Set by `tailscale serve` for requests from tailnet users (absent for tagged devices).
+		let who = boxery.proxy.header(h.headers, "tailscale-user-login")
+		if who.len == 0 || !sv.o.users.any({ u => u == who }) { return refuse(mut sv.conns[i], "403 Forbidden", "", "tailnet user not allowed: ${if who.len > 0 { who } else { "(none)" }}") }
+	}
+	let sid = boxery.proxy.header(h.headers, "mcp-session-id")
+	sv.conns[i].session = sid.clone()
+	if h.method == "DELETE" {
+		let id = sv.conns[i].id
+		sv.conns[i].phase = 2
+		sv.conns[i].deleting = true
+		sv.conns[i].left = end_session(mut sv, sid, id)
+		if sv.conns[i].left == 0 { respond(mut sv.conns[i], "204 No Content", "", "") }
+		return
+	}
+	if h.method != "POST" { return refuse(mut sv.conns[i], "405 Method Not Allowed", "allow: POST, DELETE\r\n", if h.method == "GET" { "SSE stream not supported; use POST" } else { "method not allowed" }) }
+	if std.text.ascii_lower_str(boxery.proxy.header(h.headers, "expect")) == "100-continue" { boxery.net.put(mut sv.conns[i].output, "HTTP/1.1 100 Continue\r\n\r\n") }
+	sv.conns[i].text = []
+	sv.conns[i].phase = 1
+	sv.conns[i].deadline = 0
+}
+/// A POST's body is in: handle its message, or its batch of them.
+priv fn posted(mut sv: Server, i: u64) needs { boxery.Sys } {
+	let v = match try boxery.js.parse(boxery.utf8(sv.conns[i].text)) { .Ok(v) => v.clone(), .Err(_) => return respond(mut sv.conns[i], "400 Bad Request", "", rpc_error(boxery.js.null(), -32700, "parse error").encode()) }
+	sv.conns[i].text = []
+	let batch = v is .List { .. }
+	let msgs: Vec<std.json.Value> = if batch { boxery.js.items(v) } else { [v.clone()] }
+	let sid = sv.conns[i].session.clone()
+	if msgs.any({ m => boxery.js.str_of(m, "method") == "initialize" }) { sid = new_session(mut sv) }
+	let at = session_at(sv, sid)
+	if at < 0 { return respond(mut sv.conns[i], "404 Not Found", "", rpc_error(boxery.js.null(), -32001, "unknown or missing Mcp-Session-Id; re-initialize").encode()) }
+	// Progress and vm_grant's prompt need a stream: answer as SSE only when the client accepts it and asked for
+	// progress or may be asked to approve. It posts its answer to the prompt as a request of its own.
+	let elicit = sv.sessions[at.to_u64()].elicit
+	let wants = msgs.any({ m => !(boxery.js.at(m, "id") is .Null) && boxery.js.str_of(m, "method") == "tools/call" && wants_stream(boxery.js.at(m, "params"), elicit) })
+	let stream = wants && sv.conns[i].accept.contains("text/event-stream")
+	let id = sv.conns[i].id
+	sv.conns[i].session = sid.clone()
+	sv.conns[i].stream = stream
+	sv.conns[i].batch = batch
+	sv.conns[i].phase = 2
+	sv.conns[i].answers = [Option<std.json.Value>.None for _ in msgs]
+	sv.conns[i].left = msgs.len()
+	sv.conns[i].ids = [boxery.js.at(m, "id").encode() for m in msgs if !(boxery.js.at(m, "id") is .Null)]
+	if stream { let c = sv.conns[i].minor; boxery.net.put(mut sv.conns[i].output, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nmcp-session-id: $sid\r\n${if c == 1 { "transfer-encoding: chunked\r\n" } else { "" }}connection: ${if sv.conns[i].keep { "keep-alive" } else { "close" }}\r\n\r\n") }
+	if msgs.len() == 0 { return complete(mut sv.conns[i]) }
+	for j in 0..msgs.len() {
+		match handle(mut sv, sid, msgs[j], id, j, stream) {
+			.Now { m } => deliver(mut sv, id, j, .Some(m.clone())),
+			.None => deliver(mut sv, id, j, .None),
+			.Later => {},
+		}
+	}
+}
+priv fn wants_stream(params: std.json.Value, elicit: bool) -> bool { !(boxery.js.at(boxery.js.at(params, "_meta"), "progressToken") is .Null) || (elicit && boxery.js.str_of(params, "name") == "vm_grant") }
+/// One part of what CONN waits for is there: message SLOT's answer, if it has one.
+priv fn deliver(mut sv: Server, conn: u64, slot: u64, m: Option<std.json.Value>) {
+	if conn == 0 { if m is .Some(v) { boxery.net.put(mut sv.out, "${v.encode()}\n") }; return }
+	for i in 0..sv.conns.len() {
+		if sv.conns[i].id != conn || sv.conns[i].phase != 2 { continue }
+		if m is .Some(v) { if sv.conns[i].stream { event(mut sv.conns[i], v) } else { sv.conns[i].answers[slot] = .Some(v.clone()) } }
+		sv.conns[i].left = sv.conns[i].left - 1
+		if sv.conns[i].left == 0 { complete(mut sv.conns[i]) }
+	}
+}
+priv fn complete(mut c: Conn) {
+	if c.deleting { c.deleting = false; return respond(mut c, "204 No Content", "", "") }
+	if c.stream {
+		c.stream = false
+		if c.minor == 1 { boxery.net.put(mut c.output, "0\r\n\r\n") } else { c.keep = false }
+		c.phase = 3
+		c.deadline = boxery.mono_ms() + 30000
+		return
+	}
+	let out: Vec<std.json.Value> = []
+	for a in c.answers { if a is .Some(v) { out.push(v.clone()) } }
+	c.answers = []
+	let more = "mcp-session-id: ${c.session}\r\n"
+	if out.len() == 0 { return respond(mut c, "202 Accepted", more, "") }
+	respond(mut c, "200 OK", more, if c.batch { boxery.json_array(out) } else { out[0].encode() })
+}
+/// Take connection I as far as it goes without waiting.
+priv fn advance(mut sv: Server, i: u64) needs { boxery.Sys } {
+	loop {
+		if sv.conns[i].closed { return }
+		if sv.conns[i].eof && sv.conns[i].phase == 2 {
+			// The client went away: its calls go too.
+			let (session, ids) = (sv.conns[i].session.clone(), sv.conns[i].ids.clone())
+			close(mut sv.conns[i])
+			return cancel_ids(mut sv, session, ids)
+		}
+		while !sv.conns[i].body.done && sv.conns[i].phase != 0 && boxery.net.size(sv.conns[i].input) > 0 {
+			let piece: Vec<u8> = []
+			match boxery.proxy.next_piece(mut sv.conns[i].input, mut sv.conns[i].body, mut piece) {
+				.Wait => break,
+				.Bad => { sv.conns[i].keep = false; sv.conns[i].body.done = true; sv.conns[i].input = .{}; if sv.conns[i].phase == 1 { respond(mut sv.conns[i], "400 Bad Request", "", "") } },
+				.Got => {
+					if sv.conns[i].phase != 1 { continue }
+					sv.conns[i].text.push_bytes(piece.view_of())
+					if sv.conns[i].text.len() > MAX_BODY { sv.conns[i].text = []; sv.conns[i].keep = false; refuse(mut sv.conns[i], "413 Payload Too Large", "", "body too large") }
+				},
+			}
+		}
+		if sv.conns[i].phase == 1 && sv.conns[i].body.done { posted(mut sv, i); continue }
+		let fd = sv.conns[i].fd
+		if !boxery.net.flush(fd, mut sv.conns[i].output) { sv.conns[i].eof = true; if sv.conns[i].phase == 2 { continue }; return close(mut sv.conns[i]) }
+		if sv.conns[i].phase == 3 {
+			if boxery.net.size(sv.conns[i].output) > 0 || (!sv.conns[i].body.done && !sv.conns[i].eof) { return }
+			if !sv.conns[i].keep || sv.conns[i].eof || sv.closing { return close(mut sv.conns[i]) }
+			sv.conns[i].phase = 0
+			sv.conns[i].ids = []
+			sv.conns[i].deadline = boxery.mono_ms() + 65000
+		}
+		if sv.conns[i].phase != 0 { if sv.conns[i].eof { close(mut sv.conns[i]) }; return }
+		while boxery.net.size(sv.conns[i].input) > 0 && is_break(sv.conns[i].input) { boxery.net.skip(mut sv.conns[i].input, 1) }
+		let q = sv.conns[i].input.data.view_of()[sv.conns[i].input.at..sv.conns[i].input.data.len()]
+		let (end, have) = (boxery.net.head_end(q), q.len)
+		if end == have {
+			if sv.conns[i].eof { return close(mut sv.conns[i]) }
+			if have > 65536 { sv.conns[i].keep = false; sv.conns[i].body = .{}; sv.conns[i].input = .{}; respond(mut sv.conns[i], "431 Request Header Fields Too Large", "", ""); continue }
+			return
+		}
+		let text = std.text.from_utf8_lossy(q[0..end])
+		boxery.net.skip(mut sv.conns[i].input, end + 4)
+		begin(mut sv, i, text)
+		continue
+	}
+}
+priv fn is_break(q: boxery.net.Queue) -> bool { q.data[q.at] == 13 || q.data[q.at] == 10 }
+priv fn close(mut c: Conn) needs { boxery.Sys } { if !c.closed { boxery.proc.close_raw(c.fd); c.fd = -1; c.closed = true } }
+
+// ---------------------------------------------------------------- the loop
+
+/// Read what FD has into BUF: bytes read, 0 at its end, -1 for nothing now.
+priv fn take(fd: i32, mut buf: buf<u8>) -> i64 needs { boxery.Sys } {
+	match try std.os.Libc.read(fd, mut buf.view_of_mut()) { .Ok(n) => n, .Err(e) => if e.code == std.os.EAGAIN || e.code == 4 { -1 } else { 0 } }
+}
+/// Lines of messages from stdin. What isn't a whole line yet stays in INPUT.
+priv fn read_messages(mut sv: Server, session: str, mut input: Vec<u8>, from: u64) needs { boxery.Sys } {
+	if std.bytes.find_byte(input.view_of(), from, input.len(), 10) == input.len() { return }
+	let at: u64 = 0
+	loop {
+		let end = std.bytes.find_byte(input.view_of(), at, input.len(), 10)
+		if end == input.len() { break }
+		let line = std.text.from_utf8_lossy(input.view_of()[at..end]).trim()
+		at = end + 1
+		if line.len == 0 { continue }
+		let v = match try boxery.js.parse(line) { .Ok(v) => v.clone(), .Err(_) => { boxery.net.put(mut sv.out, "${rpc_error(boxery.js.null(), -32700, "parse error").encode()}\n"); continue } }
+		let msgs: Vec<std.json.Value> = if v is .List { .. } { boxery.js.items(v) } else { [v.clone()] }
+		for m in msgs {
+			if handle(mut sv, session, m, 0, 0, true) is .Now { m: r } { boxery.net.put(mut sv.out, "${r.encode()}\n") }
+		}
+		continue
+	}
+	let rest: Vec<u8> = []
+	rest.push_bytes(input.view_of()[at..input.len()])
+	input = rest
+}
+
+/// Serve until the client leaves (stdio) or a signal comes; every session's leases go back first.
+priv fn run(mut sv: Server, listener: i32, stop: i32) needs { boxery.Sys } {
+	let http = listener >= 0
+	let session = if http { "" } else { new_session(mut sv) }
+	let input: Vec<u8> = []
+	let buf = std.buf.filled<u8>(65536, 0u8)
+	let until: u64 = 0
+	loop {
+		let now = boxery.mono_ms()
+		if sv.closing {
+			let releasing = sv.calls.any({ c => c.work == .Release || c.registry })
+			if !releasing && (http || sv.broken || boxery.net.size(sv.out) == 0 || now >= until) { return }
+			if releasing { until = now + 2000 }
+		}
+		let set = boxery.PollSet { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 1024] }
+		set.items[0] = std.os.PollFd { fd: if sv.closing { -1 } else if http { if sv.conns.len() < MAX_CONNS { listener } else { -1 } } else { 0 }, events: std.os.POLLIN, revents: 0 }
+		set.items[1] = std.os.PollFd { fd: if !sv.broken && boxery.net.size(sv.out) > 0 { 1 } else { -1 }, events: std.os.POLLOUT, revents: 0 }
+		set.items[2] = std.os.PollFd { fd: if sv.closing { -1 } else { stop }, events: std.os.POLLIN, revents: 0 }
+		let next: u64 = now + 60000
+		let k: u64 = 3
+		for c in sv.conns {
+			let want: i16 = 0
+			if !c.eof && boxery.net.size(c.input) < 262144 { want = want | std.os.POLLIN }
+			if boxery.net.size(c.output) > 0 { want = want | std.os.POLLOUT }
+			set.items[k] = std.os.PollFd { fd: c.fd, events: want, revents: 0 }
+			k = k + 1
+			if (c.phase == 0 || c.phase == 3) && c.deadline < next { next = c.deadline }
+		}
+		let first_call = k
+		for c in sv.calls {
+			set.items[k] = std.os.PollFd { fd: c.from, events: std.os.POLLIN, revents: 0 }
+			set.items[k + 1] = std.os.PollFd { fd: if boxery.net.size(c.send) > 0 { c.to } else { -1 }, events: std.os.POLLOUT, revents: 0 }
+			k = k + 2
+			if !(c.token is .Null) && c.notify && c.tick < next { next = c.tick }
+		}
+		for s in sv.sessions { for l in s.s.leases { let t = s.renew.lookup_str(l.id) ?? 0; if t < next { next = t } } }
+		if sv.closing && until > now && until < next { next = until }
+		let wait = if next > now { (next - now).to_i32() + 1 } else { 0 }
+		if (try boxery.CSys.poll_set(mut set, std.ffi.CNfds.from_u64(k), wait)) is .Err(e) { if e.code != 4 { log("poll failed (errno ${e.code})"); return }; continue }
+		let (n_conns, n_calls) = (sv.conns.len(), sv.calls.len())
+		let after = boxery.mono_ms()
+		for i in 0..n_calls {
+			let p = first_call + 2 * i
+			if set.items[p + 1].revents != 0 && sv.calls[i].to >= 0 { let to = sv.calls[i].to; if !boxery.net.flush(to, mut sv.calls[i].send) { sv.calls[i].send = .{} } }
+			if set.items[p].revents != 0 { listen(mut sv, i, mut buf) }
+			if !sv.calls[i].over && !(sv.calls[i].token is .Null) && sv.calls[i].notify && after >= sv.calls[i].tick {
+				sv.calls[i].tick = sv.calls[i].tick + PROGRESS_MS
+				if sv.calls[i].n == 0 || after - sv.calls[i].last >= HEARTBEAT_MS { let t = "${sv.calls[i].tool}: running (${(after - sv.calls[i].started + 500) / 1000}s)"; progress(mut sv, i, t, after) }
+			}
+		}
+		for i in 0..n_conns {
+			let ready = set.items[3 + i].revents
+			if ready & std.os.POLLIN != 0 || (ready != 0 && ready & std.os.POLLOUT == 0) {
+				let fd = sv.conns[i].fd
+				let n = take(fd, mut buf)
+				if n == 0 { sv.conns[i].eof = true } else if n > 0 { boxery.net.put(mut sv.conns[i].input, buf.view_of()[0..n.to_u64()]) }
+			}
+			let idle = sv.conns[i].phase == 0 || sv.conns[i].phase == 3
+			if idle && after >= sv.conns[i].deadline { close(mut sv.conns[i]) }
+			advance(mut sv, i)
+		}
+		if set.items[1].revents != 0 { write_some(mut sv) }
+		if set.items[0].revents != 0 {
+			if http { accept(mut sv, listener) } else {
+				let n = take(0, mut buf)
+				if n > 0 { let had = input.len(); input.push_bytes(buf.view_of()[0..n.to_u64()]); read_messages(mut sv, session, mut input, had) } else if n == 0 { shut_down(mut sv) }
+			}
+		}
+		if (set.items[2].revents != 0 || sv.broken) && !sv.closing { shut_down(mut sv) }
+		renew_due(mut sv, after)
+		let j: u64 = 0
+		while j < sv.calls.len() { if sv.calls[j].over { let _ = try sv.calls.swap_remove(j) } else { j = j + 1 } }
+		j = 0
+		while j < sv.conns.len() { if sv.conns[j].closed { let _ = try sv.conns.swap_remove(j) } else { j = j + 1 } }
+		continue
+	}
+}
+priv fn shut_down(mut sv: Server) needs { boxery.Sys } {
+	sv.closing = true
+	for id in [s.id.clone() for s in sv.sessions] { let _ = end_session(mut sv, id, 0) }
+	for c in sv.calls { if c.registry { let _ = boxery.proc.kill(c.pid, 15) } }
+}
+/// stdout stays blocking (its other end may be shared), so write only what a pipe with room is sure to take.
+priv fn write_some(mut sv: Server) needs { boxery.Sys } {
+	let left = boxery.net.size(sv.out)
+	let n = if left > 4096 { 4096 } else { left }
+	let at = sv.out.at
+	match try std.os.Libc.write(1, sv.out.data.view_of()[at..at + n]) {
+		.Ok(w) => boxery.net.skip(mut sv.out, w.to_u64()),
+		.Err(e) => { if e.code != 4 && e.code != std.os.EAGAIN { sv.broken = true } },
+	}
+}
+priv fn accept(mut sv: Server, listener: i32) needs { boxery.Sys } {
+	while sv.conns.len() < MAX_CONNS {
+		let l = std.os.from_raw(listener)
+		let got = try std.sys.Net.accept_nonblocking(l)
+		let _ = std.os.into_raw(move l)
+		let fd = move got.ok() ?? return
+		sv.conns.push(.{ id: sv.next_conn, fd: std.os.into_raw(move fd), deadline: boxery.mono_ms() + 65000 })
+		sv.next_conn = sv.next_conn + 1
+	}
+}
+
+// ---------------------------------------------------------------- starting
+
+priv fn opt(args: Vec<str>, name: str) -> Option<str> {
+	for i in 0..args.len() { if args[i] == name { return if i + 1 < args.len() { .Some(args[i + 1].clone()) } else { .None } } }
+	.None
+}
+priv fn has(args: Vec<str>, name: str) -> bool { args.any({ a => a == name }) }
+priv fn every(args: Vec<str>, name: str) -> Vec<str> { [args[i + 1].clone() for i in 0..args.len() if args[i] == name && i + 1 < args.len()] }
+priv fn loopback(host: str) -> bool { host == "127.0.0.1" || host == "::1" || host == "localhost" }
+/// (host, port) of --http's HOST:PORT or PORT.
+priv fn address(listen: str) -> (str, str) {
+	let at = listen.rfind(":") ?? return ("127.0.0.1", listen.clone())
+	(listen[0..at].clone(), listen[at + 1..listen.len].clone())
+}
+priv fn options(args: Vec<str>) -> Options needs { boxery.Sys } fails { boxery.Fail } {
+	let named = opt(args, "--host")
+	if has(args, "--host") && named is .None { fail boxery.err("--host needs a registered host name") }
+	let host = if named is .Some(n) { boxery.core.resolve_host(n)? } else { boxery.core.selected_host()? }
+	let vm = opt(args, "--vm") ?? boxery.env("BOXERY_VM")
+	if vm.len > 0 { let _ = boxery.core.assert_name(vm)? }
+	let listen = opt(args, "--http") ?? ""
+	let file = opt(args, "--token-file") ?? ""
+	let root = opt(args, "--copy-root") ?? ""
+	if has(args, "--copy-root") && root.len == 0 { fail boxery.err("--copy-root needs a directory") }
+	// vm_copy local: endpoints: any path in stdio mode (the client's own machine), refused over HTTP (the control
+	// plane), or confined to --copy-root. The token file is never copyable.
+	let deny: Vec<str> = if file.len > 0 { [file.clone()] } else { [] }
+	let real = if root.len > 0 { boxery.core.copy_root(root, deny)? } else { "" }
+	let local: boxery.core.Local = if root.len > 0 { .Root { root: real.clone(), deny } } else if listen.len > 0 { .Refused } else { .Any }
+	let o = Options { host, vm, ui: has(args, "--ui"), local, copy_root: real, listen, token: "", no_auth: has(args, "--no-auth"), users: every(args, "--allow-user"), origins: every(args, "--allow-origin"), version: boxery.core.controller_version().version }
+	if o.listen.len == 0 { return o }
+	o.token = if file.len > 0 { boxery.fs.read(file)?.trim() } else { boxery.env("BOXERY_MCP_TOKEN") }
+	let open = loopback(address(o.listen).0)
+	if o.token.len == 0 && !o.no_auth { fail boxery.err_code("refusing to start: set BOXERY_MCP_TOKEN or --token-file (or --no-auth for local testing)", 2) }
+	if o.no_auth && !open { fail boxery.err_code("refusing to start: --no-auth serves every VM tool unauthenticated, so it only listens on loopback", 2) }
+	if o.users.len() > 0 && !open { fail boxery.err_code("refusing to start: --allow-user trusts the Tailscale-User-Login header, which is only safe when the server listens on loopback behind `tailscale serve`", 2) }
+	o
+}
+/// `boxery mcp ARGS`
+pub fn serve(args: Vec<str>) -> u8 needs { boxery.Sys } {
+	if has(args, "-h") || has(args, "--help") { boxery.print(HELP); return 0 }
+	std.sys.Process.ignore_sigpipe()
+	let o = match try options(args) { .Ok(o) => o.clone(), .Err(e) => { log(e.msg); return if e.code == 2 { 2 } else { 1 } } }
+	let table = boxery.js.items(boxery.js.parse(TABLE) ?? boxery.js.null())
+	let watch = try { std.sys.Signals.open([.Term, .Int, .Hup])? } catch { std.sys.IoError { .. } => { log("cannot watch signals"); return 1 } }
+	let stop: i32 = if std.sys.Signals.poll_fd(watch) is .Some(f) { f.raw_fd() } else { -1 }
+	let listener: i32 = -1
+	if o.listen.len > 0 {
+		let (host, port) = address(o.listen)
+		let ip = if host == "localhost" { "127.0.0.1" } else { host.clone() }
+		let number = std.text.parse_i64(port.clone()) ?? -1
+		if number < 0 || number > 65535 { log("invalid port: $port"); let _ = try std.sys.Signals.close(move watch); return 1 }
+		let bound: Option<std.os.Fd> = try { let fd = std.sys.Net.listen(std.sys.SocketAddr.parse_ip(ip, number.to_u16())?, std.sys.ListenOptions {})?; let _ = try std.sys.Net.set_nonblocking(fd, true); move fd }
+		listener = match move bound { .Some(fd) => std.os.into_raw(move fd), .None => { log("cannot listen on $host:$port (is it in use, or not an address of this machine?)"); let _ = try std.sys.Signals.close(move watch); return 1 } }
+		log("http ready on http://$host:$port/mcp (auth: ${if o.no_auth { "none" } else { "bearer" }}${if o.users.len() > 0 { ", tailnet users: ${std.text.join(o.users, ",")}" } else { "" }}; vm_copy local: ${if o.copy_root.len > 0 { "confined to ${o.copy_root}" } else { "disabled" }})")
+	} else { log("stdio ready${if o.vm.len > 0 { " (current VM: ${o.vm})" } else { "" }}") }
+	let sv = Server { o, table }
+	run(mut sv, listener, stop)
+	// What is still running and can be stopped halfway is; VM operations on the host finish by themselves.
+	for i in 0..sv.calls.len() { cancel(mut sv, i) }
+	let _ = try std.sys.Signals.close(move watch)
+	0
+}
