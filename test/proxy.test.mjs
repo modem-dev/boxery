@@ -116,6 +116,20 @@ test("request body limit", async () => {
 	assert.equal(r.status, 413);
 });
 
+// fetch can't send Expect, so these go through http.request, which waits for the 100 before the body as curl does.
+test("an upload with Expect: 100-continue (curl's, over 1 MB) reaches upstream without the header", async () => {
+	const body = "x".repeat(4096);
+	const status = await new Promise((resolve, reject) => {
+		const r = http.request(`http://127.0.0.1:${port}/ollama/v1/chat/completions`, { method: "POST", headers: { authorization: "Bearer demo:s3cret", expect: "100-continue", "content-length": body.length } }, (res) => { res.resume(); resolve(res.statusCode); });
+		r.on("continue", () => r.end(body));
+		r.on("error", reject);
+		r.flushHeaders();
+	});
+	assert.equal(status, 200);
+	assert.equal(seen.headers.expect, undefined);
+	assert.equal(seen.body, body);
+});
+
 test("unknown route → 404; missing upstream credentials → 502 (not a crash)", async () => {
 	assert.equal((await req("/nope/x", { headers: { authorization: "Bearer demo:s3cret" } })).status, 404);
 	const r = await req("/anthropic/v1/messages", { method: "POST", headers: { authorization: "Bearer demo:s3cret" }, body: "{}" });

@@ -13,7 +13,6 @@
 // control plane, so vm_copy local: endpoints and vm_sync are refused unless --copy-root confines them.
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
-import http from "node:http";
 import * as core from "../core/boxery-core.mjs";
 import { HOST_PARAM, runTool, sameHost, TOOLS as SHARED_TOOLS, VM_PARAM } from "../core/boxery-tools.mjs";
 /** @import { Lease } from "../core/boxery-core.mjs" */
@@ -406,7 +405,7 @@ const sha256 = (/** @type {string} */ s) => createHash("sha256").update(s).diges
 const secretEquals = (/** @type {unknown} */ got, /** @type {unknown} */ want) => typeof got === "string" && typeof want === "string" && timingSafeEqual(sha256(got), sha256(want));
 
 /** @param {string} listen */
-function serveHttp(listen) {
+async function serveHttp(listen) {
 	const [hostPart, portPart] = listen.includes(":") ? [listen.slice(0, listen.lastIndexOf(":")), listen.slice(listen.lastIndexOf(":") + 1)] : ["127.0.0.1", listen];
 	const token = TOKEN_FILE ? readFileSync(TOKEN_FILE, "utf8").trim() : process.env.BOXERY_MCP_TOKEN;
 	const noAuth = has("--no-auth");
@@ -427,6 +426,7 @@ function serveHttp(listen) {
 	/** @type {Map<string, Session>} */
 	const sessions = new Map();
 
+	const { default: http } = await import("node:http"); // only here: it is a quarter of a stdio server's startup
 	const server = http.createServer(async (req, res) => {
 		/** @param {number} status @param {unknown} body @param {Record<string, string>} [headers] */
 		const send = (status, body, headers = {}) => {
@@ -511,5 +511,5 @@ function serveHttp(listen) {
 	);
 }
 
-if (HTTP_LISTEN) serveHttp(HTTP_LISTEN);
+if (HTTP_LISTEN) await serveHttp(HTTP_LISTEN);
 else serveStdio();
