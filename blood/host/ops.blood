@@ -286,3 +286,88 @@ pub fn update_token(mut db: bsqlite.Database, conf: str, name: str, value: Optio
 		boxery.fs.write_atomic(file, "$file.tmp", boxery.js.obj(fields).encode())?
 	})?
 }
+
+/// The host-wide lock of one profile, held by this process (hold_exclusive). It keeps no connection open:
+/// the code it guards may migrate the store past what open_store accepts.
+pub struct Hold { conf: str, id: str, created: i64 }
+
+priv fn publish_hold(mut db: bsqlite.Database, h: Hold) needs { boxery.Sys } fails { boxery.Fail } {
+	let me = boxery.CSys.getpid().to_i64()
+	let env = boxery.js.obj([("BOXERY_CONF", boxery.js.s(h.conf))]).encode()
+	publish(mut db, h.id, "upgrade", [ALL.clone()], env, me, identity(me)? ?? "", machine_boot_id()?)?
+	let _ = boxery.sql.run(mut db, "UPDATE operations SET created_at=? WHERE id=?", [boxery.sql.n(h.created), boxery.sql.t(h.id)])?
+}
+
+/// Hold profile CONF's host-wide lock. The lock row is published first, so operations that start from now on
+/// wait behind it; then this waits (until DEADLINE) for those in flight, recovering any that were abandoned.
+/// None on timeout, having withdrawn the lock. If the holder dies, the next operation reclaims the lock as
+/// abandoned (it has no intents to replay).
+pub fn hold_exclusive(conf: str, deadline: i64) -> Option<Hold> needs { boxery.Sys } fails { boxery.Fail } {
+	let me = boxery.CSys.getpid().to_i64()
+	let (start, boot) = (identity(me)? ?? "", machine_boot_id()?)
+	let h = Hold { conf: conf.clone(), id: boxery.uuid()?, created: boxery.now_ms() }
+	let db = open_store("$conf/leases.db")?
+	defer bsqlite.Database.close(move db)
+	let published = false
+	errdefer { if published { let _ = try finish(mut db, h.id, conf) } }
+	loop {
+		let abandoned: Option<Operation> = .None
+		let drained = boxery.sql.tx(mut db, { mut d =>
+			let others = op_rows(mut d, "WHERE id IS NOT ? ORDER BY created_at, id", [boxery.sql.t(h.id)])?
+			for r in others { if abandoned is .None && !alive(r)? { abandoned = .Some(r.clone()) } }
+			if abandoned is .Some(r) { adopt(mut d, r, me, start, boot)?; abandoned = op_row(mut d, r.id)?; false }
+			else if published { others.len() == 0 }
+			else {
+				// Another upgrade may hold it.
+				let taken = false
+				for r in others { if boxery.js.str_list(boxery.js.parse(r.resources)?).contains(ALL) { taken = true } }
+				if !taken { publish_hold(mut d, h)?; published = true }
+				false
+			}
+		})?
+		if abandoned is .Some(op) { recover(mut db, op, conf)?; continue }
+		if drained { return .Some(h) }
+		if boxery.now_ms() > deadline {
+			if published { finish(mut db, h.id, conf)? }
+			return .None
+		}
+		boxery.sleep_ms(50)
+		continue
+	}
+}
+pub fn Hold.release(h: Hold) needs { boxery.Sys } fails { boxery.Fail } {
+	let db = open_any("${h.conf}/leases.db")?
+	defer bsqlite.Database.close(move db)
+	finish(mut db, h.id, h.conf)?
+}
+/// Copy the store to FILE (new). The copy leaves out this hold: restored by hand, it is an idle host.
+pub fn Hold.snapshot(h: Hold, file: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let db = open_any("${h.conf}/leases.db")?
+	defer bsqlite.Database.close(move db)
+	boxery.fs.write(file, "", 384)?
+	let copy = open_file(file)?
+	defer bsqlite.Database.close(move copy)
+	boxery.sql.tx(mut db, { mut d => boxery.sql.tx(mut copy, { mut c =>
+		copy_store(mut d, mut c)?
+		let _ = boxery.sql.run(mut c, "DELETE FROM operation_locks WHERE operation_id=?", [boxery.sql.t(h.id)])?
+		let _ = boxery.sql.run(mut c, "DELETE FROM operations WHERE id=?", [boxery.sql.t(h.id)])?
+		// Put back weeks later, it may name VMs made again since, that nobody opted in: it deletes none.
+		boxery.sql.exec(mut c, "UPDATE vm_records SET auto_delete_days = NULL, stopped_since = NULL, stopped_seen = NULL")?
+	})? })?
+}
+/// Put the store back as FILE has it, still held by this process. In place, in one transaction: other
+/// processes keep their connections and see the copy's contents, where swapping the file would leave them
+/// writing to a deleted one. Every pool row's generation moves past any it had, so a claim made after the
+/// copy is fenced rather than issued twice.
+pub fn Hold.restore(h: Hold, file: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let db = open_any("${h.conf}/leases.db")?
+	defer bsqlite.Database.close(move db)
+	let copy = open_file(file)?
+	defer bsqlite.Database.close(move copy)
+	let bump = if (try boxery.sql.rows(mut db, "SELECT max(gen) FROM vms", [])) is .Ok(r) { 1 + (boxery.sql.int(r, 0, 0) ?? 0) } else { 1000000000 } // the newer schema renamed what we'd read
+	boxery.sql.tx(mut db, { mut d =>
+		copy_store(mut copy, mut d)?
+		let _ = boxery.sql.run(mut d, "UPDATE vms SET gen = gen + ?", [boxery.sql.n(bump)])?
+		publish_hold(mut d, h)?
+	})?
+}

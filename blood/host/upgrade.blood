@@ -1,0 +1,348 @@
+/// `boxery-host upgrade`: update this install (a git checkout or a global npm install of boxery-vm), then
+/// re-run `init` for every profile whose services run it, while holding each profile's host-wide operation
+/// lock. A failed init or health check rolls the code back, and each profile's lease store and state files
+/// with it (from the copy taken before applying). This process keeps running the old program throughout;
+/// init and the checks run the new one through host/boxery-host.
+namespace boxery.host
+
+priv struct Options { check: bool = false, reinit: bool = false, ref: str = "", wait: i64 = 600 }
+/// `ff` fast-forwards the branch; otherwise a git upgrade detaches HEAD.
+priv struct Plan { from: str, to: str, from_label: str, to_label: str, ff: bool = false, branch: str = "", dirty: bool = false }
+/// One profile to upgrade: its services, and the node they use, recorded before init rewrites them.
+priv struct Target { conf: str, services: ProfileServices, node: str }
+
+priv const PRE_UPGRADE: str = "pre-upgrade"
+/// Besides init, only locked operations write these, so restoring them loses nothing.
+priv const STATE_FILES: [str; 2] = ["tokens.json", "edge"]
+
+/// ARGV's trimmed output; what it printed on stderr is the error.
+priv fn sh(argv: Vec<str>, cwd: str, env: Map<str, str>) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let what = "${std.path.file_name(argv[0]) ?? argv[0].clone()} ${std.text.join(rest(argv, 1), " ")}"
+	let d = exec(.{ argv: argv.clone(), cwd: cwd.clone(), env: boxery.env_list(env), stderr: boxery.proc.Out.Capture })?
+	if d.code != 0 {
+		let why: str = boxery.utf8(d.stderr).trim()
+		fail boxery.err("$what: ${if why.len > 0 { why } else { "exit ${d.code}" }}")
+	}
+	boxery.utf8(d.stdout).trim()
+}
+/// Run ARGV with its output on our stderr.
+priv fn show(argv: Vec<str>, cwd: str, env: Map<str, str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let d = exec(.{ argv: argv.clone(), cwd: cwd.clone(), env: boxery.env_list(env), stdout: boxery.proc.Out.Stderr, stderr: boxery.proc.Out.Stderr })?
+	if d.code != 0 { fail boxery.err("${std.path.file_name(argv[0]) ?? argv[0].clone()} ${std.text.join(rest(argv, 1), " ")}: exit ${d.code}") }
+}
+
+priv fn parse_upgrade(args: Vec<str>) -> Options needs { boxery.Sys } fails { boxery.Fail } {
+	let o = Options {}
+	let usage_text = boxery.help.usage(host_cli(), "upgrade", "", "")
+	let i: u64 = 0
+	while i < args.len() {
+		let a = args[i].clone()
+		i = i + 1
+		if a == "--check" { o.check = true } else if a == "--reinit" { o.reinit = true }
+		else if a == "--ref" || a == "--wait" {
+			if i >= args.len() { fail boxery.err("$a needs a value\n$usage_text") }
+			let v = args[i].clone()
+			i = i + 1
+			if a == "--ref" { o.ref = v } else if all_digits(v) { o.wait = v.parse_i64() ?? fail boxery.err("--wait must be a number of seconds") }
+			else { fail boxery.err("--wait must be a number of seconds") }
+		} else { fail boxery.err("unknown argument $a\n$usage_text") }
+	}
+	o
+}
+priv fn all_digits(s: str) -> bool { for i in 0..s.len { if !std.text.is_ascii_digit(s.byte(i)) { return false } }; s.len > 0 }
+/// A tag, branch, commit or version, never something git or npm would read as an option.
+priv fn is_ref(s: str, slash: bool) -> bool {
+	for i in 0..s.len {
+		let c = s.byte(i)
+		let word = std.text.is_ascii_digit(c) || std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c)
+		if !word && (i == 0 || !boxery.has_byte(if slash { "._/-" } else { "._-" }, c)) { return false }
+	}
+	s.len > 0
+}
+
+// ---------------------------------------------------------------- sources
+
+priv fn git(root: str, args: Vec<str>) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let argv: Vec<str> = ["git"]
+	argv.append_cloned(args)
+	sh(argv, root, boxery.env_vars())?
+}
+priv fn commit_of(root: str, name: str) -> Option<str> needs { boxery.Sys } { capture(["git", "rev-parse", "--verify", "--quiet", "$name^{commit}"], root) }
+priv fn describe(root: str, rev: str) -> str needs { boxery.Sys } { capture(["git", "describe", "--tags", "--always", rev.clone()], root) ?? boxery.utf8_cut(rev, 12) }
+priv fn is_ancestor(root: str, a: str, b: str) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	exec(.{ argv: ["git", "merge-base", "--is-ancestor", a.clone(), b.clone()], cwd: root.clone(), env: boxery.env_list(boxery.env_vars()) })?.code == 0
+}
+
+priv fn git_plan(root: str, ref: str) -> Plan needs { boxery.Sys } fails { boxery.Fail } {
+	let dirty = git(root, ["status", "--porcelain", "--untracked-files=no"])?.len > 0
+	let from = git(root, ["rev-parse", "HEAD"])?
+	let branch = capture(["git", "symbolic-ref", "--short", "-q", "HEAD"], root) ?? ""
+	let configured: Option<str> = if branch.len > 0 { capture(["git", "config", "branch.$branch.remote"], root) } else { Option<str>.None }
+	let remote = configured ?? "origin"
+	boxery.log("fetching $remote")
+	let _ = git(root, ["fetch", "--quiet", "--tags", remote.clone()])?
+	let (to, what, ff) = ("", "", false)
+	if ref.len > 0 {
+		if !is_ref(ref, true) { fail boxery.err("invalid --ref $ref") }
+		to = commit_of(root, "refs/tags/$ref") ?? commit_of(root, "$remote/$ref") ?? commit_of(root, ref) ?? fail boxery.err("unknown ref $ref (after fetching $remote)")
+		what = ref.clone()
+	} else if branch.len > 0 {
+		what = capture(["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], root) ?? fail boxery.err("branch $branch has no upstream; pass --ref")
+		to = git(root, ["rev-parse", "@{u}"])?
+		ff = true
+		if !is_ancestor(root, from, to)? { fail boxery.err("$branch has commits that aren't on $what; update it by hand or pass --ref") }
+	} else {
+		// A detached checkout follows releases: the newest v* tag.
+		what = boxery.before(git(root, ["tag", "--list", "v*", "--sort=-v:refname"])?, "\n")
+		if what.len == 0 { fail boxery.err("no release tags (v*) to upgrade to; pass --ref") }
+		to = commit_of(root, "refs/tags/$what") ?? fail boxery.err("unknown ref $what")
+		if !is_ancestor(root, from, to)? { boxery.log("HEAD is not behind the newest release ($what); pass --ref to move it"); to = from.clone() }
+	}
+	Plan { from_label: describe(root, from), to_label: "${describe(root, to)} ($what)", from, to, ff, branch, dirty }
+}
+
+/// The program is built from the checkout, so git alone doesn't bring the new one. BOXERY_BIN names one kept
+/// elsewhere. The old one is kept for a rollback: renamed, not overwritten, since it is running.
+priv fn builds(root: str) -> bool needs { boxery.Sys } { boxery.env("BOXERY_BIN").len == 0 && boxery.fs.exists("$root/blood/package.blood") }
+priv fn compiler() -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let env = boxery.env_list(boxery.env_vars())
+	if boxery.proc.lookup("blood", env) is .Some(b) { return b }
+	let own = "${home()}/.blood/bin/blood"
+	if boxery.fs.executable(own) { own } else { fail boxery.err("missing dependency: blood (this checkout's program is built from source; install it from https://blood-lang.org)") }
+}
+priv fn build(root: str, blood: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let (dir, bin) = ("$root/blood", "$root/blood/bin/boxery")
+	boxery.log("building $bin")
+	boxery.fs.mkdirs("$dir/bin", 493)?
+	show([blood.clone(), "build", "boxery.host.main", "--release", "-o", "bin/boxery.new"], dir, boxery.env_vars())?
+	if boxery.fs.exists(bin) { boxery.fs.rename(bin, "$bin.previous")? }
+	boxery.fs.rename("$bin.new", bin)?
+}
+
+priv fn semver(v: str) -> Vec<i64> {
+	let out: Vec<i64> = []
+	for part in v.split(".") {
+		let n: u64 = 0
+		while n < part.len && std.text.is_ascii_digit(part.byte(n)) { n = n + 1 }
+		if out.len() == 3 || n == 0 { break }
+		out.push(part[0..n].parse_i64() ?? 0)
+		if n < part.len { break }
+	}
+	if out.len() == 3 { out } else { [0, 0, 0] }
+}
+/// A > B, by major, minor and patch.
+pub fn newer(a: str, b: str) -> bool {
+	let (x, y) = (semver(a), semver(b))
+	for i in 0..3 { if x[i] != y[i] { return x[i] > y[i] } }
+	false
+}
+
+/// The npm next to NODE owns its global root.
+priv fn npm_env(node: str) -> Map<str, str> needs { boxery.Sys } {
+	let env = boxery.env_vars()
+	env.insert("PATH", "${std.path.parent(node) ?? "/"}:${boxery.env("PATH")}")
+	env
+}
+priv fn npm_plan(root: str, ref: str, current: str, node: str) -> Plan needs { boxery.Sys } fails { boxery.Fail } {
+	let env = npm_env(node)
+	let global = sh(["npm", "root", "-g"], home(), env)?
+	if boxery.fs.real(global) != boxery.fs.real(std.path.parent(root) ?? "/") { fail boxery.err("$root is not in the global npm root of $node ($global); run the upgrade with the node that installed it") }
+	if ref.len > 0 && !is_ref(ref, false) { fail boxery.err("invalid --ref $ref") }
+	let want: str = if ref.len > 0 { ref.clone() } else { "latest" }
+	// Several matches print as "boxery-vm@1.2.3 '1.2.3'", the newest last.
+	let last: str = ""
+	for l in boxery.lines(sh(["npm", "view", "boxery-vm@$want", "version"], home(), env)?) { last = l.trim() }
+	if last.ends_with("'") && last.contains(" '") { last = boxery.before(boxery.after(last, "'"), "'") }
+	if last.len == 0 { fail boxery.err("npm has no boxery-vm@$want") }
+	if ref.len == 0 && !newer(last, current) { last = current.clone() } // never downgrade unless asked to
+	Plan { from: current.clone(), from_label: current.clone(), to_label: last.clone(), to: last }
+}
+priv fn npm_install(version: str, node: str) needs { boxery.Sys } fails { boxery.Fail } {
+	boxery.log("npm install -g boxery-vm@$version")
+	show(["npm", "install", "-g", "--no-fund", "--no-audit", "boxery-vm@$version"], home(), npm_env(node))?
+}
+
+priv fn apply(v: Version, p: Plan, node: str) needs { boxery.Sys } fails { boxery.Fail } {
+	if v.install == "npm" { return npm_install(p.to, node)? }
+	let _ = git(v.root, if p.ff { ["merge", "--quiet", "--ff-only", p.to.clone()] } else { ["checkout", "--quiet", "--detach", p.to.clone()] })?
+}
+priv fn roll_back(v: Version, p: Plan, node: str) needs { boxery.Sys } fails { boxery.Fail } {
+	if v.install == "npm" { return npm_install(p.from, node)? }
+	// --ref detached HEAD; the branch itself never moved.
+	let _ = git(v.root, if p.ff { ["reset", "--quiet", "--keep", p.from.clone()] } else if p.branch.len > 0 { ["checkout", "--quiet", p.branch.clone()] } else { ["checkout", "--quiet", "--detach", p.from.clone()] })?
+	let bin = "${v.root}/blood/bin/boxery"
+	if builds(v.root) && boxery.fs.exists("$bin.previous") { boxery.fs.rename("$bin.previous", bin)? }
+}
+
+// ---------------------------------------------------------------- the pre-upgrade copy
+
+// Each profile's state as it was before the code changed, taken under the host-wide lock, so no operation is
+// running. A rollback restores it before init runs the old code again, since the new code may have migrated
+// it. After a successful upgrade it stays (until the next one) for recovery by hand.
+priv fn copy_file(from: str, to: str) needs { boxery.Sys } fails { boxery.Fail } { let _ = sh(["cp", "-Rp", from.clone(), to.clone()], "", boxery.env_vars())? }
+priv fn save_before(h: Hold) needs { boxery.Sys } fails { boxery.Fail } {
+	let dir = "${h.conf}/$PRE_UPGRADE"
+	let tmp = "$dir.tmp"
+	boxery.fs.remove(tmp)?
+	boxery.fs.mkdirs(tmp, 448)?
+	h.snapshot("$tmp/leases.db")?
+	for f in STATE_FILES { if boxery.fs.exists("${h.conf}/$f") { copy_file("${h.conf}/$f", "$tmp/$f")? } }
+	boxery.fs.remove(dir)?
+	boxery.fs.rename(tmp, dir)?
+	boxery.log("${h.conf}: saved the lease store and state files in $dir")
+}
+priv fn restore_before(h: Hold) needs { boxery.Sys } fails { boxery.Fail } {
+	let dir = "${h.conf}/$PRE_UPGRADE"
+	h.restore("$dir/leases.db")?
+	for f in STATE_FILES {
+		let (live, saved) = ("${h.conf}/$f", "$dir/$f")
+		let tmp = "$live.pre-upgrade.tmp"
+		boxery.fs.remove(tmp)?
+		if !boxery.fs.exists(saved) { boxery.fs.remove(live)?; continue }
+		copy_file(saved, tmp)?
+		if boxery.fs.is_dir(saved) { boxery.fs.remove(live)? }
+		boxery.fs.rename(tmp, live)? // a file is replaced atomically
+	}
+	boxery.log("${h.conf}: restored the lease store and state files from $dir")
+}
+
+// ---------------------------------------------------------------- init + verification
+
+/// The node a profile's services run now (resolved through wrappers), so an upgrade keeps it.
+priv fn service_node(s: ProfileServices) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let recorded = boxery.env_get(read_env_file("${s.conf}/host.env")?, "BOXERY_NODE")
+	if recorded.len > 0 && boxery.fs.exists(recorded) { return recorded }
+	if s.proxy is .Some(p) && p.node.len > 0 { if capture([p.node.clone(), "-p", "process.execPath"], "") is .Some(real) { return real } }
+	any_node()
+}
+priv fn any_node() -> str needs { boxery.Sys } {
+	let given = boxery.env("BOXERY_NODE")
+	if given.len > 0 { given } else { boxery.fs.real(boxery.proc.lookup("node", boxery.env_list(boxery.env_vars())) ?? "node") }
+}
+
+/// The settings init persists in host.env come from that file, never from whoever runs the upgrade.
+priv fn is_persisted(k: str) -> bool {
+	if " LIBVIRT_DEFAULT_URI LIMA_HOME ".contains(" $k ") { return true }
+	if !k.starts_with("BOXERY_") { return false }
+	let r: str = k[7..k.len].clone()
+	if " CONF NODE BACKEND PROXY_PORT PROXY_UNIT REAPER_UNIT POOL POOL_DIR BASE_VOL DOMAIN_PREFIX NET NO_SERVICES ".contains(" $r ") { return true }
+	for p in ["LIMA_", "CH_", "EXE_"] { if r.starts_with(p) && r.len > p.len { return true } }
+	false
+}
+priv fn init_env(t: Target) -> Map<str, str> needs { boxery.Sys } {
+	let env: Map<str, str> = Map.new()
+	let mine = boxery.env_vars()
+	mine.for_each { k, v => if !is_persisted(k) { env.insert(k.clone(), v.clone()) } }
+	// init derives the services' PATH from this one. Keep what the services had: an upgrade over a
+	// non-interactive ssh session may not see e.g. ~/.local/bin, where the backend's tools can live.
+	let all: Vec<str> = [std.path.parent(t.node) ?? ""]
+	for d in boxery.env("PATH").split(":") { all.push(d.clone()) }
+	if t.services.reaper is .Some(r) { for d in r.path.split(":") { all.push(d.clone()) } }
+	let dirs: Vec<str> = []
+	for d in all { if d.starts_with("/") && !dirs.contains(d) { dirs.push(d.clone()) } }
+	env.insert("PATH", std.text.join(dirs, ":"))
+	// init links ~/.local/bin/boxery{,-host} only for the default profile, i.e. when BOXERY_CONF is unset.
+	if t.conf != default_conf() { env.insert("BOXERY_CONF", t.conf.clone()) }
+	env.insert("BOXERY_NODE", t.node.clone())
+	if t.services.reaper is .None && t.services.proxy is .Some(_) { env.insert("BOXERY_NO_SERVICES", "1") } // installed without a reaper
+	env
+}
+priv fn init_all(root: str, targets: Vec<Target>) needs { boxery.Sys } fails { boxery.Fail } {
+	for t in targets {
+		boxery.log("init ${t.conf}")
+		show(["$root/host/boxery-host", "init"], root, init_env(t))?
+	}
+}
+
+/// After init: the profile's services must work as the services run them, not as this shell would.
+priv fn verify(root: str, before: Target) needs { boxery.Sys } fails { boxery.Fail } {
+	let (conf, host) = (before.conf.clone(), "$root/host/boxery-host")
+	let services = ProfileServices { conf: conf.clone() }
+	for p in discover(root)?.profiles { if p.conf == conf { services = p.clone() } }
+	let t = Target { conf: conf.clone(), services, node: before.node.clone() }
+	let env = init_env(t)
+	env.insert("BOXERY_CONF", conf.clone())
+	if t.services.reaper is .Some(r) && r.path.len > 0 { env.insert("PATH", r.path.clone()) } // it must find the backend's tools
+	let vms = list_len(try sh([host.clone(), "ls", "--json"], root, env)) ?? fail boxery.err("boxery-host ls (as the reaper runs it) failed for $conf")
+	// ls carries on without the lease store; the new code must be able to open (and so migrate) it.
+	let pool = try sh([host, "pool", "ls", "--json"], root, env)
+	if pool is .Err(e) { fail boxery.err("the lease store of $conf can't be read: ${e.msg}") }
+	if list_len(pool) is .None { fail boxery.err("the lease store of $conf can't be read: not a list") }
+	if t.services.proxy is .None { return }
+	let port = or(boxery.env_get(read_env_file("$conf/host.env")?, "BOXERY_PROXY_PORT"), "8088")
+	for _ in 0..40 {
+		if capture(["curl", "-fsS", "--noproxy", "*", "--max-time", "2", "http://127.0.0.1:$port/healthz"], "") is .Some(_) { return boxery.log("$conf: $vms VMs, proxy healthy on :$port") }
+		boxery.sleep_ms(250)
+	}
+	fail boxery.err("the LLM proxy for $conf isn't answering on 127.0.0.1:$port")
+}
+/// How many items the JSON list in OUT has; None when it isn't one.
+priv fn list_len(out: Result<str, boxery.Fail>) -> Option<u64> {
+	let .Ok(text) = out else { return .None }
+	let .Ok(v) = (try std.json.Value.parse(text)) else { return .None }
+	if v is .List { items } { .Some(std.buf.len(items)) } else { .None }
+}
+
+// ---------------------------------------------------------------- the command
+
+priv fn change(v: Version, plan: Plan, targets: Vec<Target>, holds: Vec<Hold>, node: str, mut applied: bool) needs { boxery.Sys } fails { boxery.Fail } {
+	if plan.from != plan.to {
+		let blood: str = if v.install == "git" && builds(v.root) { compiler()? } else { "" }
+		for h in holds { save_before(h)? }
+		apply(v, plan, node)?
+		applied = true
+		if v.install == "git" && builds(v.root) { build(v.root, if blood.len > 0 { blood } else { compiler()? })? }
+	}
+	init_all(v.root, targets)?
+	for t in targets { verify(v.root, t)? }
+}
+
+pub fn upgrade(args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let opts = parse_upgrade(args)?
+	let root = root_dir()
+	let v = version_info(root)?
+	if v.install == "unknown" { fail boxery.err("$root is neither a git checkout nor a global npm install of boxery-vm; update it by hand, then re-run boxery-host init") }
+	let found = discover(root)?
+	for o in found.others { boxery.log("not touching ${o.file}: it runs another install (${o.root})") }
+	if found.profiles.len() == 0 { fail boxery.err("no services run $root; nothing to upgrade (set it up with boxery-host init)") }
+	let node = any_node()
+	let plan = if v.install == "git" { git_plan(root, opts.ref)? } else { npm_plan(root, opts.ref, v.version, node)? }
+	let current = plan.from == plan.to
+	let confs = unique([p.conf.clone() for p in found.profiles])
+	let all = std.text.join(confs, ", ")
+	boxery.log("${v.install} install at $root")
+	boxery.log(if current { "up to date at ${plan.from_label}" } else { "${plan.from_label} → ${plan.to_label}" })
+	boxery.log("profiles: $all")
+	if plan.dirty { boxery.log("$root has uncommitted changes") }
+	if opts.check || (current && !opts.reinit) { return }
+	if plan.dirty && !current { fail boxery.err("$root has uncommitted changes; commit or stash them, then retry") }
+
+	let deadline = boxery.now_ms() + opts.wait * 1000
+	let targets: Vec<Target> = []
+	for conf in confs { for p in found.profiles { if p.conf == conf { targets.push(Target { conf: conf.clone(), node: service_node(p)?, services: p.clone() }) } } }
+	let holds: Vec<Hold> = []
+	defer { for i in 0..holds.len() { let _ = try holds[holds.len() - 1 - i].release() } }
+	for conf in confs {
+		boxery.log("waiting for in-flight operations in $conf (new ones wait for the upgrade)")
+		let h = hold_exclusive(conf, deadline)? ?? fail boxery.Fail { msg: "timed out after ${opts.wait}s waiting for in-flight operations in $conf; nothing was changed (retry, or raise --wait)", code: 75, reported: false }
+		holds.push(h)
+	}
+	let applied = false
+	if (try change(v, plan, targets, holds, node, mut applied)) is .Err(e) {
+		if !applied { fail e }
+		boxery.log("upgrade failed: ${e.msg}")
+		boxery.log("rolling back to ${plan.from_label}")
+		let undone = try {
+			roll_back(v, plan, node)?
+			for h in holds { restore_before(h)? } // after the code: nothing new migrates it again
+			init_all(root, targets)?
+		}
+		if undone is .Err(r) { fail boxery.err("ROLLBACK FAILED (${r.msg}). $root needs repair by hand: restore ${plan.from_label} and each profile's $PRE_UPGRADE/ copy (see Upgrading in docs/install.md), then run boxery-host init for $all") }
+		boxery.log("auto-delete is off for every VM after a rollback; if you use it, turn it on again (auto-delete NAME)")
+		fail boxery.err("upgrade to ${plan.to_label} failed and was rolled back to ${plan.from_label}: ${e.msg}")
+	}
+	if applied { for conf in confs { boxery.log("$conf: kept the state from before the upgrade in $conf/$PRE_UPGRADE") } }
+	for i in 0..holds.len() { holds[holds.len() - 1 - i].release()? }
+	holds = []
+	boxery.log("$root is at ${version_label(version_info(root)?)}")
+}

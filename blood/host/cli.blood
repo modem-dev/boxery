@@ -75,6 +75,7 @@ priv fn dispatch(argv: Vec<str>) -> i32 needs { boxery.Sys } fails { boxery.Fail
 	if help && args.len() > 0 { show_help(args[0])?; return 0 }
 	if !c.starts_with("__") && is_help(field(args, 0)) { show_help(c)?; return 0 }
 	if c == "version" { version(args)?; return 0 } // no runtime either: it works before init
+	if c == "upgrade" { upgrade(args)?; return 0 }
 	let env = boxery.env_vars()
 	if c == "init" && field(args, 0) == "--backend" { env.insert("BOXERY_BACKEND", field(args, 1)) }
 	let rt = create_runtime(env)?

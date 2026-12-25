@@ -108,10 +108,8 @@ priv fn migrate(mut db: bsqlite.Database, file: str) -> bool needs { boxery.Sys 
 
 /// Open the store, making or migrating it as needed. The caller closes it.
 pub fn open_store(file: str) -> bsqlite.Database needs { boxery.Sys } fails { boxery.Fail } {
-	let db = open_file(file)?
+	let db = open_wal(file)?
 	errdefer bsqlite.Database.close(move db)
-	db.set_busy_timeout(std.time.millis(15000))
-	retry_busy(mut db, "PRAGMA journal_mode = WAL")?
 	let v = schema_version(mut db)?
 	check_version(file, v)?
 	// Only the opener whose migration imported retires the files, and only once that has committed.
@@ -129,13 +127,51 @@ priv fn open_file(file: str) -> bsqlite.Database needs { boxery.Sys } fails { bo
 	}
 	fail boxery.err("database is locked")
 }
-/// Changing journal mode can answer busy at once, without the busy timeout.
-priv fn retry_busy(mut db: bsqlite.Database, sql: str) needs { boxery.Sys } fails { boxery.Fail } {
+/// A connection on a WAL store. When several processes make the store at once, one that saw it before the
+/// switch to WAL answers busy for good, however often it is asked: each try is a new connection.
+priv fn open_wal(file: str) -> bsqlite.Database needs { boxery.Sys } fails { boxery.Fail } {
 	for _ in 0..200 {
-		try { let _ = db.exec(sql)?; return } catch {
-			bsqlite.Error.Busy => boxery.sleep_ms(40),
-			e => fail boxery.sql.why(e, sql),
-		}
+		let db = open_file(file)?
+		db.set_busy_timeout(std.time.millis(15000))
+		let on = try db.exec("PRAGMA journal_mode = WAL")
+		if on is .Ok(_) { return db }
+		bsqlite.Database.close(move db)
+		if on is .Err(e) { if e is .Busy { boxery.sleep_ms(40) } else { fail boxery.sql.why(e, "PRAGMA journal_mode = WAL") } }
 	}
 	fail boxery.err("database is locked")
+}
+
+/// Open the store whatever its version, without migrating it (an upgrade's hold).
+priv fn open_any(file: str) -> bsqlite.Database needs { boxery.Sys } fails { boxery.Fail } {
+	let db = open_file(file)?
+	db.set_busy_timeout(std.time.millis(15000))
+	db
+}
+priv fn quote(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+priv fn objects(mut db: bsqlite.Database) -> Vec<(str, str, str)> needs { boxery.Sys } fails { boxery.Fail } {
+	let r = boxery.sql.rows(mut db, "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'", [])?
+	[(boxery.sql.text(r, i, 0) ?? "", boxery.sql.text(r, i, 1) ?? "", boxery.sql.text(r, i, 2) ?? "") for i in 0..r.len()]
+}
+priv fn copy_rows(mut from: bsqlite.Database, mut to: bsqlite.Database, table: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let r = boxery.sql.rows(mut from, "SELECT * FROM ${quote(table)}", [])?
+	for i in 0..r.len() {
+		let row: Vec<bsqlite.OwnedVal> = []
+		let c: u64 = 0
+		while r.cell(i, c) is .Some(v) { row.push(v.to_owned()); c = c + 1 }
+		let _ = boxery.sql.run(mut to, "INSERT INTO ${quote(table)} VALUES (${std.text.join(["?" for _ in 0..row.len()], ",")})", row)?
+	}
+}
+/// Replace TO's schema, rows and version with FROM's. Call it in a transaction on TO.
+priv fn copy_store(mut from: bsqlite.Database, mut to: bsqlite.Database) needs { boxery.Sys } fails { boxery.Fail } {
+	// Dropping a table drops its indexes and triggers.
+	for (kind, name, _) in objects(mut to)? { if kind == "table" || kind == "view" { boxery.sql.exec(mut to, "DROP $kind IF EXISTS ${quote(name)}")? } }
+	let all = objects(mut from)?
+	for (kind, name, sql) in all { if kind == "table" { boxery.sql.exec(mut to, sql)?; copy_rows(mut from, mut to, name)? } }
+	for (kind, _, sql) in all { if kind != "table" { boxery.sql.exec(mut to, sql)? } }
+	// Where AUTOINCREMENT counts from.
+	if boxery.sql.rows(mut from, "SELECT 1 FROM sqlite_master WHERE name='sqlite_sequence'", [])?.len() > 0 {
+		boxery.sql.exec(mut to, "DELETE FROM sqlite_sequence")?
+		copy_rows(mut from, mut to, "sqlite_sequence")?
+	}
+	boxery.sql.exec(mut to, "PRAGMA user_version = ${schema_version(mut from)?}")?
 }
