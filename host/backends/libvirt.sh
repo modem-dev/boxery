@@ -429,6 +429,7 @@ backend_stop() {
 	virsh shutdown "$d" >/dev/null || return
 	autostart "$d" off
 }
+backend_storage_dir() { echo "$POOL_DIR"; }
 backend_size() {
 	local d; d=$(dom "$1")
 	printf '%s %s %s\n' "$(virsh vcpucount "$d" --config --maximum)" \

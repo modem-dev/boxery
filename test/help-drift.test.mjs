@@ -35,7 +35,7 @@ const NOT_OPTIONS = {
 	run: ["-h", "--help", "-f", "-c"], // help before NAME; -f/-c belong to suggested logs/shell commands
 };
 // Commands whose flags the host parses (passed through): their help is checked against the host's usage text.
-const HOST_PARSED = { patch: "patch", "upgrade-host": "upgrade", backends: "backends", capabilities: "capabilities", snaps: "snaps", images: "images", pool: "pool", runners: "runners" };
+const HOST_PARSED = { patch: "patch", "upgrade-host": "upgrade", backends: "backends", capabilities: "capabilities", "host-stats": "stats", snaps: "snaps", images: "images", pool: "pool", runners: "runners" };
 
 /** The text of function NAME (or `case "NAME": {`) in TEXT, by brace matching. @param {string} text @param {string} name */
 function body(text, name) {
@@ -131,7 +131,7 @@ test("older spellings are hidden from boxery help exactly when a family action r
 const HOST_PARSED_IN = {
 	init: [["host/boxery-host", null]], // --backend: the entry point and init read BOXERY_BACKEND
 	version: [["host/boxery-upgrade.mjs", "main"]], upgrade: [["host/boxery-upgrade.mjs", "parseArgs"]],
-	backends: [["host/capabilities.mjs", "backends"]], capabilities: [["host/capabilities.mjs", "capabilities"]],
+	backends: [["host/capabilities.mjs", "backends"]], capabilities: [["host/capabilities.mjs", "capabilities"]], stats: [["host/stats.mjs", "stats"]],
 	profiles: [["host/setup.mjs", "profiles"]],
 	new: [["host/vms.mjs", "parseNewArgs"]], fork: [["host/vms.mjs", "fork"]], resize: [["host/vms.mjs", "resize"]],
 	ls: [["host/cli.mjs", "ls"]], shapes: [["host/cli.mjs", "shapes"]], snaps: [["host/cli.mjs", "snaps"]], images: [["host/cli.mjs", "images"]],
@@ -228,7 +228,7 @@ test("seeAlso names commands; docs links point at real headings", () => {
 });
 
 test("all-host listing help explains how to retain one-host output", () => {
-	for (const name of ["leases", "images", "version", "shapes", "capabilities", "backends", "pool", "runners"]) {
+	for (const name of ["leases", "images", "version", "shapes", "capabilities", "backends", "host-stats", "pool", "runners"]) {
 		const e = COMMANDS[name];
 		assert.ok("help" in e);
 		const details = (e.help.details ?? []).join(" ");

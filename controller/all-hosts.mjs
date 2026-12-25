@@ -1,5 +1,6 @@
 // Text-only, read-only listings. The CLI keeps explicit --host and JSON on their original paths.
 import { withHost } from "../core/boxery-core.mjs";
+import { hostStats } from "../core/host-stats.mjs";
 import { hostRun } from "../core/profile.mjs";
 import { leaseText } from "./leases.mjs";
 import { controllerVersion, skewNote } from "../core/versions.mjs";
@@ -21,7 +22,7 @@ export function isListing(command, args) {
 		}
 		return false;
 	}
-	return ["leases", "images", "version", "shapes", "capabilities", "backends"].includes(command);
+	return ["leases", "images", "version", "shapes", "capabilities", "backends", "host-stats"].includes(command);
 }
 
 /** Print a multi-host listing, returning false to retain the original single-host path.
@@ -40,6 +41,10 @@ export async function allHostsListing(s, command, args) {
 			await withHost(hs.host, async () => {
 				if (command === "leases") {
 					text = leaseText();
+					return;
+				}
+				if (command === "host-stats") {
+					text = await hostStats(args, { host: hs.host, config: hs.config });
 					return;
 				}
 				const hostCommand = command === "upgrade-host" ? "upgrade" : command;

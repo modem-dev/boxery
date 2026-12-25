@@ -73,6 +73,7 @@ backend_stop() {
 }
 # Whether the VM boots with the host, as last asked for when start or stop had nothing else to do.
 backend_autostart() { mkdir -p "$FAKE/.autostart"; echo "$2" >"$FAKE/.autostart/$1"; }
+backend_storage_dir() { echo "$FAKE"; }
 backend_size() { cat "$FAKE/$1/size"; }
 # Like the real backends, a running VM is stopped for the change and left running; restarts are counted.
 backend_resize() { # NAME CPUS MEM DISK (empty = unchanged)

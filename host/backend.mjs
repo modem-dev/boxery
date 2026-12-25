@@ -134,6 +134,11 @@ export function createBackend(env = process.env) {
 			if (!/^\d+ \d+ \d+$/.test(sz)) throw new BackendError(`backend_size returned "${sz}"`);
 			return sz.split(" ").map(Number);
 		},
+		/** Where VM disks are stored on this machine (optional backend_storage_dir), or null when unknown. */
+		async storageDir() {
+			const { code, out } = await run(env, "backend_storage_dir", [], { capture: true, quiet: true, status: true });
+			return code === 0 && out.trim() ? out.trim() : null;
+		},
 		guestProxyUpstream: async () => (await meta("guest_proxy_upstream")).trim(),
 		/** image/layers as cloud-config write_files lines (the prelude's layer_files) */
 		layerFiles: async () => (await meta("__layer_files")).split("\n").filter(Boolean),

@@ -14,6 +14,7 @@ The host runs in Node. Bash remains where it fits: the entry point (`host/boxery
 | `host/help.mjs` | Every boxery-host command's help (`help`, `COMMAND --help`, usage errors, the docs reference), rendered by `help/index.mjs`. Controllers read some of its lines to learn what an older host can do | Dispatch |
 | `host/setup.mjs` | `init` (state directory, `host.env`, proxy/reaper/runner-manager services), `build-base`, `add-key` | VM lifecycle |
 | `host/runners.mjs` | `runners`: GitHub Actions runner configuration, the GitHub token file, the REST client (JIT configs, registrations), the runner manager (host runners): one lease per runner, through `boxery-host acquire/renew/release`, and `runners __once` (local runners: the same slot served once, with the JIT config from the controller on stdin) ([GitHub runners](github-runners.md)) | Lease transitions, locks or resets (it is an ordinary lease holder) |
+| `host/stats.mjs` | `stats`: how busy this machine is now (CPU, memory, VM disk space), read from the kernel when asked | VM inventory, history, refusing work |
 | `host/auto-delete.mjs` | Which stopped VMs the reaper deletes, and the `auto-delete` command | Removal itself (`vms.mjs`), locking |
 | `host/vms.mjs`, `host/images.mjs`, `host/pool.mjs` | VM, image and pool-membership commands; edge routes | Locking (the supervisor holds locks around them) |
 | `host/seed.mjs` | Per-VM cloud-config: keys, proxy token, agent configs | Delivering it to the guest (backends) |

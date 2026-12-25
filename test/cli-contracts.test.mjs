@@ -51,8 +51,8 @@ test("every command has exactly one way to run, and a contract that says only wh
 
 test("only host-wide listings opt into all-host dispatch, inherited by family actions", () => {
 	assert.deepEqual(commands.filter(([, , c]) => c.allHosts).map(([name]) => name).sort(),
-		["ls", "leases", "pool", "images", "version", "shapes", "capabilities", "backends", "upgrade-host", "runners"].sort());
-	for (const [family, action] of [["lease", "ls"], ["snapshot", "images"], ["host", "capabilities"], ["host", "backends"], ["host", "upgrade"]]) {
+		["ls", "leases", "pool", "images", "version", "shapes", "capabilities", "backends", "host-stats", "upgrade-host", "runners"].sort());
+	for (const [family, action] of [["lease", "ls"], ["snapshot", "images"], ["host", "capabilities"], ["host", "backends"], ["host", "stats"], ["host", "upgrade"]]) {
 		const entry = COMMANDS[family];
 		assert.ok("actions" in entry && entry.actions);
 		assert.equal(actionContract(entry.actions[action]).allHosts, true, `${family} ${action}`);

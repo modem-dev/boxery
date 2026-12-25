@@ -7,6 +7,7 @@ import { constants } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BOXERY_HOME, defaultHost, hostBackend, resolveHost, withHost } from "../core/boxery-core.mjs";
+import { hostStats } from "../core/host-stats.mjs";
 import * as lifecycle from "../core/lifecycle.mjs";
 import { refreshSshConfig } from "../core/profile.mjs";
 import { literal, literalArgs, remotePath } from "../core/ssh-config.mjs";
@@ -390,6 +391,7 @@ export const COMMANDS = {
 			backend: { command: "backend" },
 			backends: { command: "backends" },
 			capabilities: { command: "capabilities" },
+			stats: { command: "host-stats" },
 		},
 	},
 	"build-base": {
@@ -818,6 +820,15 @@ export const COMMANDS = {
 		contract: { allHosts: true },
 		help: { group: "legacy", summary: "every host's platform and capabilities (--host NAME: one)", usage: ["capabilities [--json | --check]"], details: ["A section per host, including --check. --host NAME or --json selects one host."], flags: [JSON_FLAG, ["--check", "Run the backend preflight; fails when a requirement is missing"]], docs: "backends.md" },
 		run: async (s, args) => hostPass(s, ["capabilities", ...args]),
+	},
+	"host-stats": {
+		contract: { allHosts: true },
+		help: {
+			group: "legacy", summary: "how busy every host is now: CPU, memory, disk", usage: ["host-stats [--json]"],
+			details: ["ok or busy, with the numbers behind it; a section per host. --host NAME or --json selects one host. Read when asked: nothing runs on the host between calls."],
+			flags: [JSON_FLAG], docs: "hosts.md#how-busy-a-host-is",
+		},
+		run: async (s, args) => { needHost(s); await lc(async () => say(await hostStats(args, { host: s.host, config: s.config }))); },
 	},
 	backend: {
 		help: { group: "legacy", summary: "the host's VM backend (recorded for host ls)", usage: ["backend"] },

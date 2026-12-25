@@ -50,6 +50,7 @@ boxery host — named hosts, and maintenance of the selected host:
   host backend                          The host's VM backend (recorded for host ls)
   host backends                         Backend support and capabilities on every host
   host capabilities                     Every host's platform and capabilities (--host NAME: one)
+  host stats                            How busy every host is now: CPU, memory, disk
 
 boxery snapshot — saved VM disk states: create, restore, list, delete:
   snapshot create NAME [SNAP]           Snapshot a VM's disk (Lima restarts a running VM)
@@ -109,6 +110,7 @@ Older spellings (still work; the same commands as the family actions):
   upgrade-host                          Update boxery on the host and restart its services (= host upgrade)
   backends                              Backend support and capabilities on every host (= host backends)
   capabilities                          Every host's platform and capabilities (--host NAME: one) (= host capabilities)
+  host-stats                            How busy every host is now: CPU, memory, disk (= host stats)
   backend                               The host's VM backend (recorded for host ls) (= host backend)
   proxy-log [N]                         Recent LLM and edge (http: grant) requests on the host (= host proxy-log)
 

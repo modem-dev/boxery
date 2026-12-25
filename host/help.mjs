@@ -41,6 +41,9 @@ export const HOST_COMMANDS = {
 	capabilities: {
 		help: { group: "setup", summary: "this host's platform, validation and conditional capabilities", usage: ["capabilities [--json | --check]"], flags: [JSON_FLAG, ["--check", "Run the backend preflight; fails when a requirement is missing"]], docs: "backends.md" },
 	},
+	stats: {
+		help: { group: "setup", summary: "how busy this host is now: CPU, memory and VM disk space", usage: ["stats [--json]"], details: ["Takes half a second, to measure CPU use. Nothing runs between calls."], flags: [JSON_FLAG], docs: "hosts.md#how-busy-a-host-is" },
+	},
 	backend: { help: { group: "setup", summary: "this profile's VM backend", usage: ["backend"] } },
 
 	// ------------------------------------------------ VMs

@@ -16,6 +16,7 @@
 // them only through the Session hooks.
 import * as core from "./boxery-core.mjs";
 import { BACKENDS as BACKEND_DECLARATIONS } from "../backends/index.mjs";
+import { hostStats } from "./host-stats.mjs";
 import { withClient } from "./profile.mjs";
 import { SYNC_OUTPUT, syncTool } from "./sync.mjs";
 /** @import { Approve, HostProfile, LocalConfinement, ManageArgs, Progress, ToolResult } from "./boxery-core.mjs" */
@@ -59,12 +60,16 @@ export const LEASE_ACTIONS = ["acquire", "renew", "release", "list"];
 export const MANAGE_ACTIONS = ["new", "fork", "rm", "start", "stop", "auto-delete", "resize", "snap", "snap-rm", "revert", "use", "none", "build-base", "host", "host_add", "host_rm"];
 const BACKENDS = Object.keys(BACKEND_DECLARATIONS).join(" | ");
 const SIZE = (/** @type {string} */ unit, /** @type {number} */ min) => ({ type: "integer", minimum: min, description: `for new/fork/resize: ${unit}; overrides the shape's value` });
-export const INFO_ACTIONS = ["list", "shapes", "grants", "snaps", "images", "version", "hosts", "capabilities"];
+export const INFO_ACTIONS = ["list", "shapes", "grants", "snaps", "images", "version", "hosts", "capabilities", "host_stats"];
 
 const INFO_OUTPUT = {
 	type: "object",
 	properties: {
 		capabilities: { type: "object", description: "capabilities: selected boxery-host's support, requirements, validation and conditional capability report; unknown is not available" },
+		stats: {
+			type: "object",
+			description: "host_stats: {status, reasons, cpu: {count, used_percent, load (1, 5, 15 min)}, memory: {total_mib, available_mib}, disk: {path, total_gib, free_gib}}; a part that can't be read is null",
+		},
 		vms: { type: "array", items: { type: "object" }, description: "list: VMs on the host" },
 		current: { type: ["string", "null"], description: "list: the current VM" },
 		default: { type: "string", description: "shapes: the default shape" },
@@ -331,6 +336,7 @@ export const TOOLS = [
 			"`version` the controller's and host's boxery versions. If the host is behind, tell the user: upgrading it is theirs to run (`boxery upgrade-host`). " +
 			"`hosts` lists registered hosts: where each runs (local or its ssh destination), its backend, and which names share a profile (same host). " +
 			"`capabilities` discovers the selected host backend's supported/tested platform, requirements and conditional features before operations (unknown entitlements are not guarantees). " +
+			"`host_stats` says how busy the host machine is right now (CPU, memory, free disk), shared by all its VMs: check it once before heavy work (large builds, parallel test runs, several VMs), not in a loop. If `busy`, run less at once or use another host; `unknown` means the VMs run on a provider's machines. " +
 			"`vm` defaults to the current VM.",
 		parameters: {
 			type: "object",
@@ -472,6 +478,10 @@ export async function infoAction(a, { host, current }) {
 		case "capabilities": {
 			const capabilities = await core.backendCapabilities();
 			return { text: JSON.stringify(capabilities, null, 2), structured: { capabilities } };
+		}
+		case "host_stats": {
+			const stats = JSON.parse(await hostStats(["--json"]));
+			return { text: JSON.stringify(stats), structured: { stats } };
 		}
 		case "hosts":
 			return hostsResult(host);

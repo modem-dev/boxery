@@ -21,6 +21,7 @@ import { reconcileVm, replayIntents } from "./recovery.mjs";
 import { runners } from "./runners.mjs";
 import { createRuntime } from "./runtime.mjs";
 import { backends, capabilities, checkOperation } from "./capabilities.mjs";
+import { stats } from "./stats.mjs";
 import { addKey, buildBase, init, profiles } from "./setup.mjs";
 import { fail, hint, jsonArray, log, print, readFd, table, validName } from "./util.mjs";
 import { HOST_COMMANDS, hostCommandHelp, hostHelp, hostResolve, hostUnknown, hostUsage } from "./help.mjs";
@@ -165,7 +166,7 @@ const lifecycle = (command) => (rt, args) => runLifecycle(rt, command, args);
 /** @type {Record<string, Command>} */
 const COMMANDS = {
 	init: (rt) => init(rt), "build-base": buildBase, "add-key": addKey, profiles,
-	ls, list: ls, shapes, snaps, images, ip, "known-hosts": knownHosts, backends, capabilities,
+	ls, list: ls, shapes, snaps, images, ip, "known-hosts": knownHosts, backends, capabilities, stats,
 	pool: (rt, [sub = "ls", ...args]) => (sub === "ls" ? poolLs(rt, args) : fail(POOL_USAGE())),
 	patch: patchAll, // patch NAME runs supervised (MUTATING); --all supervises one VM at a time
 	"proxy-log": proxyLog,
