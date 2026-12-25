@@ -112,6 +112,8 @@ priv fn shaped(s: str, max: u64, first: |u8| -> bool, rest: |u8| -> bool) -> boo
 	for i in 1..s.len { if !rest(s.byte(i)) { return false } }
 	true
 }
+/// Is byte B one of SET's (ASCII) characters?
+pub fn boxery.has_byte(set: str, b: u8) -> bool { for i in 0..set.len { if set.byte(i) == b { return true } }; false }
 /// ^[a-z][a-z0-9-]{0,30}$
 pub fn boxery.is_name(s: str) -> bool {
 	shaped(s, 30, { c => std.text.is_ascii_lower(c) }, { c => std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == 45 })

@@ -1,5 +1,3 @@
 namespace boxery.cli
-pub fn copy_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } { fail boxery.err("todo") }
-pub fn sync_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } { fail boxery.err("todo") }
 pub fn runners_once(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } { fail boxery.err("todo") }
 pub fn setup_openshell(args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } { fail boxery.err("todo") }

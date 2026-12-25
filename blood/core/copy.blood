@@ -1,0 +1,469 @@
+/// vm_copy and boxery cp: a file or directory between this machine and a VM, or between VMs, as one tar stream
+/// through this process. It lands in a staging directory next to the destination and is moved into place only once
+/// both ends succeeded; a failure or cancellation stops both ends and removes the staging (docs/copy.md).
+///
+/// Every worker leads its own process group. Here a leader is only reaped after its group has been signalled, so
+/// the group's id can't have been reused; on a VM the groups are recorded in the staging directory (the
+/// scripts below).
+namespace boxery.core
+
+/// What an operation answers: text for people and models, and data (null for none).
+pub struct Answer { text: str, is_error: bool = false, structured: std.json.Value = std.json.Value.Null }
+
+/// A location: a VM on a host, or this machine (vm "").
+pub struct Loc { c: Ctx, vm: str, path: str }
+
+/// Which this-machine paths a request may use: any (the CLI and a server on the person's own machine), none, or
+/// those inside ROOT that hold nothing of boxery's own or the user's keys.
+pub enum Local { Any, Refused, Root { root: str, deny: Vec<str> } }
+
+/// "HOST/NAME" and the path after it, for a location naming a registered host.
+priv fn host_vm(spec: str) -> Option<(str, str)> {
+	let head = boxery.before(spec, ":")
+	if head.len == spec.len || !head.contains("/") || head.starts_with("/") { return .None }
+	.Some((head, boxery.after(spec, ":")))
+}
+priv fn vm_part(spec: str) -> Option<(str, str)> {
+	let head = boxery.before(spec, ":")
+	if head.len < spec.len && boxery.is_name(head) { .Some((head, boxery.after(spec, ":"))) } else { .None }
+}
+/// A location with no HOST/VM:, VM: or local: prefix; it is on the current VM.
+pub fn is_bare_path(spec: str) -> bool { host_vm(spec) is .None && vm_part(spec) is .None }
+/// Parse HOST/NAME:/path, NAME:/path, local:/path or a plain path (on CURRENT, "" for none).
+pub fn parse_loc(c: Ctx, spec: str, current: str) -> Loc needs { boxery.Sys } fails { boxery.Fail } {
+	if host_vm(spec) is .Some(h) {
+		let p = std.text.split(h.0, "/")
+		if p.len() != 2 { fail boxery.err("invalid host/VM endpoint: $spec") }
+		let host = resolve_host(p[0])?
+		let other = c.clone()
+		if host.dir != c.host.dir { other = Ctx { host: host.clone(), config: load_config(host, "")?, client: c.client.clone(), interactive: c.interactive, watch_fd: c.watch_fd } }
+		return .{ c: other, vm: assert_name(p[1])?, path: vm_path(h.1) }
+	}
+	if vm_part(spec) is .Some(v) { return if v.0 == "local" { .{ c: c.clone(), vm: "", path: v.1.clone() } } else { .{ c: c.clone(), vm: v.0.clone(), path: vm_path(v.1) } } }
+	if current.len == 0 { fail boxery.err("\"$spec\" has no VM prefix and no current VM is set (use NAME:path or local:path)") }
+	.{ c: c.clone(), vm: current.clone(), path: vm_path(spec) }
+}
+
+// ---------------------------------------------------------------- confined local paths
+
+/// A policy confined to ROOT (a real directory path), and what it never copies.
+pub struct Confined { root: str, denied: Vec<str> }
+pub fn confine(root: str, deny: Vec<str>) -> Confined needs { boxery.Sys } { .{ root: root.clone(), denied: [d.dir.clone() for d in denied_dirs(deny)] } }
+/// REAL (a real path) is inside the root and neither inside nor containing a denied path. SHOWN is how errors name it.
+pub fn Confined.check(k: Confined, real: str, shown: str) fails { boxery.Fail } {
+	if !is_within(real, k.root) { fail boxery.err("local:$shown is outside the copy root ${k.root}") }
+	for d in k.denied { if is_within(real, d) || is_within(d, real) { fail boxery.err("local:$shown is or holds $d (boxery's own configuration or keys), which vm_copy never copies") } }
+}
+priv fn Confined.resolve(k: Confined, p: str) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	for part in std.text.split(p, "/") { if part == ".." { fail boxery.err("local:$p: \"..\" is not allowed in local: paths on this server") } }
+	let e = expand_home(p)
+	std.path.normalize(if e.starts_with("/") { e } else { "${k.root}/$e" })
+}
+/// The tar producer archives a symlink named on its command line as a link, so the directory it runs in must be
+/// real; the entry itself is checked by its target too.
+pub fn Confined.source(k: Confined, p: str) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let lexical = k.resolve(p)?
+	let real = std.sys.Fs.resolve(lexical) ?? fail boxery.err("local:$p: no such file or directory")
+	let dir = std.sys.Fs.resolve(std.path.parent(lexical) ?? "/") ?? fail boxery.err("local:$p: no such file or directory")
+	let named = std.path.normalize("$dir/${std.path.file_name(lexical) ?? ""}")
+	k.check(named, p)?
+	k.check(real, p)?
+	named
+}
+/// The destination may not exist yet; its existing part must resolve inside the root.
+pub fn Confined.destination(k: Confined, p: str, base: str) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let cur = k.resolve(p)?
+	let missing: str = ""
+	let real = loop {
+		if (try std.sys.Fs.resolve(cur)) is .Ok(r) { break std.path.normalize("$r$missing") }
+		if (try std.sys.Fs.stat(cur)) is .Ok(_) { fail boxery.err("$cur is a symlink to a missing path") } // a write would follow it
+		missing = "/${std.path.file_name(cur) ?? ""}$missing"
+		cur = std.path.parent(cur) ?? "/"
+		continue
+	}
+	k.check(real, p)?
+	if boxery.fs.is_dir(real) { k.check("$real/$base", p)? }
+	real
+}
+
+// ---------------------------------------------------------------- workers
+
+/// One end of a copy. VM "" is this machine; CONFINED ones are checked again where the copy lands.
+priv struct End { c: Ctx, vm: str, path: str, label: str, confined: Option<Confined> = Option<Confined>.None }
+
+/// A running command that leads its own process group. `out` is what it printed, when that is kept.
+priv struct Worker {
+	pid: i32, stdin: i32 = -1, stdout: i32 = -1, stderr: i32 = -1, label: str,
+	ended: Option<boxery.proc.Ended> = Option<boxery.proc.Ended>.None, ended_at: u64 = 0, out: Vec<u8> = Vec.new(), err: Vec<u8> = Vec.new(),
+}
+priv fn start_worker(argv: Vec<str>, label: str, input: bool, env: Map<str, str>) -> Worker needs { boxery.Sys } fails { boxery.Fail } {
+	let s = boxery.proc.start(.{ argv: argv.clone(), env: boxery.env_list(env), stdin: if input { boxery.proc.In.Text { text: "" } } else { boxery.proc.In.Null }, stderr: .Capture, detached: true }) ?? fail boxery.err("$label: cannot run ${argv[0]}")
+	for fd in [s.stdin, s.stdout, s.stderr] { if fd >= 0 { let _ = try std.os.fcntl_nonblocking(fd, true) } }
+	Worker { pid: s.pid, stdin: s.stdin, stdout: s.stdout, stderr: s.stderr, label: label.clone() }
+}
+/// ssh to E's VM running SCRIPT.
+priv fn ssh_worker(e: End, script: str, label: str, input: bool) -> Worker needs { boxery.Sys } fails { boxery.Fail } {
+	start_worker(["ssh", "-F", e.c.host.ssh_conf.clone(), "-o", "BatchMode=yes", "-o", "ControlMaster=no", "${e.vm}.boxery", "bash -c ${boxery.shell_quote(script)}"], label, input, boxery.env_vars())?
+}
+/// Has PID ended? It stays a zombie (and its group's id taken) until reap().
+priv fn has_ended(pid: i32) -> bool needs { boxery.Sys } {
+	let info = boxery.SigInfo { words: [0; 32] }
+	let options = 1 | 4 | (if std.os.linux() { 16777216 } else { 32 }) // WNOHANG | WEXITED | WNOWAIT
+	if boxery.CSys.waitid(1, pid, mut info, options) != 0 { return true }
+	info.words[0] != 0 // si_signo: SIGCHLD once there is something to report
+}
+/// Stop everything in W's group, and reap W.
+priv fn end_worker(mut w: Worker) needs { boxery.Sys } {
+	boxery.proc.close_raw(w.stdin)
+	w.stdin = -1
+	if w.ended is .None {
+		let _ = boxery.proc.kill_group(w.pid, 15)
+		let until = boxery.mono_ms() + 200
+		while !has_ended(w.pid) && boxery.mono_ms() < until { boxery.sleep_ms(2) }
+		if !has_ended(w.pid) { let _ = boxery.proc.kill_group(w.pid, 9) }
+	} else { return }
+	reap(mut w)
+}
+/// Collect W's status, once it has ended, and stop what it left running.
+priv fn reap(mut w: Worker) needs { boxery.Sys } {
+	let _ = boxery.proc.kill_group(w.pid, 15)
+	w.ended = boxery.proc.wait(w.pid, false)
+	w.ended_at = boxery.mono_ms()
+	// (While a member is left, the id stays the group's.)
+	let until = boxery.mono_ms() + 200
+	while boxery.proc.kill_group(w.pid, 0) { if boxery.mono_ms() >= until { let _ = boxery.proc.kill_group(w.pid, 9); break }; boxery.sleep_ms(2) }
+}
+priv fn close_worker(mut w: Worker) needs { boxery.Sys } {
+	boxery.proc.close_raw(w.stdin)
+	boxery.proc.close_raw(w.stdout)
+	boxery.proc.close_raw(w.stderr)
+	w.stdin = -1; w.stdout = -1; w.stderr = -1
+}
+/// The failure W ended with, or "".
+priv fn worker_failure(w: Worker) -> str {
+	let .Some(e) = w.ended else { return "" }
+	if e.code == 0 && e.signal == 0 { return "" }
+	let said = boxery.utf8(w.err).trim()
+	"${w.label}: ${if said.len > 0 { said } else if e.signal > 0 { "exit ${boxery.proc.signal_name(e.signal)}" } else { "exit ${e.code}" }}"
+}
+/// Read what FD has; false at its end.
+priv fn drain(fd: i32, mut into: Vec<u8>, mut chunk: buf<u8>) -> bool needs { boxery.Sys } {
+	let n: i64 = try { std.os.Libc.read(fd, mut chunk.view_of_mut())? } catch { std.os.Errno { code } => { if code == std.os.EAGAIN || code == 4 { return true }; 0 } }
+	if n <= 0 { return false }
+	into.push_bytes(chunk.view_of()[0..n.to_u64()])
+	true
+}
+
+/// How a run of workers stopped short.
+priv enum Stop { Done, Failed { why: str }, TimedOut, Cancelled }
+/// Run WS to their ends. With PUMP the first one's output is the second's input, counted in BYTES. Ends early when
+/// one fails, WATCH turns readable or TIMEOUT_MS passes; the caller stops what is left.
+priv fn drive(mut ws: Vec<Worker>, pump: bool, watch: i32, timeout_ms: u64, mut bytes: u64) -> Stop needs { boxery.Sys } {
+	let chunk = std.buf.filled<u8>(65536, 0u8)
+	let held: Vec<u8> = [] // read from the producer, not yet written to the consumer
+	let sent: u64 = 0
+	let deadline = if timeout_ms > 0 { boxery.mono_ms() + timeout_ms } else { 0 }
+	loop {
+		let set = boxery.PollSet { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 1024] }
+		let n: u64 = 1
+		set.items[0] = std.os.PollFd { fd: watch, events: std.os.POLLIN, revents: 0 }
+		for i in 0..ws.len() {
+			let wait_out = pump && i == 0 && sent < held.len() // the consumer first
+			set.items[n] = std.os.PollFd { fd: if wait_out { -1 } else { ws[i].stdout }, events: std.os.POLLIN, revents: 0 }
+			set.items[n + 1] = std.os.PollFd { fd: ws[i].stderr, events: std.os.POLLIN, revents: 0 }
+			set.items[n + 2] = std.os.PollFd { fd: if pump && i == 1 && sent < held.len() { ws[i].stdin } else { -1 }, events: std.os.POLLOUT, revents: 0 }
+			n = n + 3
+		}
+		let _ = boxery.CSys.poll_set(mut set, std.ffi.CNfds.from_u64(n), 20) ?? 0
+		if watch >= 0 && set.items[0].revents != 0 { return .Cancelled }
+		for i in 0..ws.len() {
+			let at = 1 + 3 * i
+			if ws[i].stdout >= 0 && set.items[at].revents != 0 {
+				if pump && i == 0 {
+					held.clear()
+					sent = 0
+					if !drain(ws[0].stdout, mut held, mut chunk) { boxery.proc.close_raw(ws[0].stdout); ws[0].stdout = -1 }
+					bytes = bytes + held.len()
+				} else {
+					let more = drain(ws[i].stdout, mut ws[i].out, mut chunk)
+					if !more || ws[i].out.len() > 65536 + 65536 { boxery.proc.close_raw(ws[i].stdout); ws[i].stdout = -1 }
+				}
+			}
+			if ws[i].stderr >= 0 && set.items[at + 1].revents != 0 {
+				if !drain(ws[i].stderr, mut ws[i].err, mut chunk) { boxery.proc.close_raw(ws[i].stderr); ws[i].stderr = -1 }
+				if ws[i].err.len() > 131072 { let tail: Vec<u8> = []; tail.push_bytes(ws[i].err.view_of()[ws[i].err.len() - 65536..ws[i].err.len()]); ws[i].err = move tail }
+			}
+			if set.items[at + 2].revents != 0 && ws[i].stdin >= 0 {
+				let wrote: i64 = try { std.os.Libc.write(ws[i].stdin, held.view_of()[sent..held.len()])? } catch { std.os.Errno { code } => if code == std.os.EAGAIN || code == 4 { 0 } else { -1 } }
+				// (A consumer that stopped reading has failed: its exit says why.)
+				if wrote < 0 { boxery.proc.close_raw(ws[i].stdin); ws[i].stdin = -1; sent = held.len() } else { sent = sent + wrote.to_u64() }
+			}
+		}
+		if pump && ws[0].stdout < 0 && sent >= held.len() && ws[1].stdin >= 0 { boxery.proc.close_raw(ws[1].stdin); ws[1].stdin = -1 }
+		let now = boxery.mono_ms()
+		let left = false
+		for i in 0..ws.len() {
+			if ws[i].ended is .None && has_ended(ws[i].pid) { reap(mut ws[i]) }
+			if ws[i].ended is .None { left = true; continue }
+			// (A daemon it left may hold its output: a second, then on.)
+			if (ws[i].stdout >= 0 || ws[i].stderr >= 0) && now - ws[i].ended_at < 1000 { left = true; continue }
+			let why = worker_failure(ws[i])
+			if why.len > 0 {
+				// A producer cut off by its consumer: the consumer is the one that failed.
+				if pump && i == 0 && ws[1].stdin < 0 && ws[1].ended is .None && now - ws[0].ended_at < 1000 { left = true; continue }
+				let other = if pump && i == 0 { worker_failure(ws[1]) } else { "" }
+				return .Failed { why: if other.len > 0 { other } else { why } }
+			}
+		}
+		if !left { return if pump && sent < held.len() { .Failed { why: "copy stream ended early" } } else { .Done } }
+		if deadline > 0 && now >= deadline { return .TimedOut }
+		continue
+	}
+}
+
+// ---------------------------------------------------------------- staging
+
+/// A staging directory: on END's VM, or here (none).
+priv struct Stage { control: str, end: Option<End> = Option<End>.None, unverified: bool = false }
+/// A failed bounded remote step. unverified: whether it completed there isn't known. ssh_failed: ssh's own exit.
+priv struct StepFail { msg: str, unverified: bool = false, ssh_failed: bool = false }
+
+/// Run SCRIPT in E's VM within TIMEOUT_MS; its output. Not interrupted by a cancellation: directory creation
+/// finishes before cleanup.
+priv fn metadata(e: End, script: str, label: str, timeout_ms: u64) -> str needs { boxery.Sys } fails { StepFail } {
+	let w = try { ssh_worker(e, script, label, false)? } catch { f => fail StepFail { msg: f.msg.clone() } }
+	let ws: Vec<Worker> = [move w]
+	let none: u64 = 0
+	let how = drive(mut ws, false, -1, timeout_ms, mut none)
+	end_worker(mut ws[0])
+	close_worker(mut ws[0])
+	let ended = ws[0].ended ?? boxery.proc.Ended { code: 1, signal: 0 }
+	match how {
+		.Failed { why } => fail StepFail { msg: why.clone(), unverified: ended.code == 255 || ended.signal > 0, ssh_failed: ended.code == 255 && ended.signal == 0 },
+		.TimedOut | .Cancelled => fail StepFail { msg: "$label: timed out; remote completion unverified", unverified: true },
+		.Done => (),
+	}
+	if ws[0].out.len() > 65536 { fail StepFail { msg: "$label: metadata output exceeded 64 KiB" } }
+	boxery.utf8(ws[0].out)
+}
+
+/// A worker in E's VM. It publishes its process group's identity in CONTROL before touching the archive, and what
+/// is left of the group as it exits: cleanup renames that directory first, so a late starter can't publish and must
+/// exit without work.
+priv fn remote_worker(e: End, control: str, command: str, label: str, input: bool) -> Worker needs { boxery.Sys } fails { boxery.Fail } {
+	let q = boxery.shell_quote("$$2 == g { $$1=$$1; print }")
+	let snapshot = "LC_ALL=C TZ=UTC ps -eo pid=,pgid=,stat=,lstart= | awk -v g=\"$$$$\" $q"
+	let inner = "set -e -o pipefail; c=${boxery.shell_quote(control)}; publish() { $snapshot >\"$$1/pgid.$$$$.tmp\" && mv \"$$1/pgid.$$$$.tmp\" \"$$1/pgid.$$$$\"; }; publish \"$$c\"; trap 'rc=$$?; publish \"$$c\" 2>/dev/null || publish \"$$c.cleanup\" 2>/dev/null || true; exit \"$$rc\"' EXIT; $command"
+	ssh_worker(e, "setsid -w bash -c ${boxery.shell_quote(inner)}", label, input)?
+}
+/// Stop what a stage's workers left running in the VM, then remove the stage. (Each group is only signalled while a
+/// member recorded for it is still there: an id may have been reused. Cleanup's own observations are kept apart from
+/// the workers' exit records, which can change while it runs.)
+priv fn clean_remote(e: End, control: str) needs { boxery.Sys } fails { StepFail } {
+	let c = boxery.shell_quote(control)
+	let tomb = boxery.shell_quote("$control.cleanup")
+	let live = boxery.shell_quote("$$2 == g && $$3 !~ /^[ZX]/ { found=1 } END { exit !found }")
+	let mine = boxery.shell_quote("$$2 == g { $$1=$$1; print }")
+	let matches = boxery.shell_quote("function born(s,i) { for(i=4;i<=NF;i++) s=s (i>4?\" \":\"\") $$i; return s }\n\t\tFILENAME != ARGV[ARGC-1] { if($$2==g && $$3 !~ /^[ZX]/) known[$$1 SUBSEP born()]=1; next }\n\t\t$$2==g && $$3 !~ /^[ZX]/ && (($$1 SUBSEP born()) in known) { found=1 }\n\t\tEND { exit !found }")
+	let script = "set -e; c=$c; t=$tomb; failed=0; if [ -d \"$$c\" ]; then mv \"$$c\" \"$$t\"; fi; if [ -d \"$$t\" ]; then owns() { LC_ALL=C TZ=UTC ps -eo pid=,pgid=,stat=,lstart= >\"$$t/current\" || exit 1; local rc=0; awk -v g=\"$$g\" $matches \"$$record\" \"$$t/witness.$$g\" \"$$t/current\" || rc=$$?; [ \"$$rc\" -le 1 ] || exit \"$$rc\"; return \"$$rc\"; }; remember() { awk -v g=\"$$g\" $mine \"$$t/current\" >\"$$t/witness.$$g\"; }; for record in \"$$t\"/pgid.*; do case \"$$record\" in *.tmp) continue ;; esac; [ -f \"$$record\" ] || continue; g=$${record##*.}; case \"$$g\" in ''|*[!0-9]*) continue ;; esac; [ \"$$g\" -gt 1 ] || continue; : >\"$$t/witness.$$g\"; if owns; then remember; kill -TERM -- -\"$$g\" 2>/dev/null || true; sleep 0.2; if owns; then remember; kill -KILL -- -\"$$g\" 2>/dev/null || true; fi; for attempt in 1 2 3 4 5 6 7 8 9 10; do if owns; then sleep 0.05; else break; fi; done; fi; if awk -v g=\"$$g\" $live \"$$t/current\"; then echo \"cannot stop or verify copy group $$g\" >&2; failed=1; fi; done; if ! rm -rf \"$$t\"; then find -P \"$$t\" -type d -exec chmod u+rwx '{}' ';'; rm -rf \"$$t\"; fi; [ \"$$failed\" -eq 0 ]; fi"
+	let _ = metadata(e, script, "cleanup ${e.label}", 15000)?
+}
+/// Make every directory below DIR writable: tar restores modes. Files and links are left alone.
+priv fn writable_dirs(dir: str) needs { boxery.Sys } {
+	if !((try std.sys.Fs.stat(dir)) is .Ok(s) && s.kind is .Dir) { return }
+	let _ = try boxery.fs.chmod(dir, 448)
+	for n in boxery.fs.names(dir) { writable_dirs("$dir/$n") }
+}
+priv fn clean_local(control: str) needs { boxery.Sys } fails { boxery.Fail } {
+	if (try boxery.fs.remove(control)) is .Ok(_) { return }
+	writable_dirs(control)
+	boxery.fs.remove(control)?
+}
+
+// tar may finish after its two EOF blocks, before the producer's final record padding: drain that padding on
+// success, so a valid transfer can't fail with EPIPE.
+priv fn extract_script(data: str) -> str { "if (cd ${boxery.shell_quote(data)} && tar -xf -); then cat >/dev/null; else exit $$?; fi" }
+priv fn commit_script(destination: str, data: str, base: str) -> str {
+	let b = boxery.shell_quote(base)
+	"set -e; d=${boxery.shell_quote(destination)}; t=${boxery.shell_quote(data)}; if [ -d \"$$d\" ]; then cp -a \"$$t\"/$b \"$$d\"/; else mkdir -p \"$$(dirname \"$$d\")\"; mv \"$$t\"/$b \"$$d\"; fi"
+}
+
+/// Count the links to each hard-linked file below P: (dev, inode) → seen so far and the file's own count.
+priv fn count_links(p: str, mut keys: Vec<(u64, u64, u64, u64)>) needs { boxery.Sys } fails { boxery.Fail } {
+	let s = std.sys.Fs.stat(p) ?? fail boxery.err("cannot read $p")
+	if s.kind is .Dir { for n in boxery.fs.names(p) { count_links("$p/$n", mut keys)? }; return }
+	if s.nlink < 2 { return }
+	for i in 0..keys.len() { if keys[i].0 == s.dev && keys[i].1 == s.inode { keys[i] = (s.dev, s.inode, s.nlink, keys[i].3 + 1); return } }
+	keys.push((s.dev, s.inode, s.nlink, 1))
+}
+/// Commit a confined local copy. tar has extracted into our own staging directory, which refuses absolute and ".."
+/// entries and symlink traversal within the archive. What remains is the existing destination tree: `cp -a` into an
+/// existing directory would follow a symlink planted there by an earlier copy. So never merge: rename the staged
+/// entry into place (it replaces a final symlink rather than following it), only onto nothing or onto a
+/// non-directory, after re-checking the real path of its parent.
+priv fn commit_confined(k: Confined, destination: str, data: str, base: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let staged = "$data/$base"
+	let links: Vec<(u64, u64, u64, u64)> = []
+	count_links(staged, mut links)?
+	for l in links { if l.3 < l.2 { fail boxery.err("the archive hard-links a file outside the copy") } }
+	let target = destination.clone()
+	if real_dir(target) { target = "$target/$base" }
+	if ((try std.sys.Fs.stat(target)) is .Ok(_)) && (real_dir(target) || real_dir(staged)) { fail boxery.err("local:$target already exists; a confined local copy doesn't merge into or replace a directory: copy to a new path") }
+	let landing = "${boxery.fs.real(std.path.parent(target) ?? "/")}/${std.path.file_name(target) ?? ""}"
+	k.check(landing, landing)?
+	boxery.fs.rename(staged, target)?
+}
+/// Is P itself a directory (not a link to one)?
+priv fn real_dir(p: str) -> bool needs { boxery.Sys } { (try std.sys.Fs.stat(p)) is .Ok(s) && s.kind is .Dir }
+
+// ---------------------------------------------------------------- the transfer
+
+priv fn cancelled(fd: i32) -> bool needs { boxery.Sys } {
+	if fd < 0 { return false }
+	let w = std.os.poll_batch(fd, std.os.POLLIN)
+	(std.os.Libc.poll(mut w, std.ffi.CNfds.from_u64(1), 0) ?? 0) > 0
+}
+/// Make a remote stage. Its failure says why the VM can't be reached, if that is it; PENDING are the stages it may
+/// have made.
+priv fn prepare(e: End, script: str, mut stages: Vec<Stage>, pending: Vec<str>) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let r = try metadata(e, script, "prepare ${e.label}", 30000)
+	match r {
+		.Ok(t) => t,
+		.Err(f) => {
+			let msg = f.msg.clone()
+			if f.ssh_failed && !cancelled(e.c.watch_fd) && (try vm_problem(e.c, e.vm)) is .Ok(.Some(p)) {
+				if p.missing {
+					// The host has no such VM: any staging went with it, so there is nothing to clean or report.
+					stages = [s.clone() for s in stages if !pending.contains(s.control)]
+					fail boxery.err(p.message)
+				}
+				msg = if p.known { "${p.message} ($msg)" } else { "$msg (${p.message})" }
+			}
+			// A lost ssh status can't prove that a remote mkdir stopped, and an absent directory during cleanup doesn't
+			// rule out a late one.
+			if f.unverified { for i in 0..stages.len() { if pending.contains(stages[i].control) { stages[i].unverified = true } } }
+			fail boxery.err(msg)
+		},
+	}
+}
+priv fn failed(how: Stop) fails { boxery.Fail } {
+	match how { .Done => (), .Failed { why } => { fail boxery.err(why) }, .TimedOut => { fail boxery.err("copy timed out") }, .Cancelled => { fail boxery.err_code("copy aborted", 130) } }
+}
+/// Copy FROM to TO. → the tar stream's size.
+priv fn stream_copy(from: End, to: End, watch: i32) -> u64 needs { boxery.Sys } fails { boxery.Fail } {
+	if cancelled(watch) { fail boxery.err_code("copy aborted", 130) }
+	let base = std.path.file_name(from.path) ?? ""
+	if base.len == 0 { fail boxery.err("cannot copy the filesystem root") }
+	let stages: Vec<Stage> = []
+	let ws: Vec<Worker> = []
+	let commit: Vec<Worker> = []
+	let bytes: u64 = 0
+	let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.sys.SIG_IGN)
+	let r = try transfer(from, to, base, watch, mut stages, mut ws, mut commit, mut bytes)
+	for i in 0..ws.len() { end_worker(mut ws[i]) }
+	for i in 0..commit.len() { end_worker(mut commit[i]) }
+	let left: Vec<str> = []
+	for i in 0..stages.len() {
+		let s = stages[stages.len() - 1 - i].clone()
+		if s.end is .Some(e) { if (try clean_remote(e, s.control)) is .Err(f) { left.push(f.msg) } } else if (try clean_local(s.control)) is .Err(f) { left.push(f.msg) }
+		if s.unverified && s.end is .Some(e) { left.push("prepare ${e.label}: completion unverified; late staging may remain") }
+	}
+	let msg = if r is .Err(f) { f.msg.clone() } else { "" }
+	let code: i32 = if r is .Err(f) { f.code } else { 1 }
+	if cancelled(watch) { msg = "copy aborted"; code = 130 }
+	if msg.len > 0 {
+		for w in ws { let said = boxery.utf8(w.err).trim(); if said.len > 0 && !msg.contains(said) { msg = "$msg\n$said" } }
+	}
+	for i in 0..ws.len() { close_worker(mut ws[i]) }
+	for i in 0..commit.len() { close_worker(mut commit[i]) }
+	if left.len() > 0 {
+		if msg.len == 0 { msg = "copy cleanup failed" }
+		let seen: Vec<str> = []
+		for l in left { if !seen.contains(l) { seen.push(l.clone()) } }
+		msg = "$msg\nCleanup incomplete: ${std.text.join(seen, "; ")}"
+	}
+	if msg.len > 0 { fail boxery.err_code(msg, code) }
+	bytes
+}
+priv fn transfer(from: End, to: End, base: str, watch: i32, mut stages: Vec<Stage>, mut ws: Vec<Worker>, mut commit: Vec<Worker>, mut bytes: u64) needs { boxery.Sys } fails { boxery.Fail } {
+	let id = boxery.random_hex(12)?
+	let source_control: str = ""
+	if from.vm.len > 0 {
+		source_control = "/tmp/.boxery-copy-$id-source"
+		stages.push(.{ control: source_control.clone(), end: .Some(from.clone()) })
+		let _ = prepare(from, "mkdir -m 700 ${boxery.shell_quote(source_control)}", mut stages, [source_control.clone()])?
+		if cancelled(watch) { failed(.Cancelled)? }
+	}
+	let control: str = ""
+	if to.vm.len > 0 {
+		let name = ".boxery-copy-$id-destination"
+		let parent = std.path.parent(to.path) ?? "/"
+		let inside = std.path.normalize("${to.path}/$name")
+		let beside = std.path.normalize("$parent/$name")
+		// Both possible places are ours until the reply arrives: a lost one must not lose what needs cleanup.
+		let pending: Vec<str> = if inside == beside { [inside.clone()] } else { [inside.clone(), beside.clone()] }
+		for p in pending { stages.push(.{ control: p.clone(), end: .Some(to.clone()) }) }
+		let location = prepare(to, "set -e; d=${boxery.shell_quote(to.path)}; if [ -d \"$$d\" ]; then c=${boxery.shell_quote(inside)}; location=inside; else mkdir -p ${boxery.shell_quote(parent)}; c=${boxery.shell_quote(beside)}; location=parent; fi; mkdir -m 700 \"$$c\"; mkdir \"$$c/data\"; printf '%s' \"$$location\"", mut stages, pending)?
+		if location != "inside" && location != "parent" { fail boxery.err("prepare ${to.label}: unexpected staging response") }
+		control = if location == "inside" { inside } else { beside }
+		stages = [s.clone() for s in stages if s.control == control || !pending.contains(s.control)]
+	} else {
+		let parent = if boxery.fs.is_dir(to.path) { to.path.clone() } else { std.path.parent(to.path) ?? "/" }
+		boxery.fs.mkdirs(parent, 511)?
+		control = std.path.normalize("$parent/.boxery-copy-${boxery.random_hex(6)?}")
+		boxery.fs.mkdirs(control, 448)?
+		stages.push(.{ control: control.clone() })
+		// Confined: the path was checked before; make sure we did not stage through a link swapped in since.
+		if to.confined is .Some(k) { let real = boxery.fs.real(control); k.check(real, real)? }
+		boxery.fs.mkdirs("$control/data", 511)?
+	}
+	if cancelled(watch) { failed(.Cancelled)? }
+	let data = "$control/data"
+	// A staging directory may be inside the source (copying a directory into itself): never archive our own growing
+	// extraction tree, even through two aliases of the same VM host.
+	let excludes = std.text.join([boxery.shell_quote("--exclude=${std.path.file_name(s.control) ?? ""}") for s in stages], " ")
+	// NUL-delimited -T input is literal on GNU and BSD tar. (GNU tar otherwise unquotes backslashes, even in argv
+	// names and -C's; its --no-unquote would break macOS.)
+	let read = "export COPYFILE_DISABLE=1; cd ${boxery.shell_quote(std.path.parent(from.path) ?? "/")} && printf '%s\\000' ${boxery.shell_quote(base)} | tar '-cf' '-' $excludes '--null' '-T' '-'"
+	ws.push(if from.vm.len > 0 { remote_worker(from, source_control, read, "read ${from.label}", false)? } else { start_worker(["sh", "-c", read], "read ${from.path}", false, boxery.env_vars())? })
+	ws.push(if to.vm.len > 0 { remote_worker(to, control, extract_script(data), "extract ${to.label}", true)? } else { start_worker(["sh", "-c", extract_script(data)], "extract ${to.path}", true, boxery.env_vars())? })
+	failed(drive(mut ws, true, watch, 0, mut bytes))?
+	if cancelled(watch) { failed(.Cancelled)? }
+	// The end of the stream alone is not success: a producer can emit a valid tar and still exit nonzero. Both have
+	// succeeded here.
+	if to.confined is .Some(k) { commit_confined(k, to.path, data, base)? }
+	else {
+		let script = commit_script(to.path, data, base)
+		commit.push(if to.vm.len > 0 { remote_worker(to, control, script, "commit ${to.label}", false)? } else { start_worker(["sh", "-c", script], "commit ${to.path}", false, boxery.env_vars())? })
+		let none: u64 = 0
+		failed(drive(mut commit, false, watch, 0, mut none))?
+	}
+	if cancelled(watch) { failed(.Cancelled)? }
+}
+
+priv const LOCAL_COPY_DISABLED: str = "vm_copy local: endpoints are disabled on this server: it runs on the boxery control plane, and local: would be that machine's files (where boxery keeps its credentials), not yours. Copy between VMs (NAME:/path), or ask the user to start the server with --copy-root DIR to allow local: paths inside DIR."
+
+/// vm_copy. LOCAL limits this-machine endpoints; CURRENT is the VM a bare path is on ("" for none).
+pub fn copy_tool(c: Ctx, from: str, to: str, current: str, local: Local) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let src = parse_loc(c, from, current)?
+	let dst = parse_loc(c, to, current)?
+	if local is .Refused && (src.vm.len == 0 || dst.vm.len == 0) { fail boxery.err(LOCAL_COPY_DISABLED) }
+	let k: Option<Confined> = if local is .Root { root, deny } { .Some(confine(root, deny)) } else { .None }
+	// Both endpoints are resolved before any staging directory is made or work started.
+	let a = remote_end(src)?
+	if src.vm.len == 0 { a.path = if k is .Some(x) { x.source(src.path)? } else { boxery.fs.absolute(expand_home(src.path)) } }
+	let b = remote_end(dst)?
+	if dst.vm.len == 0 {
+		// (A confined one is checked again where the copy is staged and committed: the tree may change meanwhile.)
+		b.path = if k is .Some(x) { x.destination(dst.path, std.path.file_name(a.path) ?? "")? } else { boxery.fs.absolute(expand_home(dst.path)) }
+		b.confined = k.clone()
+	}
+	let bytes = stream_copy(a, b, c.watch_fd)?
+	Answer { text: "copied ${a.label}:${a.path} → ${b.label}:${b.path} ($bytes bytes tar)" }
+}
+priv fn remote_end(l: Loc) -> End needs { boxery.Sys } fails { boxery.Fail } {
+	if l.vm.len == 0 { return End { c: l.c.clone(), vm: "", path: l.path.clone(), label: "local" } }
+	assert_name(l.vm)?
+	need_set_up(l.c)?
+	End { c: l.c.clone(), vm: l.vm.clone(), path: l.path.clone(), label: "${l.c.host.name}/${l.vm}" }
+}

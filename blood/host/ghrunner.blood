@@ -17,7 +17,7 @@ pub struct RunnerConfig { repo: str, org: str, vms: Vec<str>, count: i64, labels
 
 priv fn chars_ok(s: str, max: u64, extra: str) -> bool {
 	if s.len == 0 || s.len > max { return false }
-	for i in 0..s.len { let c = s.byte(i); if !std.text.is_ascii_alnum(c) && !extra.contains(s[i..i + 1]) { return false } }
+	for i in 0..s.len { let c = s.byte(i); if !std.text.is_ascii_alnum(c) && !boxery.has_byte(extra, s.byte(i)) { return false } }
 	true
 }
 pub fn is_local_name(n: str) -> bool { n == LOCAL_PREFIX || n.starts_with("$LOCAL_PREFIX-") }
@@ -150,7 +150,9 @@ priv fn request(rt: Rt, c: RunnerConfig, method: str, sub: str, body: str) -> st
 	if status >= 200 && status < 300 { return value }
 	let message: str = ""
 	let raw = boxery.js.str_of(value, "message")
-	for i in 0..raw.len { message.push(if raw.byte(i) < 32 || raw.byte(i) == 127 { " " } else { raw[i..i + 1] }) }
+	let clean: Vec<u8> = []
+	for i in 0..raw.len { clean.push(if raw.byte(i) < 32 || raw.byte(i) == 127 { 32 } else { raw.byte(i) }) }
+	message = boxery.utf8(clean)
 	if message.len > 200 { message = boxery.utf8_cut(message, 200) }
 	fail GitHubError { msg: "$what: $status${if message.len > 0 { " $message" } else { "" }}", status, retry_after: retry_after(head, boxery.now_s()) }
 }

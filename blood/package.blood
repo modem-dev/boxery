@@ -7,5 +7,5 @@ Package {
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
-    ffi: Ffi { symbols: ["fchmod", "posix_spawn_file_actions_addclose", "isatty", "getuid", "getpid", "setpriority", "poll"] }
+    ffi: Ffi { symbols: ["fchmod", "posix_spawn_file_actions_addclose", "isatty", "getuid", "getpid", "setpriority", "poll", "waitid"] }
 }

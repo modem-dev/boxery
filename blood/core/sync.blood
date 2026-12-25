@@ -1,0 +1,321 @@
+/// vm_sync and boxery sync: push the caller's local git checkout into a VM, so the VM's tree matches it exactly
+/// (docs/sync.md). Commits travel by `git push` over the VM's ssh connection, straight into git receive-pack in the
+/// VM; neither side ever contacts a git remote. The VM side is core/sync-guest.sh, sent with every call. The local
+/// repository is only read: the snapshot of its working changes is built in a scratch index and object directory.
+namespace boxery.core
+
+pub const SYNC_DISABLED: str = "vm_sync is disabled on this server: it runs on the boxery control plane, so a local checkout would be that machine's files, not yours. Ask the user to start the server with --copy-root DIR to allow syncing checkouts inside DIR, or sync from a stdio MCP server or pi on your own machine."
+
+/// Is a repository path a credential file vm_sync never puts on a VM's disk (and so into its snapshots)? The agent
+/// asks with vm_grant instead. Case-insensitive; templates (.env.example) hold no values and are allowed.
+pub fn denied_sync_path(p: str) -> bool {
+	let low = std.text.ascii_lower_str(p)
+	let name = std.path.file_name(low) ?? low.clone()
+	if name.ends_with(".pub") { return false }
+	if name.starts_with(".env") {
+		let tail = name[4..name.len].clone()
+		if tail.len == 0 || tail == "rc" { return true }
+		let sep = tail.starts_with(".") || tail.starts_with("_") || tail.starts_with("-")
+		if sep { return match tail[1..tail.len].clone() { "example" | "sample" | "template" | "dist" | "defaults" => false, _ => true } }
+	}
+	match name {
+		".npmrc" | ".yarnrc.yml" | ".pypirc" | ".netrc" | "_netrc" | ".git-credentials" | ".pgpass" | ".my.cnf" | ".dockercfg" | ".s3cfg" | ".boto" | ".terraformrc"
+			| "auth.json" | "credentials" | "credentials.json" | "application_default_credentials.json" => return true,
+		_ => (),
+	}
+	for e in [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"] { if name.ends_with(e) { return true } }
+	if name.starts_with("id_") && name.len > 3 {
+		let plain = true
+		for i in 3..name.len { let b = name.byte(i); if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != 95 && b != 45 { plain = false } }
+		if plain { return true }
+	}
+	for e in [".docker/config.json", ".kube/config", "gh/hosts.yml", ".aws/config"] { if low == e || low.ends_with("/$e") { return true } }
+	false
+}
+
+/// No GIT_* variable of the caller's reaches git: they relocate the repository, inject config (so url rewrites), or
+/// change which transports are allowed. No lazy fetches from a partial clone's promisor remote either.
+priv fn git_env() -> Map<str, str> needs { boxery.Sys } {
+	let out: Map<str, str> = Map.new()
+	boxery.env_vars().for_each { k, v => if !k.starts_with("GIT_") { out.insert(k.clone(), v.clone()) } }
+	for (k, v) in [("LC_ALL", "C"), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_NO_LAZY_FETCH", "1")] { out.insert(k.clone(), v.clone()) }
+	out
+}
+/// The push and its scratch repository read no user or system config: a url.insteadOf would send the snapshot
+/// somewhere else. (The snapshot itself keeps the user's config: core.excludesFile decides what's untracked.)
+priv fn isolated_env() -> Map<str, str> needs { boxery.Sys } {
+	let e = git_env()
+	e.insert("GIT_CONFIG_GLOBAL", "/dev/null")
+	e.insert("GIT_CONFIG_NOSYSTEM", "1")
+	e
+}
+/// git must not run anything a checkout's config names (fsmonitor, hooks) or write a split index into its .git.
+priv fn safe_git() -> Vec<str> { ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false", "-c", "protocol.allow=never"] }
+
+/// Run git ARGS in CWD → stdout.
+priv fn git_in(cwd: str, args: Vec<str>, env: Map<str, str>, input: str) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let argv = safe_git()
+	argv.append_cloned(args)
+	let d = boxery.proc.run(.{ argv, env: boxery.env_list(env), cwd: cwd.clone(), stdin: if input.len > 0 { boxery.proc.In.Text { text: input.clone() } } else { boxery.proc.In.Null }, stderr: .Capture, max_output: 268435456 }) ?? fail boxery.err("git is not installed on this machine")
+	if d.code == 0 && d.signal == 0 { return boxery.utf8(d.stdout) }
+	let what = args[0].clone()
+	for a in args { if !a.starts_with("-") && !a.contains("=") { what = a.clone(); break } }
+	if what.starts_with("/") && args.len() > 2 { what = args[2].clone() } // (--git-dir DIR COMMAND)
+	let said = boxery.utf8(d.stderr).trim()
+	fail boxery.err("git $what: ${if said.len > 0 { said } else { "exit ${d.code}" }}")
+}
+priv fn try_git(cwd: str, args: Vec<str>, env: Map<str, str>) -> Option<str> needs { boxery.Sys } {
+	if (try git_in(cwd, args, env, "")) is .Ok(t) { .Some(t.trim()) } else { .None }
+}
+
+/// What the VM reported: sync-guest.sh's key=value lines.
+priv struct Probe { values: Map<str, str> = Map.new(), changed: Vec<str> = Vec.new(), entry: Vec<str> = Vec.new(), tip: Vec<str> = Vec.new() }
+priv fn Probe.at(p: Probe, k: str) -> str { p.values.lookup_str(k) ?? "" }
+/// Run sync-guest.sh in VM with VARS. Exit 3 is a refusal: nothing changed. Not cancelled: a probe is short, and
+/// apply must finish or roll back once started; detached, so a terminal's Ctrl-C can't cut ssh off either.
+priv fn guest(c: Ctx, vm: str, vars: Vec<(str, str)>) -> Probe needs { boxery.Sys } fails { boxery.Fail } {
+	let script: str = ""
+	for (k, v) in vars { script.push("$k=${boxery.shell_quote(v)}\n") }
+	script.push(boxery.fs.read("${root()}/core/sync-guest.sh")?)
+	let d = ssh_run(c, vm, script, .{ detached: true, keep: true })?
+	let said = boxery.utf8(d.stderr).trim()
+	if d.code == 3 { fail boxery.err("vm_sync refused: $said; nothing in the VM was changed") }
+	if d.code != 0 {
+		if said.contains("git: not found") || said.contains("git: command not found") { fail boxery.err("git is not installed in VM \"$vm\"") }
+		fail boxery.err("vm_sync failed in VM \"$vm\": ${if said.len > 0 { said } else { "exit ${d.code}" }}")
+	}
+	let p = Probe {}
+	for line in std.text.split(boxery.utf8(d.stdout), "\n") {
+		let k = boxery.before(line, "=")
+		if k.len == 0 || k.len == line.len { continue }
+		let v = line[k.len + 1..line.len].clone()
+		match k { "changed" => p.changed.push(v), "entry" => p.entry.push(v), "tip" => p.tip.push(v), _ => { p.values.insert(k, v) } }
+	}
+	p
+}
+
+/// Confined (--copy-root): the repository's root, git directory, common directory, object store and its alternates
+/// must all be inside the root and clear of denied directories, and its config must name no filter driver (git add
+/// would run it). Checked before git reads the working tree.
+priv fn check_confined_repo(from: str, k: Confined, env: Map<str, str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let .Some(out) = try_git(from, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir", "--git-path", "objects"], env) else { return }
+	let dirs = boxery.lines(out)
+	if dirs.len() == 0 { return }
+	let objects = dirs[dirs.len() - 1].clone()
+	for raw in boxery.lines(boxery.fs.read("$objects/info/alternates") ?? "") {
+		let a = raw.trim()
+		if a.len > 0 && !a.starts_with("#") { dirs.push(std.path.normalize(if a.starts_with("/") { a } else { "$objects/$a" })) }
+	}
+	for d in dirs { if (try std.sys.Fs.resolve(d)) is .Ok(real) { k.check(real, "$from (its repository uses $d)")? } }
+	let filters = boxery.or_empty(try_git(from, ["config", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$$"], env))
+	if filters.len > 0 { fail boxery.err("vm_sync refused: the repository at $from configures a git filter driver (${boxery.before(filters, "\n")}), which this server won't run") }
+}
+
+/// The local checkout: its root and HEAD, and a snapshot commit of HEAD plus every working change (staged, unstaged,
+/// untracked but not ignored), built without changing the repository.
+priv struct Snapshot { root: str, head: str, format: str, objects: str, scratch_objects: str, tree: str, snap: str, modified: i64 = 0, untracked: i64 = 0, deleted: i64 = 0, files: Vec<str> }
+priv fn nul_words(s: str) -> Vec<str> { [w.clone() for w in std.text.split(s, "\u{0}") if w.len > 0] }
+priv fn snapshot(from: str, scratch: str, k: Option<Confined>) -> Snapshot needs { boxery.Sys } fails { boxery.Fail } {
+	let env0 = git_env()
+	if k is .Some(x) {
+		env0.insert("GIT_CEILING_DIRECTORIES", std.path.parent(x.root) ?? "/") // don't discover a repository above the root
+		check_confined_repo(from, x, env0)?
+	}
+	let not_git = "$from is not a git checkout (no repository found there or above it). vm_sync pushes a git checkout; use vm_copy for other files."
+	if !boxery.fs.is_dir(from) { fail boxery.err(not_git) }
+	let top = boxery.or_empty(try_git(from, ["rev-parse", "--show-toplevel"], env0))
+	if top.len == 0 {
+		if boxery.or_empty(try_git(from, ["rev-parse", "--is-bare-repository"], env0)) == "true" { fail boxery.err("$from is a bare git repository; vm_sync pushes a checkout with a working tree") }
+		fail boxery.err(not_git)
+	}
+	let root = boxery.fs.real(top)
+	if k is .Some(x) { x.check(root, root)? }
+	let head = boxery.or_empty(try_git(root, ["rev-parse", "-q", "--verify", "HEAD^{commit}"], env0))
+	if head.len == 0 { fail boxery.err("$root has no commits yet; commit once before syncing (vm_sync needs a HEAD to check out)") }
+	if boxery.or_empty(try_git(root, ["rev-parse", "--is-shallow-repository"], env0)) == "true" { fail boxery.err("$root is a shallow clone; vm_sync sends history the VM lacks and can't from a shallow one. Run git fetch --unshallow first") }
+	if boxery.or_empty(try_git(root, ["config", "--get-regexp", "^(extensions\\.partialclone|remote\\..*\\.promisor)$$"], env0)).len > 0 {
+		fail boxery.err("$root is a partial clone (objects are missing until fetched from its remote); vm_sync never contacts a remote and can't send objects it doesn't have")
+	}
+	let format = git_in(root, ["rev-parse", "--show-object-format"], env0, "")?.trim()
+	let objects = git_in(root, ["rev-parse", "--path-format=absolute", "--git-path", "objects"], env0, "")?.trim()
+	let index = git_in(root, ["rev-parse", "--path-format=absolute", "--git-path", "index"], env0, "")?.trim()
+	let scratch_objects = "$scratch/objects"
+	boxery.fs.mkdirs(scratch_objects, 511)?
+	let env = env0.clone()
+	env.insert("GIT_INDEX_FILE", "$scratch/index")
+	env.insert("GIT_OBJECT_DIRECTORY", scratch_objects.clone())
+	env.insert("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects.clone())
+	// Keep the index's mtime (-p): git re-checks entries modified in the same second as the index was written by
+	// comparing with it. A newer copy would make such an edit look clean.
+	if boxery.fs.exists(index) {
+		let d = boxery.proc.run(.{ argv: ["cp", "-p", index.clone(), "$scratch/index"], env: boxery.env_list(env0), stderr: .Capture }) ?? fail boxery.err("cannot run cp")
+		if d.code != 0 { fail boxery.err("cannot copy the index: ${boxery.utf8(d.stderr).trim()}") }
+	} else { let _ = git_in(root, ["read-tree", "HEAD"], env, "")? }
+	let _ = git_in(root, ["add", "-A"], env, "")?
+	let tree = git_in(root, ["write-tree"], env, "")?.trim()
+	let head_tree = git_in(root, ["rev-parse", "HEAD^{tree}"], env0, "")?.trim()
+	let s = Snapshot { root: root.clone(), head: head.clone(), format, objects, scratch_objects, tree: tree.clone(), snap: head.clone(), files: nul_words(git_in(root, ["ls-tree", "-r", "-z", "--name-only", tree.clone()], env, "")?) }
+	if tree == head_tree { return s }
+	// Deterministic (fixed identity and date), so the same working changes give the same commit every time.
+	let id = env.clone()
+	for who in ["AUTHOR", "COMMITTER"] { id.insert("GIT_${who}_NAME", "boxery sync"); id.insert("GIT_${who}_EMAIL", "sync@boxery.invalid"); id.insert("GIT_${who}_DATE", "@0 +0000") }
+	s.snap = git_in(root, ["commit-tree", tree.clone(), "-p", head.clone(), "-m", "boxery sync: working changes"], id, "")?.trim()
+	let tracked: Map<str, bool> = Map.new()
+	for f in nul_words(git_in(root, ["ls-files", "-z"], env0, "")?) { tracked.insert(f.clone(), true) }
+	let fields = nul_words(git_in(root, ["diff-tree", "-r", "-z", "-M", "--name-status", head_tree, tree], env, "")?)
+	let i: u64 = 0
+	while i + 1 < fields.len() {
+		let status = fields[i].clone()
+		if status == "D" { s.deleted = s.deleted + 1 }
+		else if status == "A" && !tracked.contains_str(fields[i + 1]) { s.untracked = s.untracked + 1 }
+		else { s.modified = s.modified + 1 }
+		i = i + (if status.starts_with("R") || status.starts_with("C") { 3 } else { 2 })
+	}
+	s
+}
+
+priv fn first_five(v: Vec<str>) -> str { std.text.join([v[i].clone() for i in 0..(if v.len() > 5 { 5 } else { v.len() })], ", ") }
+/// Refuse credentials: a deny-listed file name anywhere in the tree, or anything in boxery's own state or the user's
+/// key directories, even where the checkout contains one of those.
+priv fn refuse_credentials(root: str, files: Vec<str>, deny: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let named = [f.clone() for f in files if denied_sync_path(f)]
+	if named.len() > 0 {
+		fail boxery.err("vm_sync refused: ${first_five(named)}${if named.len() > 5 { " (+${named.len() - 5} more)" } else { "" }} in $root looks like a credential file, which vm_sync never puts on a VM's disk (it would persist in its snapshots). Ignore it in .gitignore (or remove it, and git rm it if tracked) to sync the rest, and ask for the credential with vm_grant. Nothing in the VM was changed.")
+	}
+	for d in denied_dirs(deny) {
+		if is_within(root, d.dir) { fail boxery.err("vm_sync refused: $root is inside ${d.dir} (boxery's own configuration or the user's keys), which vm_sync never copies; use vm_grant for credentials") }
+		if !is_within(d.dir, root) { continue }
+		let rel = d.dir[(if root.ends_with("/") { root.len } else { root.len + 1 })..d.dir.len].clone()
+		for f in files { if is_within(f, rel) { fail boxery.err("vm_sync refused: $root/$f is inside ${d.dir} (boxery's own configuration or the user's keys), which vm_sync never copies; ignore it in .gitignore, and use vm_grant for credentials") } }
+	}
+}
+priv fn is_object_id(s: str) -> bool { if s.len < 40 || s.len > 64 { return false }; for i in 0..s.len { let b = s.byte(i); if !std.text.is_ascii_digit(b) && !(b >= 97 && b <= 102) { return false } }; true }
+
+/// A bare scratch repository to push from: its alternates are the scratch objects and the checkout's, so
+/// refs/heads/sync can point at the snapshot without touching the checkout's refs. Refuses a credential anywhere in
+/// the commits the VM may lack (those not reachable from its ref tips), not just the snapshot.
+priv fn push_source(s: Snapshot, p: Probe, scratch: str, deny: Vec<str>) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let bare = "$scratch/push.git"
+	let env = isolated_env()
+	let _ = git_in(scratch, ["init", "-q", "--bare", "--object-format=${s.format}", bare.clone()], env, "")?
+	boxery.fs.mkdirs("$bare/objects/info", 511)?
+	boxery.fs.write("$bare/objects/info/alternates", "${s.scratch_objects}\n${s.objects}\n", 420)?
+	let _ = git_in(scratch, ["--git-dir", bare.clone(), "update-ref", "refs/heads/sync", s.snap.clone()], env, "")?
+	// What the push will send: every object reachable from the snapshot and not from what the VM has (by path, so
+	// merges and roots count too). Tips this repository doesn't have are skipped, which only errs towards refusing.
+	// The tips are the VM's own report, so this trusts the VM to say what it has; see docs/sync.md.
+	let tips: Vec<str> = []
+	let all: Vec<str> = [p.at("synced"), p.at("base"), p.at("head")]
+	all.append_cloned(p.tip)
+	for t in all { if is_object_id(t) && !tips.contains(t) { tips.push(t.clone()) } }
+	let listed = git_in(scratch, ["--git-dir", bare.clone(), "rev-list", "--objects", "--ignore-missing", "--stdin"], env, "refs/heads/sync\n--not\n${std.text.join(tips, "\n")}\n")?
+	let seen: Map<str, bool> = Map.new()
+	let history: Vec<str> = []
+	for l in std.text.split(listed, "\n") {
+		let path = if l.contains(" ") { boxery.after(l, " ") } else { "" }
+		if path.len > 0 && !seen.contains_str(path) { seen.insert(path.clone(), true); history.push(path) }
+	}
+	let leaked = [f.clone() for f in history if denied_sync_path(f)]
+	if leaked.len() > 0 {
+		fail boxery.err("vm_sync refused: ${first_five(leaked)} is in the history this sync would send (a commit the VM lacks has it), and vm_sync never puts credential files on a VM's disk. It's not in your working tree, but its old contents are in that commit. Remove it from history (git rebase / git filter-repo) before syncing, and ask for the credential with vm_grant. Nothing in the VM was changed.")
+	}
+	refuse_credentials(s.root, history, deny)?
+	bare
+}
+priv fn sync_aborted() -> boxery.Fail { boxery.err_code("sync aborted; the VM checkout was not changed", 130) }
+
+/// git push the snapshot into the VM repository at DEST, to a hidden ref. receive-pack quarantines incoming objects
+/// until the ref update succeeds, so a cancelled push leaves nothing behind. No hooks run on either side, and the
+/// push goes only to this VM, over its own ssh_config. → objects sent (0 if git didn't say).
+priv fn push_snapshot(c: Ctx, bare: str, vm: str, dest: str, ref: str) -> i64 needs { boxery.Sys } fails { boxery.Fail } {
+	if cancelled(c.watch_fd) { fail sync_aborted() }
+	// ControlMaster=no, as vm_copy: reuse a shared connection, but never become the master inside the process group a
+	// cancel kills (other boxery calls would lose it).
+	let env = isolated_env()
+	env.insert("GIT_SSH_COMMAND", "ssh -F ${boxery.shell_quote(c.host.ssh_conf)} -o BatchMode=yes -o ControlMaster=no")
+	env.insert("GIT_SSH_VARIANT", "ssh")
+	let argv = safe_git()
+	argv.append_cloned(["-c", "protocol.ssh.allow=always", "--git-dir", bare.clone(), "push", "--progress", "--no-verify", "--no-signed", "--no-recurse-submodules", "--no-follow-tags",
+		"--receive-pack=git -c core.hooksPath=/dev/null -c receive.autogc=false receive-pack", "$vm.boxery:$dest", "+refs/heads/sync:$ref"])
+	// Its own process group, so cancelling stops git, its ssh and pack-objects together.
+	let w = start_worker(argv, "git push", false, env)?
+	let ws: Vec<Worker> = [move w]
+	let none: u64 = 0
+	let how = drive(mut ws, false, c.watch_fd, 0, mut none)
+	end_worker(mut ws[0])
+	close_worker(mut ws[0])
+	if how is .Cancelled || cancelled(c.watch_fd) { fail sync_aborted() }
+	let said = boxery.utf8(ws[0].err).replace("\r", "\n")
+	if how is .Failed { why: _ } {
+		let lines: Vec<str> = []
+		for l in boxery.lines(said) { if !["Enumerating ", "Counting ", "Delta ", "Compressing ", "Writing ", "Total "].any({ p => l.starts_with(p) }) { lines.push(l.clone()) } }
+		let text = std.text.join(lines, "\n").trim()
+		fail boxery.err("vm_sync: git push to VM \"$vm\" failed: ${if text.len > 0 { text } else { "exit ${(ws[0].ended ?? boxery.proc.Ended { code: 1, signal: 0 }).code}" }}; nothing in the checkout was changed")
+	}
+	std.text.parse_i64(boxery.before(boxery.after(said, "Writing objects: 100% ("), "/")) ?? 0
+}
+
+/// Make the VM checkout at TO ("": ~/project) match the local checkout at FROM ("": this directory) exactly: HEAD
+/// detached at the same commit, plus every working change. LOCAL is vm_copy's policy.
+pub fn sync_tool(c: Ctx, vm: str, from: str, to: str, local: Local) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let started = boxery.mono_ms()
+	assert_name(vm)?
+	if local is .Refused { fail boxery.err(SYNC_DISABLED) }
+	let spec = if from.starts_with("local:") { from[6..from.len].clone() } else { from.clone() }
+	if spec.len == 0 { spec = "." }
+	let k: Option<Confined> = if local is .Root { root, deny } { .Some(confine(root, deny)) } else { .None }
+	let deny: Vec<str> = if local is .Root { root: _, deny } { deny.clone() } else { [] }
+	let path = if k is .Some(x) { x.source(spec)? } else { boxery.fs.absolute(expand_home(spec)) }
+	let dest = vm_path(if to.len > 0 { to } else { PROJECT })
+	if dest == "/" { fail boxery.err("vm_sync can't sync into the VM's filesystem root") }
+	if cancelled(c.watch_fd) { fail sync_aborted() }
+	let id = boxery.random_hex(8)?
+	let tmp = boxery.env("TMPDIR")
+	let scratch = "${if tmp.len > 0 { tmp } else { "/tmp" }}/boxery-sync-$id"
+	boxery.fs.mkdirs(scratch, 448)?
+	let r = try sync_from(c, vm, path, dest, scratch, id, k, deny, started)
+	// (A pushed ref apply never reached is harmless; the next successful apply drops every incoming ref.)
+	let _ = try boxery.fs.remove(scratch)
+	r?
+}
+priv fn sync_from(c: Ctx, vm: str, path: str, dest: str, scratch: str, id: str, k: Option<Confined>, deny: Vec<str>, started: u64) -> Answer needs { boxery.Sys } fails { boxery.Fail } {
+	let label = "$vm:$dest"
+	// The time in the name lets a later sync tell an abandoned ref from a concurrent one (snapshot commits carry a
+	// fixed date, so the commit can't say).
+	let ref = "refs/boxery/incoming/${boxery.now_s()}-$id"
+	let s = snapshot(path, scratch, k)?
+	refuse_credentials(s.root, s.files, deny)?
+	if cancelled(c.watch_fd) { fail sync_aborted() }
+	let p = guest(c, vm, [("MODE", "probe"), ("DIR", dest.clone()), ("WANT", s.snap.clone())])?
+	let state = p.at("state")
+	if state == "dir" { fail boxery.err("vm_sync refused: $label is not a git repository and is not empty (${std.text.join(p.entry, ", ")}…); sync into an empty or new directory (to), or move those files away. Nothing in the VM was changed.") }
+	if state == "repo" && p.at("format").len > 0 && p.at("format") != s.format { fail boxery.err("vm_sync refused: the repository at $label uses ${p.at("format")} object ids and the local one ${s.format}") }
+	if state == "repo" && p.at("pending") != "1" && p.at("worktree") != p.at("baseline") {
+		let what = if p.at("synced").len > 0 { "since the last sync" } else { "against its HEAD" }
+		fail boxery.err("vm_sync refused: $label has changes $what that vm_sync didn't make:\n${std.text.join(["  ${x.replace("\t", " ")}" for x in p.changed], "\n")}\nCommit them in the VM and bring them back yourself, or discard them (git -C DIR stash -u, or checkout/clean), then sync again. Nothing in the VM was changed.")
+	}
+	let pushed = p.at("has") != "1"
+	let objects: i64 = 0
+	if pushed {
+		let bare = push_source(s, p, scratch, deny)?
+		if cancelled(c.watch_fd) { fail sync_aborted() }
+		// receive-pack needs a repository: create one in a missing or empty directory (only that), and remove it again
+		// if the push doesn't land.
+		if state != "repo" { let _ = guest(c, vm, [("MODE", "init"), ("DIR", dest.clone()), ("FORMAT", s.format.clone())])? }
+		let sent = try push_snapshot(c, bare, vm, dest, ref)
+		if sent is .Err(_) && state != "repo" { let _ = try guest(c, vm, [("MODE", "uninit"), ("DIR", dest.clone())]) }
+		objects = sent?
+	}
+	// The last point to stop: past here the VM applies the snapshot completely or not at all.
+	if cancelled(c.watch_fd) { fail sync_aborted() }
+	let done = guest(c, vm, [("MODE", "apply"), ("DIR", dest.clone()), ("SNAP", s.snap.clone()), ("HEAD_SHA", s.head.clone()), ("TREE", s.tree.clone()), ("REF", if pushed { ref } else { "" }), ("EXPECT_SYNCED", p.at("synced")), ("EXPECT_HEAD", p.at("head"))])?
+	let got = done.at("tree")
+	let same = got == s.tree
+	let lock = done.at("lockfile_changed") == "1"
+	let text = "synced ${s.head[0..7]} + ${s.modified} modified, ${s.untracked} untracked, ${s.deleted} deleted → $label · ${if same { "tree matches" } else { "TREE MISMATCH (local ${s.tree[0..12]}, VM ${boxery.utf8_cut(got, 12)})" }}${if lock { " · lockfile changed" } else { "" }}"
+	Answer { text, is_error: !same, structured: boxery.js.obj([
+		("vm", boxery.js.s(vm)), ("host", boxery.js.s(c.host.name)), ("from", boxery.js.s(s.root)), ("to", boxery.js.s(dest)), ("sha", boxery.js.s(s.head)), ("snapshot", boxery.js.s(s.snap)),
+		("counts", boxery.js.obj([("modified", boxery.js.n(s.modified)), ("untracked", boxery.js.n(s.untracked)), ("deleted", boxery.js.n(s.deleted))])),
+		("tree", boxery.js.obj([("local", boxery.js.s(s.tree)), ("vm", if got.len > 0 { boxery.js.s(got) } else { boxery.js.null() }), ("match", boxery.js.b(same))])),
+		("lockfile_changed", boxery.js.b(lock)), ("pushed", boxery.js.b(pushed)), ("objects_sent", boxery.js.n(objects)), ("elapsed_ms", boxery.js.n((boxery.mono_ms() - started).to_i64()))]) }
+}

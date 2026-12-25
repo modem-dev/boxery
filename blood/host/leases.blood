@@ -62,7 +62,7 @@ pub fn clamp_ttl(ttl: i64) -> i64 { if ttl < TTL_MIN { TTL_MIN } else if ttl > T
 /// ^[A-Za-z0-9._@:/+-]{1,128}$
 pub fn is_holder(s: str) -> bool {
 	if s.len == 0 || s.len > 128 { return false }
-	for i in 0..s.len { if !std.text.is_ascii_alnum(s.byte(i)) && !"._@:/+-".contains(s[i..i + 1]) { return false } }
+	for i in 0..s.len { if !std.text.is_ascii_alnum(s.byte(i)) && !boxery.has_byte("._@:/+-", s.byte(i)) { return false } }
 	true
 }
 /// An ssh public key line: a known type, 20 or more base64 characters, and an optional comment.

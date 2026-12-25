@@ -123,7 +123,7 @@ priv fn dns_name(h: str) -> bool {
 	for i in 0..tld.len { if !(tld.byte(i) >= 97 && tld.byte(i) <= 122) { return false } }
 	tld.len >= 2 && dot > 0
 }
-priv fn all_of(s: str, extra: str) -> bool { for i in 0..s.len { if !std.text.is_ascii_alnum(s.byte(i)) && !extra.contains(s[i..i + 1]) { return false } }; s.len > 0 }
+priv fn all_of(s: str, extra: str) -> bool { for i in 0..s.len { if !std.text.is_ascii_alnum(s.byte(i)) && !boxery.has_byte(extra, s.byte(i)) { return false } }; s.len > 0 }
 priv fn valid_auth(a: str) -> bool {
 	if a == "bearer" { return true }
 	if a.starts_with("basic:") { return all_of(a[6..a.len].clone(), "._@+-") }

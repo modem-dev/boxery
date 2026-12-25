@@ -4,6 +4,9 @@ namespace boxery
 /// The descriptors the proxy waits on at once.
 @derive(Copy) @repr(C) pub struct boxery.PollSet { items: [std.os.PollFd; 1024] }
 
+/// A siginfo_t, big enough for every system (128 bytes); its first word is the signal.
+@derive(Copy) @repr(C) pub struct boxery.SigInfo { words: [i32; 32] }
+
 /// The C calls std has no binding for.
 pub extern service boxery.CSys {
 	fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
@@ -11,6 +14,8 @@ pub extern service boxery.CSys {
 	fn actions_close(mut actions: std.sys.SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclose";
 	/// (std's batch holds 16 descriptors.)
 	fn poll_set(mut fds: boxery.PollSet, nfds: std.ffi.CNfds, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+	/// (std's wait reaps; this one can look first.)
+	fn waitid(idtype: i32, id: i32, mut info: boxery.SigInfo, options: i32) -> i32 = "waitid";
 	fn isatty(fd: i32) -> i32 = "isatty";
 	fn getuid() -> u32 = "getuid";
 	fn getpid() -> i32 = "getpid";

@@ -105,12 +105,14 @@ pub fn shell_word(s: str) -> Option<str> {
 			out.push(inner)
 			i = j + 1
 		} else if c == 92 && i + 1 < s.len && s.byte(i + 1) != 10 {
-			out.push(s[i + 1..i + 2])
-			i = i + 2
+			let end = i + 2
+			while end < s.len && s.byte(end) & 192 == 128 { end = end + 1 } // the whole character
+			out.push(s[i + 1..end])
+			i = end
 		} else if c == 32 || c == 9 {
 			let rest = s[i..s.len].clone().trim()
 			return if rest.len == 0 || rest.starts_with("#") { .Some(out) } else { .None }
-		} else if std.text.is_ascii_alnum(c) || "_.@:%+-/,=".contains(s[i..i + 1]) {
+		} else if std.text.is_ascii_alnum(c) || boxery.has_byte("_.@:%+-/,=", c) {
 			out.push(s[i..i + 1])
 			i = i + 1
 		} else { return .None } // includes an unquoted ~, which an assignment would expand
@@ -179,7 +181,7 @@ pub fn load_config(host: Host, cli: str) -> Config needs { boxery.Sys } fails { 
 
 pub fn valid_dest(s: str) -> bool {
 	if s.len == 0 || s.starts_with("-") { return false }
-	for i in 0..s.len { if !std.text.is_ascii_alnum(s.byte(i)) && !"_.@:%+-".contains(s[i..i + 1]) { return false } }
+	for i in 0..s.len { if !std.text.is_ascii_alnum(s.byte(i)) && !boxery.has_byte("_.@:%+-", s.byte(i)) { return false } }
 	true
 }
 pub fn check_target(c: Config) fails { boxery.Fail } {

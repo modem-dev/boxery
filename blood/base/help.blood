@@ -186,7 +186,7 @@ pub fn usage(c: Cli, name: str, sub: str, hint: str) -> str {
 /// One shell word, safe to copy literally.
 pub fn shell_word(v: str) -> str {
 	let plain = v.len > 0
-	for i in 0..v.len { if !std.text.is_ascii_alnum(v.byte(i)) && !"_@%+=:,./-".contains(v[i..i + 1]) { plain = false; break } }
+	for i in 0..v.len { if !std.text.is_ascii_alnum(v.byte(i)) && !boxery.has_byte("_@%+=:,./-", v.byte(i)) { plain = false; break } }
 	if plain { v.clone() } else { boxery.shell_quote(v) }
 }
 
