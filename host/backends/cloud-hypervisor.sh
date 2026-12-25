@@ -285,6 +285,7 @@ backend_new() { # NAME CPUS MEM_MIB DISK_GIB USERDATA_FILE [SOURCE: VM@LABEL ima
 	backend_start "$name"
 }
 
+backend_storage_dir() { echo "$CH_DIR"; }
 backend_list() { # → lines: NAME<TAB>STATE<TAB>SSH<TAB>DISK_BYTES<TAB>DISK_USED_BYTES
 	local d n st ssh disk size used
 	# An unreachable user manager would make every VM look stopped; that's an error, not an empty host.

@@ -242,6 +242,7 @@ backend_wait_endpoint() {
 
 backend_start() { backend_exists "$1" || die "no such vm: $1"; lima_start "$(linst "$1")" 10m >/dev/null 2>&1 || die "limactl start failed"; }
 backend_stop() { backend_exists "$1" || die "no such vm: $1"; limactl stop "$(linst "$1")" >/dev/null 2>&1 || die "limactl stop failed"; }
+backend_storage_dir() { echo "${LIMA_HOME:-$HOME/.lima}"; }
 backend_size() { lima_json "$(linst "$1")" | jq -r '"\(.cpus) \(.memory / 1048576 | floor) \(.disk / 1073741824 | floor)"'; }
 # limactl edit only changes a stopped instance, so a running VM is stopped and started again.
 backend_resize() { # NAME CPUS MEM_MIB DISK_GIB (empty = unchanged)

@@ -20,7 +20,7 @@ Everyday commands are top level: `new`, `ls`, `start`, `stop`, `rm`, `resize`, `
 
 | Family | For | Actions (older spelling) |
 |---|---|---|
-| `host` | named hosts and host maintenance | `add`, `ls`, `show`, `use`, `rm`; `build-base`, `upgrade` (`upgrade-host`), `proxy-log`, `backend`, `backends`, `capabilities` |
+| `host` | named hosts and host maintenance | `add`, `ls`, `show`, `use`, `rm`; `build-base`, `upgrade` (`upgrade-host`), `proxy-log`, `backend`, `backends`, `capabilities`, `stats` (`host-stats`) |
 | `snapshot` | saved disk states | `create` (`snap`), `ls` (`snaps`), `restore` (`revert`), `rm` (`snap-rm`), `images` |
 | `agent` | coding-agent sessions | `attach`, `prompt`, `ls` (`sessions`) |
 | `job` | background commands | `ls` (`jobs`), `logs`, `wait`, `kill`. Start one with `run --bg` |
@@ -42,7 +42,7 @@ boxery --host hornet ls                     # one host
 boxery host rm hornet                       # forget it (VMs stay)
 ```
 
-Without `--host`, `ls` lists every host's VMs in sections, default first. An unreachable host shows an error, and the rest are still listed. Read-only commands work the same way (`lease ls`, `pool ls`, `version`, `shapes`, `host capabilities`, `runners status`). `--json` always means one host. See [named hosts](hosts.md).
+Without `--host`, `ls` lists every host's VMs in sections, default first. An unreachable host shows an error, and the rest are still listed. Read-only commands work the same way (`lease ls`, `pool ls`, `version`, `shapes`, `host capabilities`, `host stats`, `runners status`). `--json` always means one host. See [named hosts](hosts.md).
 
 **Finding unused VMs:** `ls` shows when each VM was last connected to (`CONNECTED`) and who made it (`CREATED BY`, e.g. `ben@mac via claude-code`).
 
@@ -291,7 +291,7 @@ Generated from the help `boxery help --all` shows (`controller/cli.mjs`); edit i
 
 | Command | What it does |
 |---|---|
-| `boxery host add NAME DEST [--key K.pub] [--host-bin PATH] [--backend B \| --profile P]`<br>`boxery host add NAME --config-dir DIR`<br>`boxery host ls [--json]`<br>`boxery host show NAME`<br>`boxery host use NAME`<br>`boxery host rm NAME`<br>`boxery host build-base`<br>`boxery host upgrade [--check] [--ref REF] [--wait S] [--reinit]`<br>`boxery host proxy-log [N]`<br>`boxery host backend`<br>`boxery host backends [--json]`<br>`boxery host capabilities [--json \| --check]` | Named hosts, and maintenance of the selected host [→](hosts.md) |
+| `boxery host add NAME DEST [--key K.pub] [--host-bin PATH] [--backend B \| --profile P]`<br>`boxery host add NAME --config-dir DIR`<br>`boxery host ls [--json]`<br>`boxery host show NAME`<br>`boxery host use NAME`<br>`boxery host rm NAME`<br>`boxery host build-base`<br>`boxery host upgrade [--check] [--ref REF] [--wait S] [--reinit]`<br>`boxery host proxy-log [N]`<br>`boxery host backend`<br>`boxery host backends [--json]`<br>`boxery host capabilities [--json \| --check]`<br>`boxery host stats [--json]` | Named hosts, and maintenance of the selected host [→](hosts.md) |
 | `boxery snapshot create NAME [SNAP]`<br>`boxery snapshot ls NAME [--json]`<br>`boxery snapshot restore NAME SNAP`<br>`boxery snapshot rm NAME SNAP`<br>`boxery snapshot images [--json]` | Saved VM disk states: create, restore, list, delete [→](#snapshots-and-forks) |
 | `boxery agent attach NAME [pi\|opencode\|shell] [SESSION]`<br>`boxery agent prompt NAME "TASK"`<br>`boxery agent ls NAME [--json]` | Persistent coding-agent sessions in a VM [→](#shell-and-in-vm-agents) |
 | `boxery job ls NAME [--json]`<br>`boxery job ls NAME --prune [--older-than 7d] [--json]`<br>`boxery job logs NAME JOB [-f] [--lines N] [--bytes N] [--strip-ansi]`<br>`boxery job wait NAME JOB [--timeout S] [--json]`<br>`boxery job kill NAME JOB [--grace S] [--json]` | Background jobs in a VM (run --bg starts one) [→](#background-command-jobs) |
@@ -315,6 +315,7 @@ Generated from the help `boxery help --all` shows (`controller/cli.mjs`); edit i
 | `boxery host backend` | The host's VM backend (recorded for host ls) |
 | `boxery host backends [--json]` | Backend support and capabilities on every host [→](backends.md) |
 | `boxery host capabilities [--json \| --check]` | Every host's platform and capabilities (--host NAME: one) [→](backends.md) |
+| `boxery host stats [--json]` | How busy every host is now: CPU, memory, disk [→](hosts.md#how-busy-a-host-is) |
 
 **boxery snapshot — saved VM disk states: create, restore, list, delete**
 
@@ -395,6 +396,7 @@ Generated from the help `boxery help --all` shows (`controller/cli.mjs`); edit i
 | `boxery upgrade-host [--check] [--ref REF] [--wait S] [--reinit]` | Update boxery on the host and restart its services (= host upgrade) [→](install.md#upgrading) |
 | `boxery backends [--json]` | Backend support and capabilities on every host (= host backends) [→](backends.md) |
 | `boxery capabilities [--json \| --check]` | Every host's platform and capabilities (--host NAME: one) (= host capabilities) [→](backends.md) |
+| `boxery host-stats [--json]` | How busy every host is now: CPU, memory, disk (= host stats) [→](hosts.md#how-busy-a-host-is) |
 | `boxery backend` | The host's VM backend (recorded for host ls) (= host backend) |
 | `boxery proxy-log [N]` | Recent LLM and edge (http: grant) requests on the host (= host proxy-log) |
 
@@ -420,6 +422,7 @@ Error messages from the host suggest commands as you'd type them on your laptop 
 | `boxery-host add-key < key.pub` | Authorize a controller's ssh key for new VMs |
 | `boxery-host backends [--json]` | Backend support, requirements and capability declarations [→](backends.md) |
 | `boxery-host capabilities [--json \| --check]` | This host's platform, validation and conditional capabilities [→](backends.md) |
+| `boxery-host stats [--json]` | How busy this host is now: CPU, memory and VM disk space [→](hosts.md#how-busy-a-host-is) |
 | `boxery-host backend` | This profile's VM backend |
 | `boxery-host help [COMMAND]` | Show help for boxery-host or a command |
 
@@ -631,6 +634,22 @@ Registered hosts. Read locally, without contacting any host. MCP's `vm_info {act
 | `destination` | string \| null | `local` or the ssh destination |
 | `backend` | string \| null | as recorded by `setup`. `null` if never recorded (`boxery --host NAME host backend` refreshes it) |
 | `same_as` | string[] | other names for the same host profile ([named hosts](hosts.md)) |
+
+#### `boxery host stats --json`
+
+[How busy the host is](hosts.md#how-busy-a-host-is), read when you ask. `boxery-host stats --json` prints the same, and MCP's `vm_info {action:"host_stats"}` returns it as `stats`.
+
+```json
+{"schemaVersion":1,"status":"ok","reasons":[],"cpu":{"count":16,"used_percent":42,"load":[6.1,5.8,5.2]},"memory":{"total_mib":64205,"available_mib":41200},"disk":{"path":"/var/lib/libvirt/images/boxery","total_gib":930.5,"free_gib":412.1}}
+```
+
+| Field | Type | |
+|---|---|---|
+| `status` | string | `ok`, `busy`, or `unknown` when VMs don't run on this machine |
+| `reasons` | string[] | why it is `busy` or `unknown` |
+| `cpu` | object \| null | `count`, `used_percent` over half a second, and `load` over 1, 5 and 15 minutes |
+| `memory` | object \| null | `total_mib`, and `available_mib` without swapping |
+| `disk` | object \| null | `total_gib` and `free_gib` where VM disks are stored (`path`) |
 
 #### `boxery snaps NAME --json`
 

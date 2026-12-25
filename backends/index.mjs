@@ -23,9 +23,12 @@ const capabilities = (requires = []) => ({
 	desktop: yes(requires), headless: yes(), diskSnapshots: yes(requires, "Disk only; not a memory checkpoint"),
 	fork: yes(requires), restore: yes(requires), resize: yes([], "Disk only grows; running VMs may restart"), autoDelete: yes([], "Opt-in: VMs stopped for a set number of days"),
 	pools: yes(requires), leases: yes(requires), guestSudo: yes(), grants: yes(),
+	hostStats: yes([], "CPU, memory and disk of the machine VMs run on"),
 });
 const LIMA_CAPTURE = "a running VM is stopped and started again to capture it (~10 s on vz), so its processes, tmux sessions and jobs end";
 const kvm = { id: "/dev/kvm", kind: /** @type {const} */ ("device"), description: "Enable KVM and allow this host user access to /dev/kvm (kvm group)", setup: true };
+/** Hosted VMs: the boxery-host machine's load says nothing about them. @param {string} where */
+const elsewhere = (where) => no(`VMs run on ${where}, not on the boxery-host machine, so its load says nothing about them`);
 const paid = "Paid boat.dev saved-snapshot access";
 /** @type {Record<string, BackendMetadata>} */
 export const BACKENDS = {
@@ -61,7 +64,7 @@ export const BACKENDS = {
 		tested: [tested("darwin", "arm64", "exe.dev"), tested("linux", "arm64", "exe.dev")], runtime: { location: "remote", default: "exe.dev", options: ["exe.dev"] },
 		requirements: [...tools(["ssh", "jq", "nc", "node", "openssl"]), manual("exe.dev account with registered SSH key (ssh exe.dev, or BOXERY_EXE_KEY)"),
 			manual("Always-on boxery-host (a server or a desktop that doesn't sleep; laptops as controllers): VMs reach the LLM proxy only through its tunnels")],
-		capabilities: capabilities(),
+		capabilities: { ...capabilities(), hostStats: elsewhere("exe.dev") },
 	},
 	openshell: {
 		id: "openshell", stability: "experimental", supported: both,
@@ -80,13 +83,14 @@ export const BACKENDS = {
 			leases: no("OpenShell leases are unsupported: gateway SSH access is not fenced by guest authorized_keys"),
 			guestSudo: no("OpenShell workloads are restricted and cannot sudo; add packages to the image"),
 			grants: no("OpenShell credentials are managed with OpenShell providers, not Boxery grants"),
+			hostStats: elsewhere("the OpenShell gateway's compute"),
 		},
 	},
 	boat: {
 		id: "boat", stability: "experimental", supported: both,
 		tested: [], runtime: { location: "remote", default: "boat.dev", options: ["boat.dev"] },
 		requirements: [...tools(["curl", "ssh", "ssh-keygen", "nc", "node", "openssl"]), manual("boat.dev account and BOAT_API_KEY (or saved api-key)"), manual(paid, false)],
-		capabilities: { ...capabilities([paid]), headless: no("boat has no headless creation; use build-base and a desktop VM on a paid plan, or another backend") },
+		capabilities: { ...capabilities([paid]), headless: no("boat has no headless creation; use build-base and a desktop VM on a paid plan, or another backend"), hostStats: elsewhere("boat.dev") },
 	},
 };
 

@@ -27,7 +27,7 @@ boxery ssh demo@hornet               # shorthand for --host hornet ssh demo
 - The first host you register becomes the default. Later ones don't change it.
 - Names match `[a-z][a-z0-9-]{0,30}`. An unknown name is an error. Nothing falls back to another host.
 
-`boxery --host NAME host ACTION` runs `build-base`, `upgrade`, `proxy-log`, `backend`, `backends` or `capabilities` on that host. The registry actions (`add`, `ls`, `show`, `use`, `rm`) don't take `--host`.
+`boxery --host NAME host ACTION` runs `build-base`, `upgrade`, `proxy-log`, `backend`, `backends`, `capabilities` or `stats` on that host. The registry actions (`add`, `ls`, `show`, `use`, `rm`) don't take `--host`.
 
 ### Several backends on one machine
 
@@ -67,6 +67,30 @@ local	*	/home/you/.boxery/profiles/local	local	lima	-
 | DESTINATION | `local` (the machine running the controller) or an ssh destination |
 | BACKEND | What setup recorded. `boxery --host NAME backend` asks the host and refreshes it. `-` if never recorded |
 | SAME_AS | Other names for the same host profile. They share VMs, and `ls` lists them once |
+
+## How busy a host is
+
+```bash
+boxery host stats                  # every host: ok or busy, with the numbers
+boxery --host hornet host stats    # one host
+```
+
+```text
+status: busy (CPU is 97% used)
+cpu:    97% of 16 CPUs used; load 15.2 11.8 6.4
+memory: 21.4 of 62.7 GiB available
+disk:   412.1 of 930.5 GiB free (/var/lib/libvirt/images/boxery)
+```
+
+Agents use `vm_info {action:"host_stats"}` to decide how much to run at once, or which host to use. The status is advice: boxery doesn't refuse work on a busy host.
+
+A host is `busy` when any of these is true:
+
+- CPU is at least 90% used, or the 1-minute load is at least the number of CPUs.
+- Less than 10% of memory is available.
+- Less than 10 GiB is free where VM disks are stored.
+
+exe.dev, boat.dev and OpenShell hosts report `unknown`, because their VMs run on other machines. A reading takes about half a second, and nothing runs on the host between readings.
 
 ## Which host a command uses
 

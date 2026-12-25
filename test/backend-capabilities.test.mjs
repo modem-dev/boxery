@@ -18,7 +18,7 @@ test("every public backend has a complete, consistent declaration", () => {
 		assert.ok(m.supported.length);
 		assert.equal(new Set(m.requirements.map((r) => r.id)).size, m.requirements.length);
 		for (const t of m.tested) assert.equal(platformStatus(m, t).supported, true, `${id}: tested configuration must be supported`);
-		for (const feature of ["desktop", "headless", "diskSnapshots", "fork", "restore", "resize", "autoDelete", "pools", "leases", "guestSudo", "grants"]) {
+		for (const feature of ["desktop", "headless", "diskSnapshots", "fork", "restore", "resize", "autoDelete", "pools", "leases", "guestSudo", "grants", "hostStats"]) {
 			const c = m.capabilities[feature];
 			assert.ok(c, `${id}: ${feature}`);
 			assert.ok(["supported", "conditional", "unsupported"].includes(c.status));
@@ -138,6 +138,14 @@ test("resize is declared exactly where the backend defines backend_resize", () =
 		const r = spawnSync("bash", [path.resolve("host/backend.sh"), "__functions"], { env: { ...process.env, BOXERY_BACKEND: id }, encoding: "utf8" });
 		assert.equal(r.status, 0, r.stderr);
 		assert.equal(BACKENDS[id].capabilities.resize.status !== "unsupported", r.stdout.split("\n").includes("backend_resize"), id);
+	}
+});
+
+test("host stats are declared exactly where the backend says where VM disks are stored", () => {
+	for (const id of Object.keys(BACKENDS)) {
+		const r = spawnSync("bash", [path.resolve("host/backend.sh"), "__functions"], { env: { ...process.env, BOXERY_BACKEND: id }, encoding: "utf8" });
+		assert.equal(r.status, 0, r.stderr);
+		assert.equal(BACKENDS[id].capabilities.hostStats.status !== "unsupported", r.stdout.split("\n").includes("backend_storage_dir"), id);
 	}
 });
 

@@ -120,6 +120,8 @@ const PAIRS = [
 	{ family: ["host", "backends", "--json"], older: ["backends", "--json"] },
 	{ family: ["host", "capabilities", "--json"], older: ["capabilities", "--json"] },
 	{ family: ["host", "capabilities", "--check"], older: ["capabilities", "--check"] },
+	{ family: ["host", "stats"], older: ["host-stats"] },
+	{ family: ["host", "stats", "--json"], older: ["host-stats", "--json"] },
 	{ family: ["host", "backend"], older: ["backend"] },
 	{ family: ["--host", "beta", "host", "upgrade", "--check"], older: ["--host", "beta", "upgrade-host", "--check"] },
 ];

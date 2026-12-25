@@ -41,6 +41,7 @@ boxery-host asks the backend which functions it defines (`host/backend.sh __func
 | `backend_resize` | `resize` fails with "the BACKEND backend cannot resize VMs" |
 | `backend_proxy_bind` | the LLM proxy listens on `127.0.0.1` (no backend overrides it today; for one whose guests reach the proxy over a host interface instead of vsock or a tunnel) |
 | `backend_endpoint_problem` | waits for ssh report only a timeout, not why the VM can't be reached (remote backends: [`remote_endpoint_problem`](#remote-backends)) |
+| `backend_storage_dir` | print the directory VM disks are stored in on this machine (`stats` reports its free space). Settings only: don't ask the hypervisor. Without it, `stats` leaves the disk out. Backends whose VMs run elsewhere don't define it, and declare `hostStats` unsupported |
 | `backend_host_key NAME` | the guest's live ed25519 ssh host key (`ssh-ed25519 AAAA…`), read through the hypervisor rather than the VM network. boxery-host pins it for a VM that has no record (made before keys were pinned, or `boxery pin`). libvirt: the qemu guest agent. Without it, only loopback endpoints (Lima, the remote backends' tunnels) are trusted for that, or `pin --from-guest` |
 | `backend_platform_host_key NAME` | for platforms that give every machine its own host key and report it (boat): that key. boxery-host then seeds no key of its own and re-pins this one whenever it waits for ssh |
 

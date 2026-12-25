@@ -32,7 +32,7 @@ const CLI_FOR_TOOL = {
 		host: none("the CLI has no session host; every command takes --host, and the default is the user's (boxery host use)"),
 		host_add: "host add", host_rm: "host rm",
 	},
-	vm_info: { list: "ls", shapes: "shapes", grants: "access ls", snaps: "snapshot ls", images: "snapshot images", version: "version", hosts: "host ls", capabilities: "host capabilities" },
+	vm_info: { list: "ls", shapes: "shapes", grants: "access ls", snaps: "snapshot ls", images: "snapshot images", version: "version", hosts: "host ls", capabilities: "host capabilities", host_stats: "host stats" },
 	vm_lease: { acquire: "lease acquire", renew: "lease renew", release: "lease release", list: "lease ls" },
 	vm_grant: "access grant", // the agent asks; the user approves in a prompt, then it runs boxery access grant
 };
@@ -135,7 +135,7 @@ const BEFORE_HOST = "handled before a host is selected, outside the seam";
 const NO_STATUS = {
 	rm: QUICK, "auto-delete": QUICK, pin: QUICK, shapes: QUICK, ls: QUICK, snaps: QUICK, "snap-rm": QUICK, images: QUICK, sessions: QUICK, jobs: QUICK, kill: QUICK,
 	grant: QUICK, revoke: QUICK, grants: QUICK, "agent-forward": QUICK, renew: QUICK, release: QUICK, leases: QUICK, version: QUICK,
-	backends: QUICK, capabilities: QUICK, backend: QUICK, "proxy-log": QUICK,
+	backends: QUICK, capabilities: QUICK, "host-stats": QUICK, backend: QUICK, "proxy-log": QUICK,
 	prompt: "starts a background job and returns; the job isn't this process",
 	ssh: INTERACTIVE, attach: INTERACTIVE, forward: INTERACTIVE, desktop: INTERACTIVE,
 	host: FAMILY, snapshot: FAMILY, agent: FAMILY, job: FAMILY, access: FAMILY, lease: FAMILY,

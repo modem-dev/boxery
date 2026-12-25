@@ -40,7 +40,7 @@ const hostCalls = () => readFileSync(calls, "utf8").trim().split("\n").filter(Bo
 after(() => rmSync(root, { recursive: true, force: true }));
 beforeEach(() => { writeFileSync(calls, ""); writeFileSync(path.join(home, "default-host"), "beta\n"); });
 
-const LISTINGS = [["lease", "ls"], ["leases"], ["pool", "ls"], ["version"], ["shapes"], ["host", "capabilities"], ["capabilities"], ["host", "backends"], ["backends"], ["host", "upgrade", "--check"], ["upgrade-host", "--check"], ["runners", "status"], ["runners"]];
+const LISTINGS = [["lease", "ls"], ["leases"], ["pool", "ls"], ["version"], ["shapes"], ["host", "capabilities"], ["capabilities"], ["host", "backends"], ["backends"], ["host", "stats"], ["host-stats"], ["host", "upgrade", "--check"], ["upgrade-host", "--check"], ["runners", "status"], ["runners"]];
 test("read-only text listings share ls headings, default-first order and alias deduplication", () => {
 	for (const args of LISTINGS) {
 		writeFileSync(calls, "");
