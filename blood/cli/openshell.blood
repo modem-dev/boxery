@@ -1,0 +1,279 @@
+/// Guided local onboarding: boxery setup local --backend openshell. OpenShell owns gateway installation, TLS,
+/// policy and credentials.
+namespace boxery.cli
+
+priv const INSTALL: str = "Install OpenShell and start its gateway using https://github.com/NVIDIA/OpenShell#quickstart"
+/// Explicitly no providers: an empty environment value means "inherit saved settings" to the host.
+priv const NO_PROVIDERS: str = "[]"
+priv const OPENSHELL_HELP: str = "boxery setup local --backend openshell [options]
+  --name NAME          Boxery host name (default: restricted)
+  --gateway NAME       Existing OpenShell gateway (auto-select only when exactly one exists)
+  --register-local     Register the package-managed https://127.0.0.1:17670 gateway
+  --workspace NAME     OpenShell workspace (default: default)
+  --image OCI          Use an existing image instead of building the bundled Docker image
+  --policy PATH        Use your policy (default: saved, offline starter policy)
+  --provider NAME      Explicit existing provider to attach to new sandboxes; repeatable
+  --no-providers       Clear saved provider attachments for future sandboxes
+  --prefix PREFIX      Sandbox namespace (default: generated once and saved)
+  --profile NAME       Host-side Boxery profile (default: host name)
+  --host-bin PATH      Local boxery-host executable (default: this installation)
+  --yes                Approve the displayed plan without an interactive prompt
+No credentials are imported and no network access is granted by default.
+OpenShell installation and gateway services remain managed by OpenShell, not Boxery."
+
+priv struct Options {
+	name: str = "restricted", gateway: str = "", workspace: str = "", image: str = "", policy: str = "", prefix: str = "", profile: str = "", host_bin: str = "",
+	providers: Vec<str> = Vec.new(), no_providers: bool = false, yes: bool = false, register_local: bool = false, help: bool = false,
+}
+/// S is FIRST, then up to MAX - 1 of [a-z0-9-] (one lowercase letter first).
+priv fn slug(s: str, max: u64) -> bool {
+	if s.len == 0 || s.len > max || !std.text.is_ascii_lower(s.byte(0)) { return false }
+	for i in 1..s.len { let b = s.byte(i); if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != 45 { return false } }
+	true
+}
+priv fn is_profile(s: str) -> bool { slug(s, 31) }
+priv fn breaks(s: str) -> bool { s.contains("\r") || s.contains("\n") || s.contains("\u{0}") }
+
+priv fn setup_args(argv: Vec<str>) -> Options fails { boxery.Fail } {
+	let o = Options {}
+	let (destination, backend) = ("", "")
+	let i: u64 = 0
+	while i < argv.len() {
+		let a = argv[i].clone()
+		match a {
+			"--yes" => { o.yes = true },
+			"--no-providers" => { o.no_providers = true },
+			"--register-local" => { o.register_local = true },
+			"--help" | "-h" => { o.help = true },
+			"--backend" | "--provider" | "--name" | "--gateway" | "--workspace" | "--image" | "--policy" | "--prefix" | "--profile" | "--host-bin" => {
+				i = i + 1
+				let v = at(argv, i)
+				if v.len == 0 || v.starts_with("-") || breaks(v) { fail boxery.err("$a needs a value") }
+				match a {
+					"--backend" => { backend = v }, "--provider" => o.providers.push(v), "--name" => { o.name = v }, "--gateway" => { o.gateway = v },
+					"--workspace" => { o.workspace = v }, "--image" => { o.image = v }, "--policy" => { o.policy = v }, "--prefix" => { o.prefix = v },
+					"--profile" => { o.profile = v }, _ => { o.host_bin = v },
+				}
+			},
+			_ => {
+				if a.starts_with("-") { fail boxery.err("unknown OpenShell setup flag: $a") }
+				if destination.len > 0 { fail boxery.err("unexpected setup argument: $a") }
+				destination = a
+			},
+		}
+		i = i + 1
+	}
+	if o.help { return o }
+	if destination != "local" || backend != "openshell" { fail boxery.err("guided OpenShell setup supports only: boxery setup local --backend openshell (use manual host setup for remote Boxery hosts)") }
+	if !is_profile(o.name) { fail boxery.err("invalid name: ${o.name}") }
+	if o.profile.len > 0 && !is_profile(o.profile) { fail boxery.err("invalid profile: ${o.profile}") }
+	if o.no_providers && o.providers.len() > 0 { fail boxery.err("--no-providers conflicts with --provider") }
+	if !o.providers.all({ p => is_profile(p) }) { fail boxery.err("invalid provider name") }
+	o
+}
+
+/// Run ARGV, its output on our stderr or captured (4 MB at most).
+priv fn step(argv: Vec<str>, env: Map<str, str>, capture: bool) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let r = try boxery.proc.run(.{ argv: argv.clone(), env: boxery.env_list(env), stdout: if capture { boxery.proc.Out.Capture } else { boxery.proc.Out.Stderr }, stderr: .Inherit, max_output: 4194304 })
+	let .Ok(d) = r else { fail boxery.err("cannot run ${argv[0]}: not found") }
+	if d.code != 0 || d.signal != 0 || d.too_much { fail boxery.err("${argv[0]} ${at(argv, 1)} failed (see diagnostics above)") }
+	boxery.utf8(d.stdout)
+}
+priv fn openshell(args: Vec<str>, env: Map<str, str>) -> std.json.Value needs { boxery.Sys } fails { boxery.Fail } {
+	let argv: Vec<str> = ["openshell"]
+	argv.append_cloned(args)
+	boxery.js.parse(step(argv, env, true)?)?
+}
+priv fn regular(file: str) -> bool needs { boxery.Sys } { if (try std.sys.Fs.stat(file)) is .Ok(s) { s.kind is .File } else { false } }
+priv fn there(file: str) -> bool needs { boxery.Sys } { (try std.sys.Fs.stat(file)) is .Ok(_) } // (a dangling link counts)
+/// The first of VALUES that isn't "".
+priv fn first(values: Vec<str>) -> str { for v in values { if v.len > 0 { return v.clone() } }; "" }
+
+priv struct Asker { yes: bool, interactive: bool }
+priv fn Asker.ask(a: Asker, message: str) -> str needs { boxery.Sys } { boxery.eprint(message); boxery.read_fd(0, 65536, true).trim() }
+priv fn Asker.confirm(a: Asker, message: str) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	if a.yes { return true }
+	if !a.interactive { fail boxery.err("setup needs confirmation; rerun with --yes to approve the displayed plan noninteractively") }
+	let said = std.text.ascii_lower_str(a.ask("$message [y/N] "))
+	said == "y" || said == "yes"
+}
+
+priv struct Gateway { name: str, endpoint: str, remote: bool }
+priv fn gateways(env: Map<str, str>) -> Vec<Gateway> needs { boxery.Sys } fails { boxery.Fail } {
+	let v = openshell(["gateway", "list", "--output", "json"], env)?
+	if v is .List { .. } {} else { fail boxery.err("unexpected OpenShell gateway list response") }
+	[Gateway { name: boxery.js.str_of(g, "name"), endpoint: boxery.js.str_of(g, "endpoint"), remote: boxery.js.is_true(g, "is_remote") } for g in boxery.js.items(v)]
+}
+/// (scheme, host) of a URL.
+priv fn origin(url: str) -> (str, str) fails { boxery.Fail } {
+	if !url.contains("://") { fail boxery.err("Invalid URL") }
+	let rest = boxery.after(url, "://")
+	for sep in ["/", "?", "#"] { rest = boxery.before(rest, sep) }
+	if rest.contains("@") { rest = boxery.after(rest, "@") }
+	let host = if rest.starts_with("[") { "${boxery.before(rest, "]")}]" } else { boxery.before(rest, ":") }
+	(std.text.ascii_lower_str(boxery.before(url, "://")), std.text.ascii_lower_str(host))
+}
+
+/// The host's saved settings, which a repeated setup keeps.
+priv fn saved_settings(root: str, conf: str) -> Map<str, str> needs { boxery.Sys } fails { boxery.Fail } {
+	let file = "$conf/host.env"
+	let out: Map<str, str> = Map.new()
+	if !boxery.fs.exists(file) { return out }
+	if !regular(file) { fail boxery.err("refusing nonregular settings file: $file") }
+	let known = boxery.host.host_env_names(root)?
+	for line in std.text.split(boxery.fs.read(file)?, "\n") {
+		let k = boxery.before(line, "=")
+		if k.len < line.len && known.contains(k) { out.insert(k.clone(), line[k.len + 1..line.len].clone()) }
+	}
+	out
+}
+/// Is host NAME free, or already this profile's?
+priv fn check_registration(registry: str, name: str, profile: str, initialized: bool) needs { boxery.Sys } fails { boxery.Fail } {
+	let pointer = "$registry/host-registry/$name"
+	if !there(pointer) { return }
+	let bad = "invalid existing host registration"
+	if !regular(pointer) { fail boxery.err(bad) }
+	let dir = boxery.fs.read(pointer)?
+	if !dir.starts_with("/") || !dir.ends_with("\n") || dir.len < 3 { fail boxery.err(bad) }
+	dir = dir[0..dir.len - 1].clone()
+	if breaks(dir) { fail boxery.err(bad) }
+	let lines = boxery.lines(boxery.fs.read("$dir/config")?)
+	if !lines.contains("HOST='local'") || !lines.contains("HOST_PROFILE='$profile'") || !initialized { fail boxery.err("host $name already targets a different host/profile; choose another --name") }
+}
+priv fn check_docker(env: Map<str, str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let _ = step(["docker", "info"], env, true)?
+	let context = step(["docker", "context", "show"], env, true)?.trim()
+	let all = boxery.js.parse(step(["docker", "context", "inspect", context], env, true)?)?
+	let own = if all.at_view(0) is .Some(c) { boxery.js.str_of(boxery.js.at(boxery.js.at(c.to_owned(), "Endpoints"), "docker"), "Host") } else { "" }
+	let given = boxery.env_get(env, "DOCKER_HOST")
+	let socket = if boxery.env_get(env, "DOCKER_CONTEXT").len > 0 || given.len == 0 { own } else { given }
+	if !socket.starts_with("unix://") { fail boxery.err("Docker engine is remote") }
+}
+
+pub fn setup_openshell(argv: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let o = setup_args(argv)?
+	if o.help { return note(OPENSHELL_HELP) }
+	let env = boxery.env_vars()
+	let root = boxery.host.root_dir()
+	let d = boxery.host.declaration("openshell") ?? .Null
+	let (os, arch) = (boxery.host.os_name(), boxery.host.arch_name())
+	let (supported, tested) = boxery.host.platform_status(d, os, arch, "gateway")
+	if !supported { fail boxery.err("OpenShell adapter does not support boxery-host on $os/$arch; use a supported host (see boxery-host backends --json)") }
+	if !tested {
+		let seen = std.text.join(["${boxery.js.str_of(boxery.js.at(t, "host"), "os")}/${boxery.js.str_of(boxery.js.at(t, "host"), "arch")} with ${boxery.js.str_of(t, "runtime")}" for t in boxery.js.items(boxery.js.at(d, "tested"))], ", ")
+		note("OpenShell is experimental; this host/gateway driver combination is not recorded as Boxery-tested. Recorded validation: $seen")
+	}
+	let home = boxery.fs.absolute(boxery.host.home())
+	let profile = if o.profile.len > 0 { o.profile.clone() } else { o.name.clone() }
+	let conf = "$home/.config/boxery-$profile"
+	let given = boxery.env_get(env, "BOXERY_CONF")
+	if given.len > 0 && boxery.fs.absolute(given) != conf { fail boxery.err("unset BOXERY_CONF before guided setup; --name/--profile selects its isolated host configuration") }
+	let saved = saved_settings(root, conf)?
+	let backend = boxery.env_get(saved, "BOXERY_BACKEND")
+	if backend.len > 0 && backend != "openshell" { fail boxery.err("profile $profile already uses $backend; choose another --name/--profile") }
+	let registry = boxery.fs.absolute(first([boxery.env_get(env, "BOXERY_HOME"), "$home/.boxery"]))
+	check_registration(registry, o.name, profile, backend.len > 0)?
+	let host_bin = boxery.fs.absolute(if o.host_bin.len == 0 { "$root/host/boxery-host" } else if o.host_bin.starts_with("~/") { "$home${o.host_bin[1..o.host_bin.len]}" } else { o.host_bin.clone() })
+	if !boxery.fs.executable(host_bin) { fail boxery.err("cannot run $host_bin") }
+	let cli_env = env.clone()
+	for k in ["OPENSHELL_GATEWAY", "OPENSHELL_GATEWAY_ENDPOINT", "OPENSHELL_GATEWAY_INSECURE", "OPENSHELL_WORKSPACE", "OPENSHELL_SANDBOX_POLICY"] { let _ = cli_env.remove(k) }
+	if (try step(["openshell", "--version"], cli_env, true)) is .Err(_) { fail boxery.err("$INSTALL\nThen rerun this command. Boxery does not install gateway binaries or generate gateway TLS.") }
+	let asker = Asker { yes: o.yes, interactive: boxery.CSys.isatty(0) == 1 }
+
+	let known = gateways(cli_env)?
+	if known.len() == 0 {
+		note("$INSTALL\nFor a package-managed local gateway, registration uses its existing TLS bundle; Boxery never disables TLS verification.")
+		if !o.register_local && !(!o.yes && asker.interactive && asker.confirm("Register the package-managed local gateway at https://127.0.0.1:17670?")?) {
+			fail boxery.err("no OpenShell gateway registered; after installing/starting OpenShell, rerun with --register-local (or register your gateway with openshell gateway add)")
+		}
+		let _ = step(["openshell", "gateway", "add", "https://127.0.0.1:17670", "--local", "--name", "openshell"], cli_env, false)?
+		known = gateways(cli_env)?
+	}
+	let gateway = first([o.gateway.clone(), boxery.env_get(saved, "BOXERY_OPENSHELL_GATEWAY"), boxery.env_get(env, "BOXERY_OPENSHELL_GATEWAY")])
+	if gateway.len == 0 && known.len() == 1 { gateway = known[0].name.clone() }
+	if gateway.len == 0 && asker.interactive {
+		note("Available gateways: ${std.text.join([g.name.clone() for g in known], ", ")}")
+		gateway = asker.ask("Gateway name: ")
+	}
+	if gateway.len == 0 { fail boxery.err("multiple OpenShell gateways found; choose explicitly with --gateway NAME") }
+	if !only(gateway, "_-") { fail boxery.err("invalid gateway name") }
+	let selected: Option<Gateway> = .None
+	for g in known { if g.name == gateway && selected is .None { selected = .Some(g.clone()) } }
+	let .Some(chosen) = selected else { fail boxery.err("gateway '$gateway' is not registered; use openshell gateway add first") }
+	let (scheme, address) = origin(chosen.endpoint)?
+	if scheme != "https" { fail boxery.err("guided setup requires an authenticated HTTPS gateway; configure OpenShell TLS instead of bypassing verification") }
+	let workspace = first([o.workspace.clone(), boxery.env_get(saved, "BOXERY_OPENSHELL_WORKSPACE"), boxery.env_get(env, "BOXERY_OPENSHELL_WORKSPACE"), "default"])
+	if !slug(workspace, 19) { fail boxery.err("invalid workspace (maximum 19 characters)") }
+	let prefix = first([o.prefix.clone(), boxery.env_get(saved, "BOXERY_OPENSHELL_PREFIX"), boxery.env_get(env, "BOXERY_OPENSHELL_PREFIX")])
+	if prefix.len == 0 { prefix = "bx-${boxery.random_hex(3)?}-" }
+	if prefix.len < 2 || !slug(prefix, 17) || !prefix.ends_with("-") { fail boxery.err("prefix must end in '-' and have at most 17 lowercase characters") }
+	for (k, v) in [("GATEWAY", gateway.clone()), ("WORKSPACE", workspace.clone()), ("PREFIX", prefix.clone())] {
+		let was = boxery.env_get(saved, "BOXERY_OPENSHELL_$k")
+		if was.len > 0 && was != v { fail boxery.err("refusing to change an initialized profile's ${std.text.ascii_lower_str(k)}; use another --name/--profile") }
+	}
+	let status = openshell(["--gateway", gateway.clone(), "--workspace", workspace.clone(), "status", "--output", "json"], cli_env)?
+	if boxery.js.str_of(status, "status") != "connected" || boxery.js.str_of(boxery.js.at(status, "authentication"), "status") != "authenticated" {
+		fail boxery.err("gateway '$gateway' is not connected/authenticated; use openshell status and openshell gateway login (or start the package-managed gateway service)")
+	}
+	let dockerfile = "$root/image/openshell/Dockerfile"
+	let default_image = "boxery-openshell:${boxery.sha256_hex(boxery.fs.read(dockerfile)?)[0..12]}"
+	let saved_image = boxery.env_get(saved, "BOXERY_OPENSHELL_IMAGE")
+	let image = first([o.image.clone(), saved_image.clone(), boxery.env_get(env, "BOXERY_OPENSHELL_IMAGE"), default_image.clone()])
+	if image.starts_with("-") || breaks(image) { fail boxery.err("invalid image reference") }
+	// Saved references are already-selected images, including ones supplied explicitly on remote gateways.
+	let build = o.image.len == 0 && saved_image.len == 0 && image == default_image
+	if build {
+		let info = openshell(["--gateway", gateway.clone(), "--workspace", workspace.clone(), "gateway", "info", "--output", "json"], cli_env)?
+		let drivers = boxery.js.items(boxery.js.at(info, "compute_drivers"))
+		let local = address == "localhost" || address == "127.0.0.1" || address == "[::1]"
+		if chosen.remote || !local || drivers.len() != 1 || boxery.js.str_of(drivers[0], "name") != "docker" { fail boxery.err("automatic image builds require a local Docker gateway; build/push the compatible image in the gateway's engine and pass --image OCI") }
+		if (try check_docker(env)) is .Err(_) { fail boxery.err("automatic image builds need a reachable local Docker engine/context; select that engine or pass --image OCI") }
+	}
+	let custom = first([o.policy.clone(), boxery.env_get(saved, "BOXERY_OPENSHELL_POLICY"), boxery.env_get(env, "BOXERY_OPENSHELL_POLICY")])
+	let policy = if custom.len > 0 { boxery.fs.absolute(custom) } else { "$conf/openshell-policy.yaml" }
+	if breaks(policy) { fail boxery.err("invalid policy path") }
+	let had_policy = boxery.fs.exists(policy)
+	if (custom.len > 0 || had_policy) && !regular(policy) { fail boxery.err("policy must be a regular, non-symlink file") }
+	let providers = wanted_providers(o, saved, env)
+	if !providers.all({ p => is_profile(p) }) { fail boxery.err("invalid provider name") }
+	check_providers(providers, gateway, workspace, cli_env)?
+	note("OpenShell setup plan:\n  Boxery host: ${o.name} (local profile $profile)\n  Gateway: $gateway; workspace: $workspace; prefix: $prefix\n  Image: $image${if build { " (build bundled Dockerfile)" } else { " (use existing)" }}\n  Policy: $policy${if custom.len > 0 || had_policy { " (preserve existing)" } else { " (offline starter; no outbound access)" }}\n  Providers: ${if providers.len() > 0 { std.text.join(providers, ", ") } else { "none; no credentials imported" }}\n  No sudo, desktop, snapshots or pools. Providers can add network access; review their effective policy.")
+	if !asker.confirm("Build/configure this Boxery host?")? { fail boxery.err("setup cancelled; host was not configured") }
+	if build { let _ = step(["docker", "build", "-t", image.clone(), "-f", dockerfile, "$root/image/openshell"], env, false)? }
+	boxery.fs.mkdirs(conf, 448)?
+	if custom.len == 0 && boxery.fs.create_new(policy, boxery.fs.read("$root/image/openshell/policy.yaml")?)? { boxery.fs.chmod(policy, 384)? }
+	if !regular(policy) { fail boxery.err("saved policy is not a regular file; refusing to follow it") }
+	let init = env.clone()
+	for (k, v) in [("HOME", registry), ("BACKEND", "openshell"), ("OPENSHELL_GATEWAY", gateway.clone()), ("OPENSHELL_WORKSPACE", workspace.clone()), ("OPENSHELL_PREFIX", prefix), ("OPENSHELL_IMAGE", image),
+		("OPENSHELL_POLICY", policy.clone()), ("OPENSHELL_PROVIDERS", if providers.len() > 0 { std.text.join(providers, ",") } else { NO_PROVIDERS })] { init.insert("BOXERY_$k", v.clone()) }
+	let _ = step([host_bin.clone(), "--profile", profile.clone(), "init", "--backend", "openshell"], init, false)?
+	// Use the ordinary controller registration, with no --backend: the host is already initialized.
+	let _ = step(["$root/controller/boxery", "setup", "local", "--name", o.name.clone(), "--profile", profile, "--host-bin", host_bin], init, false)?
+	let smoke = "$root/test/openshell-smoke.mjs"
+	note("Ready: boxery --host ${o.name} new demo --headless\nPolicy: $policy\nManage credentials/network with: openshell --gateway $gateway --workspace $workspace …${if boxery.fs.exists(smoke) { "\nRepeatable live check: node $smoke ${o.name}" } else { "" }}")
+}
+priv fn wanted_providers(o: Options, saved: Map<str, str>, env: Map<str, str>) -> Vec<str> {
+	let out: Vec<str> = []
+	if o.no_providers { return out }
+	if o.providers.len() > 0 { for p in o.providers { if !out.contains(p) { out.push(p.clone()) } }; return out }
+	let v = first([boxery.env_get(saved, "BOXERY_OPENSHELL_PROVIDERS"), boxery.env_get(env, "BOXERY_OPENSHELL_PROVIDERS")])
+	if v != NO_PROVIDERS { for p in std.text.split(v, ",") { if p.len > 0 { out.push(p.clone()) } } }
+	out
+}
+priv fn check_providers(wanted: Vec<str>, gateway: str, workspace: str, env: Map<str, str>) needs { boxery.Sys } fails { boxery.Fail } {
+	if wanted.len() == 0 { return }
+	let (available, seen): (Vec<str>, Vec<str>) = ([], [])
+	let token: str = ""
+	loop {
+		let page = openshell(["--gateway", gateway.clone(), "--workspace", workspace.clone(), "provider", "list", "--output", "json", "--page-token", token.clone()], env)?
+		let list = boxery.js.at(page, "providers")
+		if !(list is .List { .. }) || !(boxery.js.at(page, "next_page_token") is .Str { .. }) { fail boxery.err("unexpected OpenShell provider list response") }
+		for p in boxery.js.items(list) { available.push(boxery.js.str_of(p, "name")) }
+		token = boxery.js.str_of(page, "next_page_token")
+		if token.len == 0 { break }
+		if seen.contains(token) { fail boxery.err("repeated provider page token") }
+		seen.push(token.clone())
+		continue
+	}
+	for p in wanted { if !available.contains(p) { fail boxery.err("provider '$p' is not configured in workspace '$workspace'; create it explicitly in OpenShell first") } }
+}

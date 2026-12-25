@@ -51,6 +51,15 @@ pub fn on_path(env: Map<str, str>, tool: str) -> bool needs { boxery.Sys } {
 	false
 }
 
+/// Is a host of this kind supported by backend D with RUNTIME, and recorded as tested?
+pub fn platform_status(d: std.json.Value, os: str, arch: str, runtime: str) -> (bool, bool) {
+	let rd = get(d, "runtime")
+	let options = boxery.js.str_list(get(rd, "options"))
+	let limits = get(get(rd, "platforms"), runtime)
+	let supported = items(get(d, "supported")).any({ p => matches(p, os, arch) }) && options.any({ o => o == runtime }) && (limits is .Null || items(limits).any({ p => matches(p, os, arch) }))
+	(supported, items(get(d, "tested")).any({ t => matches(get(t, "host"), os, arch) && boxery.js.str_of(t, "runtime") == runtime }))
+}
+
 pub struct Report { backend: std.json.Value, os: str, arch: str, runtime: str, supported: bool, tested: bool, requirements: Vec<std.json.Value>, capabilities: Vec<(str, std.json.Value)> }
 pub fn assess(rt: Rt, d: std.json.Value) -> Report needs { boxery.Sys } {
 	let (os, arch) = (os_name(), arch_name())
@@ -58,10 +67,7 @@ pub fn assess(rt: Rt, d: std.json.Value) -> Report needs { boxery.Sys } {
 	let default = boxery.js.str_of(rd, "default")
 	let vmtype = boxery.env_get(rt.env, "BOXERY_LIMA_VMTYPE")
 	let runtime: str = if default != "platform" { default } else if vmtype.len > 0 { vmtype } else if os == "darwin" { "vz" } else { "qemu" }
-	let options = boxery.js.str_list(get(rd, "options"))
-	let limits = get(get(rd, "platforms"), runtime)
-	let supported = items(get(d, "supported")).any({ p => matches(p, os, arch) }) && options.any({ o => o == runtime }) && (limits is .Null || items(limits).any({ p => matches(p, os, arch) }))
-	let tested = items(get(d, "tested")).any({ t => matches(get(t, "host"), os, arch) && boxery.js.str_of(t, "runtime") == runtime })
+	let (supported, tested) = platform_status(d, os, arch, runtime)
 	let node = node_path(rt)
 	let requirements: Vec<std.json.Value> = []
 	let facts: Map<str, bool> = Map.new()

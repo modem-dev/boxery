@@ -1,0 +1,231 @@
+/// boxery runners once: one GitHub Actions runner on a pool VM for one job, registered with this machine's gh
+/// login (docs/github-runners.md). The host leases the VM and runs the runner (boxery-host runners __once)
+/// but never gets a GitHub credential: only the runner's single-use JIT config, on its stdin (never argv or a
+/// file). Its stdin: that config, then a heartbeat every few seconds; closing it (Ctrl-C, or this process
+/// dying) makes the host stop the runner and release the VM, which resets it. Its stdout: `register VM NAME
+/// LABELS`, `started`, then the outcome (exited | stopped | lost | failed); EOF once the host is done.
+namespace boxery.cli
+
+priv const REPLY: str = "\"\\(.runner.id) \\(.encoded_jit_config)\""
+
+/// A gh call under way: its stdout is collected by the caller's loop, its stderr for errors.
+priv enum GhFor { Register { name: str }, Busy }
+priv struct Gh { what: GhFor, s: boxery.proc.Started, out: Vec<u8> = Vec.new(), err: Vec<u8> = Vec.new() }
+priv struct Said { code: i32, out: str, err: str }
+
+priv fn gh_argv(args: Vec<str>) -> Vec<str> { let v: Vec<str> = ["gh"]; v.append_cloned(args); v }
+priv fn gh(args: Vec<str>) -> Said needs { boxery.Sys } {
+	match try boxery.proc.run(.{ argv: gh_argv(args), env: boxery.env_list(boxery.env_vars()), stderr: .Capture }) {
+		.Ok(d) => Said { code: if d.signal > 0 { 1 } else { d.code }, out: boxery.utf8(d.stdout), err: boxery.utf8(d.stderr) },
+		.Err(_) => Said { code: 127, out: "", err: "cannot run gh" },
+	}
+}
+priv fn gh_start(what: GhFor, args: Vec<str>, input: str) -> Option<Gh> needs { boxery.Sys } {
+	let .Ok(s) = try boxery.proc.start(.{ argv: gh_argv(args), env: boxery.env_list(boxery.env_vars()), stdin: if input.len > 0 { boxery.proc.In.Text { text: "" } } else { boxery.proc.In.Null }, stderr: .Capture }) else { return .None }
+	if input.len > 0 { boxery.write_fd(s.stdin, input); boxery.proc.close_raw(s.stdin) }
+	.Some(Gh { what: what.clone(), s })
+}
+/// The first lines of gh's error, printable.
+priv fn gh_error(err: str) -> str {
+	let bytes: Vec<u8> = []
+	for i in 0..err.len { let b = err.byte(i); if b >= 32 || b == 9 || b == 10 { bytes.push(b) } }
+	let lines = [l.clone() for l in std.text.split(boxery.utf8(bytes), "\n")]
+	let n = if lines.len() > 3 { 3 } else { lines.len() }
+	boxery.utf8_cut(std.text.join([lines[i].clone() for i in 0..n], " "), 300)
+}
+priv fn only(s: str, extra: str) -> bool {
+	for i in 0..s.len { let b = s.byte(i); if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && !boxery.has_byte(extra, b) { return false } }
+	true
+}
+priv fn positive(s: str) -> bool { s.len > 0 && boxery.is_digits(s) && !s.starts_with("0") }
+
+priv struct Once {
+	api: str, group: str,
+	fd: i32, // the host's stdin; -1 once closed
+	stops: i64 = 0, id: str = "", name: str = "", vm: str = "", failed: bool = false, outcome: str = "",
+	busy: bool = false, started: bool = false, calls: Vec<Gh> = Vec.new(),
+}
+priv fn Once.close(mut o: Once) needs { boxery.Sys } { if o.fd >= 0 { boxery.proc.close_raw(o.fd); o.fd = -1 } }
+priv fn Once.send(mut o: Once, text: str) needs { boxery.Sys } { if o.fd >= 0 { boxery.write_fd(o.fd, text) } }
+/// Delete the registration on every way out (gone already after a job: a JIT runner deregisters itself). → was it?
+priv fn Once.unregister(mut o: Once) -> bool needs { boxery.Sys } {
+	if o.id.len == 0 { return false }
+	let r = gh(["api", "-X", "DELETE", "${o.api}/${o.id}"])
+	o.id = ""
+	if r.code == 0 { if o.outcome != "exited" { note("==> deleted runner registration ${o.name}") }; return false }
+	if r.err.contains("HTTP 404") { return true }
+	warn("could not delete runner ${o.name} (${gh_error(r.err)}); GitHub removes offline runners by itself")
+	false
+}
+/// register VM NAME LABELS: register the runner with gh, whose answer goes to the host as "ID JITCONFIG". Without
+/// one, close the host's stdin: it gives the VM back.
+priv fn Once.register(mut o: Once, rest: str) needs { boxery.Sys } {
+	let w = [p.clone() for p in std.text.split(rest, " ")]
+	let (v, n, l) = (at(w, 0), at(w, 1), at(w, 2))
+	if !boxery.is_name(v) || !n.starts_with("boxery-local-") || !only("$n$l", "._,-") || l.len == 0 {
+		warn("unexpected answer from the host: register $rest")
+		o.failed = true
+		o.close()
+		return
+	}
+	o.vm = v.clone()
+	if o.fd < 0 { return } // stopping already
+	note("==> $v: registering runner $n (labels $l)")
+	let body = boxery.js.obj([("name", boxery.js.s(n)), ("runner_group_id", boxery.js.n(std.text.parse_i64(o.group) ?? 1)), ("labels", boxery.js.strs([x.clone() for x in std.text.split(l, ",")])), ("work_folder", boxery.js.s("_work"))])
+	let g = gh_start(.Register { name: n.clone() }, ["api", "-X", "POST", "${o.api}/generate-jitconfig", "--input", "-", "--jq", REPLY], body.encode())
+	if g is .Some(call) { o.calls.push(call.clone()) } else { o.registered(n, Said { code: 127, out: "", err: "cannot run gh" }) }
+}
+priv fn Once.registered(mut o: Once, name: str, r: Said) needs { boxery.Sys } {
+	let w = if r.code == 0 { [p.clone() for p in std.text.split(r.out.trim(), " ")] } else { [] }
+	let (rid, jit) = (at(w, 0), at(w, 1))
+	if rid.len == 0 || !boxery.is_digits(rid) || jit.len == 0 || !only(jit, "+/=") {
+		if o.stops == 0 {
+			warn("GitHub didn't register the runner: ${gh_error(r.err)}")
+			warn("registering a runner needs admin rights on ${boxery.before(o.api, "/actions/runners")}; for an organization's: gh auth refresh -s admin:org")
+		}
+		o.failed = true
+		o.close()
+		return
+	}
+	o.id = rid.clone() // registered: from here on, every way out deletes it
+	o.name = name.clone()
+	o.send("$rid $jit\n")
+}
+priv fn Once.line(mut o: Once, l: str) needs { boxery.Sys } {
+	if l.starts_with("register ") { o.register(l[9..l.len].clone()) }
+	else if l == "started" { o.started = true; note("==> ready: a job with runs-on: [self-hosted, boxery] gets it (Ctrl-C to stop)") }
+	else if l == "exited" || l == "stopped" || l == "lost" || l == "failed" { o.outcome = l.clone() }
+}
+/// The finished gh call at I.
+priv fn Once.answered(mut o: Once, i: u64) needs { boxery.Sys } {
+	let g = o.calls[i].clone()
+	let _ = try o.calls.remove(i)
+	let e = boxery.proc.wait(g.s.pid, false) ?? boxery.proc.Ended { code: 1, signal: 0 }
+	let r = Said { code: if e.signal > 0 { 1 } else { e.code }, out: boxery.utf8(g.out), err: boxery.utf8(g.err) }
+	match g.what {
+		.Register { name } => o.registered(name, r),
+		.Busy => if r.out.trim() == "true" && !o.busy { o.busy = true; note("==> ${o.name} is running a job") },
+	}
+}
+priv fn readable(fd: i32) -> std.os.PollFd { std.os.PollFd { fd, events: std.os.POLLIN, revents: 0 } }
+priv fn read_into(fd: i32, mut into: Vec<u8>, mut chunk: buf<u8>) -> bool needs { boxery.Sys } {
+	let n: i64 = std.os.Libc.read(fd, mut chunk.view_of_mut()) ?? 0
+	if n <= 0 { return false }
+	into.push_bytes(chunk.view_of()[0..n.to_u64()])
+	true
+}
+
+pub fn runners_once(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let (repo, org, vms, labels, group): (str, str, str, str, str) = ("", "", "", "", "")
+	let use = boxery.help.usage(cli_help(), "runners", "once", "")
+	let i: u64 = 0
+	while i < args.len() {
+		let (f, v) = (args[i].clone(), at(args, i + 1))
+		if f == "-h" || f == "--help" { say("$use\n"); return }
+		if !["--repo", "--org", "--vms", "--labels", "--group"].any({ k => f == k }) { fail bad_use("unknown argument: $f\n$use") }
+		if v.len == 0 { fail bad_use("$f needs a value\n$use") }
+		match f { "--repo" => { repo = v }, "--org" => { org = v }, "--vms" => { vms = v }, "--labels" => { labels = v }, _ => { group = v } }
+		i = i + 2
+	}
+	if repo.len > 0 && org.len > 0 { fail bad_use("pass one of --repo OWNER/REPO or --org ORG") }
+	if !only(org, "-") { fail boxery.err("invalid organization: $org") }
+	if group.len == 0 { group = "1" }
+	else if !positive(group) { fail boxery.err("--group must be a runner group id (1 = Default)") }
+	else if org.len == 0 { fail boxery.err("--group is for --org (a repository's runners are in its Default group)") }
+	if !only(labels, "._,-") { fail boxery.err("invalid --labels: $labels (L,... with [A-Za-z0-9._-])") }
+	for v in std.text.split(vms, ",") { if v.len > 0 && !boxery.is_name(v) { fail boxery.err("invalid VM name: $v") } }
+	if boxery.proc.lookup("gh", boxery.env_list(boxery.env_vars())) is .None { fail boxery.err("local runners use the GitHub CLI: install gh (https://cli.github.com), then run: gh auth login") }
+	let gh_host = boxery.env("GH_HOST")
+	if gh_host.len == 0 { gh_host = "github.com" }
+	if gh(["auth", "status", "--hostname", gh_host.clone()]).code != 0 { fail boxery.err("gh is not logged in to $gh_host: run gh auth login (local runners use your gh login)") }
+	if repo.len == 0 && org.len == 0 {
+		let r = gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])
+		repo = r.out.trim()
+		if r.code != 0 || repo.len == 0 { fail boxery.err("no GitHub repository here: run this in a clone of one, or pass --repo OWNER/REPO (or --org ORG)") }
+	}
+	if repo.len > 0 {
+		let (owner, name) = (boxery.before(repo, "/"), boxery.after(repo, "/"))
+		if owner.len == 0 || name.len == 0 || !only("$owner$name", "._-") { fail boxery.err("invalid repository: $repo (OWNER/REPO)") }
+	}
+	let api = if repo.len > 0 { "repos/$repo/actions/runners" } else { "orgs/$org/actions/runners" }
+	// Seconds between asking GitHub whether the runner has a job.
+	let every = boxery.env("BOXERY_RUNNERS_BUSY_POLL")
+	let poll_ms: u64 = if positive(every) { (std.text.parse_i64(every) ?? 10).to_u64() * 1000 } else { 10000 }
+
+	note("==> local runner for ${if repo.len > 0 { repo.clone() } else { "organization $org" }}, with your gh login (nothing is stored on the host)")
+	let words: Vec<str> = ["runners", "__once"]
+	if vms.len > 0 { words.append_move(["--vms", vms.clone()]) }
+	if labels.len > 0 { words.append_move(["--labels", labels.clone()]) }
+	let (argv, env) = boxery.core.host_command(x.c.host, x.c.config, x.c.client, words)?
+	let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.sys.SIG_IGN)
+	let watch = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch { std.sys.IoError { .. } => { fail boxery.err("cannot watch signals") } }
+	let r = try once(Once { api, group, fd: -1 }, argv, env, poll_ms, watch)
+	let _ = try std.sys.Signals.close(move watch)
+	r?
+}
+
+priv fn once(start: Once, argv: Vec<str>, env: Map<str, str>, poll_ms: u64, watch: std.sys.SignalWatcher) needs { boxery.Sys } fails { boxery.Fail } {
+	let o = start.clone()
+	let .Ok(host) = try boxery.proc.start(.{ argv: argv.clone(), env: boxery.env_list(env), stdin: .Text { text: "" } }) else { fail boxery.err("cannot run ${argv[0]}: not found") }
+	o.fd = host.stdin
+	let watch_fd: i32 = if std.sys.Signals.poll_fd(watch) is .Some(f) { f.raw_fd() } else { -1 }
+	let chunk = std.buf.filled<u8>(65536, 0u8)
+	let text: Vec<u8> = []
+	let out = host.stdout
+	let abandon = false
+	let beat = boxery.mono_ms() + 5000
+	let ask = boxery.mono_ms() + poll_ms
+	// Until the host is done and no registration is under way (one that succeeds must be deleted).
+	while out >= 0 || o.calls.any({ g => g.what is .Register { .. } }) {
+		let now = boxery.mono_ms()
+		if now >= beat { o.send("\n"); beat = now + 5000 }
+		if now >= ask {
+			ask = now + poll_ms
+			// Is it on a job yet? Until it is (the host can't ask: it has no GitHub credential).
+			if o.started && !o.busy && o.stops == 0 && o.id.len > 0 && o.calls.len() < 6 { // (the poll below holds 16)
+				if gh_start(.Busy, ["api", "${o.api}/${o.id}", "--jq", ".busy"], "") is .Some(g) { o.calls.push(g.clone()) }
+			}
+		}
+		let next = if ask < beat { ask } else { beat }
+		let set = std.os.poll_batch(watch_fd, std.os.POLLIN)
+		set.items[1] = readable(out)
+		for k in 0..o.calls.len() { set.items[2 + k * 2] = readable(o.calls[k].s.stdout); set.items[3 + k * 2] = readable(o.calls[k].s.stderr) }
+		let _ = std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(2 + 2 * o.calls.len()), if next > now { (next - now).to_i32() } else { 0 }) ?? 0
+		if set.items[0].revents != 0 && boxery.signal_pending(watch) > 0 {
+			o.stops = o.stops + 1
+			if o.stops == 1 { o.close(); note("==> stopping the runner${if o.vm.len > 0 { " and giving ${o.vm} back" } else { "" }}") }
+			else { abandon = true; boxery.proc.close_raw(out); out = -1; continue } // a second Ctrl-C: don't wait for the host (it cleans up anyway)
+		}
+		// (Calls first: their places in the set are by index, and a line may add one.)
+		let finished: Vec<u64> = []
+		for k in 0..o.calls.len() {
+			let at = 2 + k * 2
+			if set.items[at].revents != 0 && !read_into(o.calls[k].s.stdout, mut o.calls[k].out, mut chunk) { boxery.proc.close_raw(o.calls[k].s.stdout); o.calls[k].s.stdout = -1 }
+			if set.items[at + 1].revents != 0 && !read_into(o.calls[k].s.stderr, mut o.calls[k].err, mut chunk) { boxery.proc.close_raw(o.calls[k].s.stderr); o.calls[k].s.stderr = -1 }
+			if o.calls[k].s.stdout < 0 && o.calls[k].s.stderr < 0 { finished.push(k) }
+		}
+		for j in 0..finished.len() { o.answered(finished[finished.len() - 1 - j]) }
+		if out >= 0 && set.items[1].revents != 0 {
+			if !read_into(out, mut text, mut chunk) { boxery.proc.close_raw(out); out = -1; text.push(10) }
+			let all = boxery.utf8(text)
+			let from: u64 = 0
+			while (try all.find_from("\n", from)) is .Ok(nl) {
+				let l = all[from..nl].clone()
+				o.line(if l.ends_with("\r") { l[0..l.len - 1].clone() } else { l })
+				from = nl + 1
+			}
+			text = []
+			text.push_bytes(all[from..all.len])
+		}
+	}
+	if !abandon && !o.failed { let _ = boxery.proc.wait(host.pid, false) }
+	let gone = o.unregister()
+	o.close()
+	if o.failed && !abandon { let _ = boxery.proc.wait(host.pid, false) } // it gives the VM back
+	if boxery.signal_pending(watch) > 0 { o.stops = o.stops + 1 }
+	if o.stops > 0 { note("==> stopped"); fail quit(130) }
+	if o.outcome == "exited" && (gone || o.busy) { note("==> done: ${o.name} ran its job; ${o.vm} is reset"); return }
+	if o.outcome == "exited" { warn("${o.name} exited without running a job (its registration is deleted)") }
+	else if !o.failed { warn("the local runner ended early${if o.outcome.len > 0 { " (${o.outcome})" } else { "" }}; see above") }
+	fail quit(1)
+}
