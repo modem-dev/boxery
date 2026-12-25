@@ -1,0 +1,99 @@
+/// boxery grant | revoke | grants | agent-forward, and the approval new --grant and fork --grants need. The
+/// operations are boxery.core's (shared with vm_grant); this front-end owns the person in the loop: every new
+/// grant is shown on the controlling terminal (/dev/tty) and needs a yes, unless the selected profile's config
+/// says GRANT_CONFIRM=off (read from the file literally, never from the environment).
+namespace boxery.cli
+
+priv fn refuse_openshell(x: Cx) needs { boxery.Sys } fails { boxery.Fail } { if boxery.core.host_backend(x.c.host) == "openshell" { fail boxery.err(boxery.core.OPENSHELL_GRANTS) } }
+
+/// GRANT_CONFIRM=off, the last such line of the profile's config, literally.
+priv fn unattended(x: Cx) -> bool needs { boxery.Sys } {
+	let last: str = ""
+	for l in std.text.split(boxery.fs.read("${x.c.host.dir}/config") ?? "", "\n") { let t = std.text.trim_start(l.clone()); if t.starts_with("GRANT_CONFIRM=") { last = t[14..t.len].clone() } }
+	for word in ["off", "'off'", "\"off\""] {
+		if !last.starts_with(word) { continue }
+		let rest = last[word.len..last.len].trim()
+		if rest.len == 0 || rest.starts_with("#") { return true }
+	}
+	false
+}
+/// Ask the person at this terminal to approve SPECS for VM; a no ends the command.
+priv fn ask(x: Cx, vm: str, specs: Vec<boxery.core.Spec>) needs { boxery.Sys } fails { boxery.Fail } {
+	let prompt = std.text.join([boxery.core.grant_prompt(x.c, vm, g, "") for g in specs], "\n\n")
+	if unattended(x) { return }
+	let tty: i32 = std.os.Libc.open("/dev/tty", 2, 0) ?? -1
+	if tty < 0 {
+		let lines = [hint_at(x.c.host.name, "access grant", boxery.core.grant_args("grant", vm, g)) for g in specs]
+		fail boxery.err("grants need a person. Ask the user to run the command below, or use vm_grant:\n${std.text.join(lines, "\n")}")
+	}
+	blocked_on_person(x)
+	boxery.write_fd(tty, "$prompt\n\nAllow access? [y/N] ")
+	let answer: str = ""
+	loop {
+		let c = boxery.read_fd(tty, 1, false)
+		if c.len == 0 || c == "\n" { break }
+		answer.push(c)
+		continue
+	}
+	boxery.proc.close_raw(tty)
+	unblocked(x)
+	let a = if answer.ends_with("\r") { answer[0..answer.len - 1].clone() } else { answer.clone() }
+	if a != "y" && a != "Y" && a != "yes" && a != "YES" { fail boxery.err("grant declined; nothing was granted") }
+}
+/// Validate and approve SPEC words for VM (new --grant, grant).
+pub fn confirm(x: Cx, vm: str, words: Vec<str>) -> Vec<boxery.core.Spec> needs { boxery.Sys } fails { boxery.Fail } {
+	refuse_openshell(x)?
+	let specs = boxery.core.parse_grant_args(x.c, words)?
+	ask(x, vm, specs)?
+	specs
+}
+/// fork --grants: SRC's grants, revalidated and approved for each DST (none if SRC has none).
+pub fn confirm_copy(x: Cx, src: str, dsts: Vec<str>) -> Vec<boxery.core.Spec> needs { boxery.Sys } fails { boxery.Fail } {
+	if boxery.core.list_grants(x.c, src)?.len() == 0 { return [] }
+	refuse_openshell(x)?
+	let specs = boxery.core.stored_specs(x.c, src)?
+	for d in dsts { ask(x, d, specs)? }
+	specs
+}
+
+/// grant NAME SPEC... [--cmd CMD] …
+pub fn grant_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let vm = need_vm(args, 0)?
+	let specs = confirm(x, vm, from(args, 1))?
+	say(boxery.core.add_grants(x.c, vm, specs)?)
+}
+/// revoke NAME SPEC...|all
+pub fn revoke_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } { say(boxery.core.revoke_grants(x.c, need_vm(args, 0)?, from(args, 1))?) }
+
+/// grants NAME [apply [--quiet] | --json]
+pub fn grants_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let vm = need_vm(args, 0)?
+	if args.len() < 2 { say(boxery.core.format_grants(vm, boxery.core.vm_grants(x.c, vm)?)); return }
+	match args[1] {
+		"apply" => {
+			need_host(x)?
+			refuse_openshell(x)?
+			let out = boxery.core.apply_grants(x.c, vm)?
+			if at(args, 2) != "--quiet" { say(out); return }
+			for l in std.text.split(out, "\n") { if l.starts_with("boxery:") { note(l.clone()) } }
+		},
+		"--json" => say(boxery.js.list([boxery.core.grant_json(g) for g in boxery.core.vm_grants(x.c, vm)?]).encode()),
+		_ => { fail usage(x, "grants") },
+	}
+}
+/// agent-forward NAME on|off
+pub fn agent_forward(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	if args.len() != 2 || (args[1] != "on" && args[1] != "off") { fail usage(x, "agent-forward") }
+	need_host(x)?
+	if args[1] == "on" { grant_command(x, [args[0].clone(), "ssh-agent"])? } else { revoke_command(x, [args[0].clone(), "ssh-agent"])? }
+}
+
+/// Before a connection that needs them (ssh, attach, run --bg): push VM's pushed grants again (they live in
+/// tmpfs). Quiet but for warnings; never fails the command.
+pub fn reapply_quiet(x: Cx, vm: str) needs { boxery.Sys } {
+	let log = boxery.core.Log { direct: true }
+	if boxery.core.host_backend(x.c.host) != "openshell" { boxery.core.reapply_pushed(x.c, vm, false, false, mut log); return }
+	// (On OpenShell, stored pushed grants only earn the warning that it manages credentials itself.)
+	let had = boxery.core.list_grants(x.c, vm) ?? Vec<boxery.core.Grant>.new()
+	if had.any({ g => g.kind != "ssh-agent" }) { warn(boxery.core.OPENSHELL_GRANTS) }
+}

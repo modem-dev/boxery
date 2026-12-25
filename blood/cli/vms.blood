@@ -1,0 +1,287 @@
+/// The CLI's VM commands: making, sizing and powering VMs, and working in one over ssh.
+namespace boxery.cli
+
+/// One of the size flags' values into SIZE; false when ARGS[I] isn't one.
+priv fn size_flag(args: Vec<str>, i: u64, mut size: boxery.core.Size) -> bool fails { boxery.Fail } {
+	let a = args[i].clone()
+	if a != "--shape" && a != "--cpus" && a != "--mem" && a != "--disk" { return false }
+	let v = value(args, i)?
+	if a == "--shape" { if !boxery.is_name(v) { fail boxery.err("invalid shape name: $v") }; size.shape = v; return true }
+	if !boxery.is_digits(v) { fail boxery.err("$a must be a number") }
+	if a == "--cpus" { size.cpus = v } else if a == "--mem" { size.mem = v } else { size.disk = v }
+	true
+}
+
+/// new NAME [--shape S] [--cpus N --mem MiB --disk GiB] [--from IMAGE] [--headless [--layers L,...]] [--grant SPEC]... [--agent-forward]
+pub fn new_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name: str = ""
+	let n = boxery.core.NewVm {}
+	let specs: Vec<str> = []
+	let i: u64 = 0
+	while i < args.len() {
+		let a = args[i].clone()
+		if size_flag(args, i, mut n.size)? { i = i + 2; continue }
+		match a {
+			"--from" => { let v = value(args, i)?; if !boxery.is_image(v) { fail boxery.err("invalid image name: $v (use VM@SNAP)") }; n.from = v; i = i + 1 },
+			"--grant" => { specs.push(value(args, i)?); i = i + 1 },
+			"--agent-forward" => specs.push("ssh-agent"),
+			"--headless" => { n.headless = true },
+			"--auto-delete" => { n.auto_delete = true },
+			"--layers" => {
+				let v = value(args, i)?
+				let ok = v.len > 0
+				for j in 0..v.len { let b = v.byte(j); if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != 44 && b != 45 { ok = false } }
+				if !ok { fail boxery.err("invalid layer list: $v") }
+				n.layers = v
+				i = i + 1
+			},
+			_ => { if a.starts_with("-") { fail bad_use("unknown flag $a") }; name = a.clone() },
+		}
+		i = i + 1
+	}
+	let _ = need_vm([name.clone()], 0)?
+	// Validate and approve the whole batch before creating anything.
+	if specs.len() > 0 { n.grants = confirm(x, name, specs)? }
+	let log = boxery.core.Log { direct: true }
+	let _ = lifecycle(try boxery.core.new_vm(x.c, name, n, boxery.core.pass_through(), mut log))?
+}
+
+/// fork SRC DST... [--shape S] [--cpus N --mem MiB --disk GiB] [--grants]
+pub fn fork_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let names: Vec<str> = []
+	let size = boxery.core.Size {}
+	let copy_grants = false
+	let i: u64 = 0
+	while i < args.len() {
+		if size_flag(args, i, mut size)? { i = i + 2; continue }
+		if args[i] == "--grants" { copy_grants = true }
+		else if args[i].starts_with("-") { fail bad_use("unknown flag ${args[i]}") }
+		else { names.push(need_vm(args, i)?) }
+		i = i + 1
+	}
+	if names.len() < 2 { fail usage(x, "fork") }
+	let dsts = from(names, 1)
+	let grants = if copy_grants { confirm_copy(x, names[0], dsts)? } else { Vec<boxery.core.Spec>.new() }
+	let log = boxery.core.Log { direct: true }
+	let _ = lifecycle(try boxery.core.fork_vm(x.c, names[0], dsts, size, grants, boxery.core.pass_through(), mut log))?
+}
+
+pub fn power_command(x: Cx, cmd: str, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let n = need_vm(args, 0)?
+	let how = boxery.core.pass_through()
+	let log = boxery.core.Log { direct: true }
+	let _ = lifecycle(if cmd == "start" { try boxery.core.start_vm(x.c, n, how, mut log) } else if cmd == "stop" { try boxery.core.stop_vm(x.c, n, how) } else { try boxery.core.rm_vm(x.c, n, how) })?
+}
+/// auto-delete NAME [DAYS|off]
+pub fn auto_delete_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let w: Vec<str> = ["auto-delete", need_vm(args, 0)?]
+	if args.len() > 1 {
+		let d = args[1].clone()
+		if args.len() > 2 || (d != "off" && (!boxery.is_digits(d) || d.len > 3 || d.starts_with("0"))) { fail usage(x, "auto-delete") }
+		w.push(d)
+	}
+	host_pass(x, w)?
+}
+pub fn resize_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let n = need_vm(args, 0)?
+	let size = boxery.core.Size {}
+	if args.len() < 2 { fail usage(x, "resize") }
+	let i: u64 = 1
+	while i < args.len() {
+		if i + 1 >= args.len() { fail usage(x, "resize") }
+		match args[i] { "--cpus" => { size.cpus = args[i + 1].clone() }, "--mem" => { size.mem = args[i + 1].clone() }, "--disk" => { size.disk = args[i + 1].clone() }, _ => { fail usage(x, "resize") } } // (the host checks the values)
+		i = i + 2
+	}
+	let log = boxery.core.Log { direct: true }
+	let _ = lifecycle(try boxery.core.resize_vm(x.c, n, size, boxery.core.pass_through(), mut log))?
+}
+
+// ---------------------------------------------------------------- in a VM
+
+/// The bytes of ARGS[I..], a tail of the command line: its own bytes for them, else their UTF-8.
+priv fn raw_tail(x: Cx, args: Vec<str>, i: u64) -> Vec<Vec<u8>> {
+	let n = args.len() - i
+	let out: Vec<Vec<u8>> = []
+	for j in 0..n {
+		let own = if x.raw.len() >= n { x.raw[x.raw.len() - n + j].clone() } else { Vec<u8>.new() }
+		if boxery.utf8(own) == args[i + j] { out.push(own) } else { let b: Vec<u8> = []; b.push_bytes(args[i + j]); out.push(b) }
+	}
+	out
+}
+priv fn bytes_of(s: str) -> Vec<u8> { let b: Vec<u8> = []; b.push_bytes(s); b }
+/// B as one literal shell word, byte for byte.
+priv fn literal_bytes(b: [u8]) -> Vec<u8> {
+	let out: Vec<u8> = [39]
+	for c in b { if c == 39 { out.push_bytes("'\\''") } else { out.push(c) } }
+	out.push(39)
+	out
+}
+/// run's remote command line, as bytes: in CWD (none: ~/project if it is there), ARGV exactly as given.
+priv fn run_line(argv: Vec<Vec<u8>>, cwd: Vec<u8>) -> Vec<u8> {
+	let line: Vec<u8> = []
+	if cwd.len() == 0 { line.push_bytes("cd ~/project 2>/dev/null; ") }
+	else {
+		let home_dir = cwd[0] == 126 && (cwd.len() == 1 || cwd[1] == 47)
+		line.push_bytes("cd -- ")
+		if cwd[0] == 47 { line.push_bytes(literal_bytes(cwd.view_of()).view_of()) }
+		else if home_dir && cwd.len() == 1 { line.push_bytes("\"$$HOME\"") }
+		else {
+			line.push_bytes("\"$$HOME\"/")
+			let rest: Vec<u8> = []
+			if home_dir { rest.push_bytes(cwd.view_of()[2..cwd.len()]) } else { rest.push_bytes("project/"); rest.push_bytes(cwd.view_of()) }
+			line.push_bytes(literal_bytes(rest.view_of()).view_of())
+		}
+		line.push_bytes(" && ")
+	}
+	for i in 0..argv.len() { if i > 0 { line.push(32) }; line.push_bytes(literal_bytes(argv[i].view_of()).view_of()) }
+	line
+}
+
+/// run [--bg] NAME [--bg] [--cwd DIR] [--] CMD [ARG...]
+pub fn run_command(x: Cx, given: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let bg = at(given, 0) == "--bg"
+	let args = if bg { from(given, 1) } else { given.clone() }
+	if args.len() == 0 || is_help(args[0]) {
+		show_help(["run"])?
+		if args.len() == 0 { fail quit(USAGE) }
+		return
+	}
+	let name = need_vm(args, 0)?
+	let run_usage = usage_of(x.route, "run", "", "a shell line: ${hint(x, "run", [name.clone(), "bash", "-c", "A | B"])}; see: ${hint(x, "help", ["run"])}")
+	let cwd: Vec<u8> = []
+	let i: u64 = 1
+	while i < args.len() {
+		if args[i] == "--cwd" { if at(args, i + 1).len == 0 { fail run_usage }; cwd = raw_tail(x, args, i + 1)[0].clone(); i = i + 1 }
+		else if args[i] == "--bg" { bg = true }
+		else if args[i] == "--" { i = i + 1; break }
+		else { break }
+		i = i + 1
+	}
+	if i >= args.len() { fail run_usage }
+	let argv = from(args, i)
+	let raw = raw_tail(x, args, i)
+	if bg {
+		reapply_quiet(x, name)
+		let id = start_job(x, name, raw, cwd)?
+		say(id)
+		note("boxery: started $id on $name   logs: ${hint(x, "job logs", [name.clone(), id.clone(), "-f"])}   wait: ${hint(x, "job wait", [name.clone(), id.clone()])}")
+		literal_note(x, name, argv)
+		return
+	}
+	let bytes = run_line(raw, cwd)
+	let line = boxery.utf8(bytes)
+	// (Bytes that aren't UTF-8 go in base64: an argument of ours is text.)
+	if bytes_of(line) != bytes { line = "eval \"$$(printf %s ${boxery.b64(bytes.view_of())} | base64 -d)\"" }
+	let r = vm_ssh(x, ["$name.boxery", line], .None)?
+	// The usual mistake is a whole command line in one argument; say how to run it instead.
+	let spaced = false
+	for j in 0..argv[0].len { if std.text.is_ascii_space(argv[0].byte(j)) { spaced = true } }
+	if r.code == 127 && spaced { warn("hint: run takes the command and its arguments separately; for a shell line use: ${hint(x, "run", [name.clone(), "bash", "-c", argv[0].clone()])}") }
+	literal_note(x, name, argv)
+	exit_with(r)?
+}
+/// A literal ~ or $VAR is the one argv mistake that exits 0, so point at the shell form. Commands that take code
+/// ($NF in awk, $_ in perl, a bash -c line) are skipped.
+priv fn literal_note(x: Cx, name: str, argv: Vec<str>) needs { boxery.Sys } {
+	let prog = std.path.file_name(argv[0]) ?? argv[0].clone()
+	for p in ["bash", "sh", "dash", "zsh", "awk", "gawk", "mawk", "perl", "jq", "sed", "python", "python3", "node", "ruby"] { if prog == p { return } }
+	for a in argv {
+		let var = a.contains("$${")
+		for i in 0..a.len { if a.byte(i) == 36 && i + 1 < a.len && a.byte(i + 1) >= 65 && a.byte(i + 1) <= 90 { var = true } }
+		if a != "~" && !a.starts_with("~/") && !var { continue }
+		warn("note: ${boxery.shell_quote(a)} was passed literally (run does not expand ~ or $$VAR); to expand it in the VM: ${hint(x, "run", [name.clone(), "bash", "-c", "…"])}")
+		return
+	}
+}
+
+/// ssh NAME [cmd...]
+pub fn ssh_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = need_vm(args, 0)?
+	reapply_quiet(x, name)
+	let w: Vec<str> = ["-t", "$name.boxery"]
+	w.append_cloned(from(args, 1))
+	exit_with(vm_ssh(x, w, .None)?)?
+}
+
+/// attach NAME [pi|opencode|shell] [session]
+pub fn attach_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = need_vm(args, 0)?
+	let tool = if args.len() > 1 { args[1].clone() } else { "pi" }
+	let sess = if args.len() > 2 { args[2].clone() } else { tool.clone() }
+	let run = match tool { "pi" | "opencode" => tool.clone(), "shell" => "bash -l", _ => { fail bad_use("unknown agent: $tool (pi, opencode or shell)") } }
+	let ok = sess.len > 0
+	for i in 0..sess.len { let b = sess.byte(i); if !std.text.is_ascii_alnum(b) && b != 46 && b != 95 && b != 45 { ok = false } }
+	if !ok { fail boxery.err("invalid session name: $sess") }
+	// (Without one, tmux says only "open terminal failed: not a terminal".)
+	if boxery.CSys.isatty(0) != 1 { fail boxery.err("attach needs a terminal; for headless work use ${hint(x, "prompt", [name.clone()])} \"TASK\" or ${hint(x, "run", ["--bg", name.clone()])} CMD") }
+	reapply_quiet(x, name)
+	// tmux keeps the agent alive when you disconnect (laptop sleep, network change).
+	exit_with(vm_ssh(x, ["-t", "$name.boxery", "cd ~/project 2>/dev/null; tmux has-session -t '$sess' 2>/dev/null || tmux new-session -d -s '$sess' -c ~/project \"bash -lc '$run; exec bash -l'\"; exec tmux attach -t '$sess'"], .None)?)?
+}
+
+/// desktop NAME [--no-open]: the session's password and URL, its tunnel in this terminal.
+pub fn desktop_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = need_vm(args, 0)?
+	let d = boxery.core.prepare_desktop(x.c, name)?
+	if d.warning.len > 0 { warn(d.warning) }
+	say("==> desktop for $name at ${d.url}  (Ctrl-C to close the tunnel)")
+	let argv: Vec<str> = ["ssh"]
+	argv.append_cloned(boxery.core.tunnel_args(x.c, name, d.port))
+	exit_with(terminal(argv, x.c.config.env, Term { open: if at(args, 1) == "--no-open" { "" } else { d.url.clone() } })?)?
+}
+/// forward NAME PORT [LOCALPORT]
+pub fn forward_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = need_vm(args, 0)?
+	let rport = at(args, 1)
+	let lport = if args.len() > 2 { args[2].clone() } else { rport.clone() }
+	if !boxery.is_digits(rport) || rport.len > 5 || !boxery.is_digits(lport) || lport.len > 5 { fail usage(x, "forward") }
+	say("==> localhost:$lport -> $name:$rport  (Ctrl-C to stop)")
+	exit_with(vm_ssh(x, ["-N", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes", "-L", "127.0.0.1:$lport:127.0.0.1:$rport", "$name.boxery"], .None)?)?
+}
+
+/// sessions NAME [--json]
+pub fn sessions_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = need_vm(args, 0)?
+	if args.len() < 2 { exit_with(vm_ssh(x, ["$name.boxery", "tmux ls 2>/dev/null || echo \"(no tmux sessions)\""], .None)?)?; return }
+	if args[1] != "--json" { fail usage(x, "sessions") }
+	let (code, out) = vm_ssh_capture(x, ["$name.boxery", "tmux ls -F '#{session_name}\t#{session_windows}\t#{session_created}\t#{session_attached}' 2>/dev/null; true"], .None, true)
+	if code != 0 { fail boxery.err("cannot reach $name") }
+	let rows: Vec<std.json.Value> = []
+	for l in boxery.lines(out) {
+		let f = std.text.split(l, "\t")
+		let clean: Vec<u8> = []
+		for i in 0..f[0].len { let b = f[0].byte(i); if b >= 32 || b == 0 || b == 9 || b == 10 { clean.push(b) } }
+		let attached = f.len() > 3 && f[3].len > 0 && f[3] != "0"
+		rows.push(boxery.js.obj([("name", boxery.js.s(boxery.utf8(clean))), ("windows", whole(if f.len() > 1 { f[1].clone() } else { "" })), ("created", whole(if f.len() > 2 { f[2].clone() } else { "" })), ("attached", boxery.js.b(attached))]))
+	}
+	say(boxery.json_array(rows))
+}
+priv fn whole(v: str) -> std.json.Value {
+	let d = if v.starts_with("-") { v[1..v.len].clone() } else { v.clone() }
+	if boxery.is_digits(d) { boxery.js.nopt((try std.text.parse_i64(v)).ok()) } else { boxery.js.null() }
+}
+
+/// prompt NAME "task": a headless pi task, started as a background job (pi -p TASK in ~/project).
+pub fn prompt_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = need_vm(args, 0)?
+	let task = std.text.join(from(args, 1), " ")
+	if task.len == 0 { fail usage(x, "prompt") }
+	need_pi_grant(x, name)?
+	// A job, like run --bg: job ls, job logs -f, job wait (it exits with pi's status) and job kill work on it.
+	let id = start_job(x, name, [bytes_of("pi"), bytes_of("-p"), bytes_of(task)], Vec.new())?
+	say("started $id on $name — wait: ${hint(x, "job wait", [name.clone(), id.clone()])}   logs: ${hint(x, "job logs", [name.clone(), id.clone(), "-f"])}")
+}
+/// A VM has no LLM access until it is granted, and pi without it fails at once: say so before starting a task,
+/// with the grant to ask for. (OpenShell provides LLM access itself.)
+priv fn need_pi_grant(x: Cx, name: str) needs { boxery.Sys } fails { boxery.Fail } {
+	if boxery.core.host_backend(x.c.host) == "openshell" { return }
+	// pi's settings (the user's, then the project's) and its models, each after a \036: whatever a login script
+	// prints first is before them.
+	let (code, out) = vm_ssh_capture(x, ["$name.boxery", "for f in ~/.pi/agent/settings.json ~/project/.pi/settings.json ~/.pi/agent/models.json; do printf '\\036'; cat \"$$f\" 2>/dev/null; done; true"], .None, true)
+	if code != 0 { fail quit(code) } // (ssh said why)
+	let p = std.text.split(out, "\u{1e}")
+	let n = p.len()
+	if n < 3 { return }
+	let spec = boxery.core.missing_pi_grant(x.c, name, p[n - 3].clone(), p[n - 2].clone(), p[n - 1].clone())?
+	if spec.len > 0 { fail boxery.err("pi in $name needs $spec, which $name has not been granted; grant it first: ${hint(x, "access grant", [name.clone(), spec.clone()])}") }
+}

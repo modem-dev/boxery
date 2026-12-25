@@ -1,0 +1,65 @@
+/// boxery acquire | renew | release | leases. Output, --json and exit codes: docs/cli.md.
+namespace boxery.cli
+
+/// Like `date`: the local format people read elsewhere in the CLI.
+priv fn local_date(t: i64) -> str needs { boxery.Sys } {
+	for args in [["-d", "@$t"], ["-r", "$t"]] {
+		let r = try boxery.proc.run(.{ argv: ["date", args[0].clone(), args[1].clone()], env: boxery.env_list(boxery.env_vars()), stderr: .Null })
+		if r is .Ok(d) && d.code == 0 { return boxery.utf8(d.stdout).trim() }
+	}
+	"$t"
+}
+/// The host's own messages are shown as they come.
+priv fn shown() -> boxery.core.Call { .{ timeout_ms: 0, stderr: .Inherit } }
+
+/// Text listing of a profile's locally held leases.
+pub fn lease_text(c: boxery.core.Ctx) -> str needs { boxery.Sys } {
+	let now = boxery.now_s()
+	let lines: Vec<str> = []
+	for r in boxery.core.local_leases(c) { lines.push("${pad(r.name, 16)} ${pad(if r.expires > now { "${r.expires - now}s" } else { "expired" }, 10)} ${r.id}") }
+	if lines.len() > 0 { std.text.join(lines, "\n") } else { "(no leases)" }
+}
+/// S with spaces up to WIDTH characters.
+pub fn pad(s: str, width: u64) -> str { let n = boxery.js_len(s); if n < width { "$s${std.text.repeat(" ", width - n)}" } else { s.clone() } }
+
+pub fn acquire_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let (ttl, wait, holder) = ("1800", "0", boxery.core.default_holder())
+	let i: u64 = 0
+	while i < args.len() {
+		let f = args[i].clone()
+		if f != "--ttl" && f != "--wait" && f != "--holder" { fail bad_use("unknown flag $f") }
+		let v = value(args, i)?
+		if f == "--ttl" { ttl = v } else if f == "--wait" { wait = v } else { holder = v }
+		i = i + 2
+	}
+	if !boxery.is_digits(ttl) { fail boxery.err("--ttl must be a number") }
+	if !boxery.is_digits(wait) { fail boxery.err("--wait must be a number") }
+	// Ctrl-C while the host waits: stop that call and remove the half-made key before exiting. Once the host has
+	// granted the lease it is held and recorded, so acquire reports it and exits 0.
+	let s = cancellable(x)?
+	let log = boxery.core.Log { direct: true }
+	let r = try boxery.core.acquire_lease(s.c, ttl, wait, holder, shown(), mut log)
+	let sig = s.end()
+	match r {
+		.Err(e) => { fail if sig > 0 { quit(128 + sig) } else { host_failed(e.why) } },
+		.Ok(l) => {
+			note("==> leased ${l.name} (lease ${l.id}, expires in ${l.expires - boxery.now_s()}s; renew with: ${hint(x, "lease renew", [l.name.clone()])})")
+			say("${l.name} ${l.id}")
+		},
+	}
+}
+pub fn renew_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let ttl = if at(args, 1) == "--ttl" { at(args, 2) } else { "" } // anything else is ignored
+	match try boxery.core.renew_lease(x.c, at(args, 0), ttl, shown()) {
+		.Ok(l) => say("==> renewed ${l.name} until ${local_date(l.expires)}"),
+		.Err(e) => { fail if e.from_host { boxery.err("renew failed (lease expired or released?)") } else { host_failed(e.why) } }, // local problems: say what they are
+	}
+}
+pub fn release_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let log = boxery.core.Log { direct: true }
+	match try boxery.core.release_lease(x.c, at(args, 0), shown(), mut log) { .Ok(l) => say("==> released ${l.name}"), .Err(e) => { fail host_failed(e) } }
+}
+pub fn leases_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	if args.len() > 1 || (args.len() == 1 && args[0] != "--json") { fail usage(x, "leases") }
+	say(if args.len() == 1 { boxery.json_array(boxery.core.lease_rows(x.c)) } else { lease_text(x.c) })
+}

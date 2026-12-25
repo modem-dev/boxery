@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# boxery: the controller CLI, on your machine (macOS or Linux). Entry point only: every command runs in the
+# compiled program (blood/README.md), which gets the arguments byte for byte. This shim finds it and this
+# checkout or package (through a symlink on PATH).
+set -eu
+unset CDPATH # (cd would print the directory)
+s=${BASH_SOURCE[0]}
+while [ -L "$s" ]; do d=$(cd -P "$(dirname "$s")" && pwd); s=$(readlink "$s"); case $s in /*) ;; *) s=$d/$s ;; esac; done
+root=$(cd -P "$(dirname "$s")/.." && pwd)
+export BOXERY_ROOT=$root BOXERY_SELF=${BOXERY_BIN:-$root/blood/bin/boxery}
+[ -x "$BOXERY_SELF" ] || { echo "boxery: missing $BOXERY_SELF; build it with: cd $root/blood && blood build boxery.host.main --release -o bin/boxery" >&2; exit 1; }
+exec "$BOXERY_SELF" cli "$@"

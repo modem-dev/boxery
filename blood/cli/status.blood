@@ -1,0 +1,108 @@
+/// Terminal status (OSC 7501, https://www.superlogical.com/rex/docs/build/program-status): long commands tell the
+/// terminal what they are doing, so it can show a spinner and mark a tab done or failed. Terminals ignore
+/// sequences they don't know. Only sent when stderr is a terminal (BOXERY_STATUS=1 forces it on, 0 off).
+///
+/// A reported command runs in a child of this program that shares the terminal: whatever ends the child, a
+/// signal included, this process is left to say so. The child tells it on fd 3 what an exit status can't.
+namespace boxery.cli
+
+priv fn status_enabled() -> bool needs { boxery.Sys } {
+	match boxery.env("BOXERY_STATUS") {
+		"" | "auto" => { let t = boxery.env("TERM"); boxery.CSys.isatty(2) == 1 && t.len > 0 && t != "dumb" },
+		"1" | "on" | "true" => true,
+		_ => false, // 0, off, false, and anything else that isn't a yes: a typo shouldn't turn it on
+	}
+}
+/// One report. Each replaces the whole record, so every one repeats app.
+pub fn emit(state: str, text: str, kind: str) needs { boxery.Sys } {
+	let clean: Vec<u8> = []
+	for i in 0..text.len { let b = text.byte(i); if b >= 32 && b != 127 { clean.push(b) } } // (the terminal would discard a report with control characters)
+	let msg = if clean.len() > 0 { ":msg=${boxery.b64(clean.view_of())}" } else { "" }
+	boxery.eprint("\u{1b}]7501;state=$state${if kind.len > 0 && state == "blocked" { ":kind=$kind" } else { "" }}:app=boxery$msg\u{1b}\\")
+}
+/// How a command ended: the state to report and what to say.
+priv fn outcome(cmd: str, code: i32) -> (str, str) {
+	if code == 0 { return ("done", "done") }
+	if code == 130 || code == 143 { return ("idle", "stopped") } // the user's doing, not a failure
+	// done, not idle: the wait is over and the person should look (a terminal may drop idle records)
+	if cmd == "wait" && code == WAIT_TIMEOUT { return ("done", "timed out (the job is still running)") }
+	if cmd == "wait" && code == WAIT_LOST { return ("error", "lost the job") }
+	("error", "failed (exit $code)")
+}
+/// Whether run's own options ask for a background job: --bg first, or among the options right after NAME.
+priv fn runs_in_background(args: Vec<str>) -> bool {
+	if at(args, 0) == "--bg" { return true }
+	let i: u64 = 1
+	while i < args.len() {
+		if args[i] == "--cwd" { i = i + 2; continue }
+		return args[i] == "--bg"
+	}
+	false
+}
+/// Does this invocation report, and which argument names its VM (-1: none)?
+priv fn reports(cmd: str, args: Vec<str>) -> Option<i64> {
+	match cmd {
+		"new" | "start" | "stop" | "resize" | "fork" | "patch" | "snap" | "revert" | "sync" | "wait" => .Some(0),
+		"build-base" | "cp" => .Some(-1),
+		"run" => if runs_in_background(args) { .None } else { .Some(0) },
+		"logs" => if args.any({ a => a == "-f" || a == "--follow" }) { .Some(0) } else { .None },
+		"acquire" => {
+			for i in 0..args.len() { if args[i] == "--wait" && (std.num.parse_f64(at(args, i + 1).trim()) ?? 0.0) > 0.0 { return .Some(-1) } }
+			.None
+		},
+		"pool" => if at(args, 0) == "add" { .Some(1) } else { .None },
+		"runners" => if at(args, 0) == "once" { .Some(-1) } else { .None },
+		"upgrade-host" => if args.contains("--check") { .None } else { .Some(-1) },
+		_ => .None,
+	}
+}
+
+/// The argument that says a process is a reported command's child: --boxery-status LABEL ARGV, the command line
+/// as NUL-terminated words in base64.
+pub const STATUS_CHILD: str = "--boxery-status"
+
+/// Run CMD, reporting `working` first and how it ended after, when this invocation and terminal are to be told.
+/// The message is only the validated VM name, the command and the outcome.
+pub fn reporting(x: Cx, cmd: str, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let n = if x.label.len == 0 { reports(cmd, args) ?? -2 } else { -2 }
+	if n == -2 || !status_enabled() { command(x, cmd, args)?; return }
+	let vm = if n >= 0 { at(args, n.to_u64()) } else { "" }
+	report_child(x, cmd, if boxery.is_name(vm) { "$vm: $cmd" } else { cmd.clone() })?
+}
+priv fn report_child(x: Cx, cmd: str, label: str) needs { boxery.Sys } fails { boxery.Fail } {
+	let words: Vec<u8> = []
+	for a in x.raw { words.push_bytes(a.view_of()); words.push(0) }
+	let argv: Vec<str> = [boxery.env("BOXERY_SELF"), "cli", STATUS_CHILD, label.clone(), boxery.b64(words.view_of())]
+	let (r, w) = boxery.proc.pipe() ?? fail boxery.err("cannot make a pipe")
+	emit("working", label, "")
+	let ran = try terminal(argv, boxery.env_vars(), Term { fd3: w, late_int: true })
+	boxery.proc.close_raw(w)
+	let all = boxery.read_fd(r, 64, false)
+	let told = if all.len > 0 { all[all.len - 1..all.len].clone() } else { "" }
+	boxery.proc.close_raw(r)
+	let d = ran?
+	if told == "u" { emit("idle", "$label not run: usage error", "") }
+	else if told == "a" && d.signal > 0 { () } // it died at the prompt: the terminal drops a blocked record when the process ends
+	else {
+		// (ssh exits 255 after Ctrl-C, so a signal that arrived while a child ran decides, not its exit code)
+		let (state, word) = outcome(cmd, if d.code != 0 && told == "i" { 130 } else { d.code })
+		emit(state, "$label $word", "")
+	}
+	exit_with(d)?
+}
+/// A reported command's child: run the command line, and tell the parent what its status can't.
+pub fn status_child(args: Vec<str>) -> i32 needs { boxery.Sys } {
+	let _ = std.os.Libc.fcntl(3, 2, 1) ?? 0 // not our children's
+	let raw: Vec<Vec<u8>> = []
+	let word: Vec<u8> = []
+	for b in boxery.unb64(at(args, 1)) ?? Vec<u8>.new() { if b == 0 { raw.push(move word); word = Vec.new() } else { word.push(b) } }
+	let r = try dispatch([boxery.utf8(a) for a in raw], raw, at(args, 0))
+	if r is .Err(e) {
+		if e.code == USAGE && e.msg.len > 0 { boxery.write_fd(3, "u") } else if e.interrupted { boxery.write_fd(3, "i") }
+	}
+	finish(r)
+}
+/// The command waits for the person at this terminal from here until unblocked(): the report is `blocked`. (Ctrl-C then ends the command
+/// at the prompt, as it would without a report.)
+pub fn blocked_on_person(x: Cx) needs { boxery.Sys } { if x.label.len > 0 { emit("blocked", "${x.label} is waiting for your approval", "permission"); boxery.write_fd(3, "a") } }
+pub fn unblocked(x: Cx) needs { boxery.Sys } { if x.label.len > 0 { emit("working", x.label, ""); boxery.write_fd(3, "r") } }

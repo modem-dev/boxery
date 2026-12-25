@@ -1,0 +1,10 @@
+/// Background jobs in a VM: the helper's command and ids. (The helper is core/boxery-jobs.ts, sent on every call.)
+namespace boxery.core
+
+pub const JOBS_NODE: str = "T=\"--experimental-strip-types --disable-warning=ExperimentalWarning --input-type=module-typescript\"\nnode $$T -e \"\" >/dev/null 2>&1 || { echo \"boxery jobs: need Node >= 22.18 in the VM (found: $$(node -v 2>/dev/null || echo none))\" >&2; exit 1; }\nBOXERY_CALLER=$$PPID exec node $$T -"
+/// ^job-[a-z0-9-]{1,36}$
+pub fn is_job(id: str) -> bool {
+	if !id.starts_with("job-") || id.len < 5 || id.len > 40 { return false }
+	for i in 4..id.len { let b = id.byte(i); if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != 45 { return false } }
+	true
+}

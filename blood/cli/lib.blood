@@ -11,7 +11,15 @@ pub const WAIT_LOST: i32 = 125
 /// How the running command was reached: the family action typed, so usage errors say it as it was.
 pub struct Route { command: str = "", family: str = "", action: str = "" }
 /// A command's context: the selected host, and how it was asked.
-pub struct Cx { c: boxery.core.Ctx, route: Route, all_hosts: bool = false }
+pub struct Cx {
+	c: boxery.core.Ctx, route: Route,
+	/// No --host was given and the command's listing spans hosts.
+	all_hosts: bool = false,
+	/// The command line's arguments as bytes: not all of them need be UTF-8.
+	raw: Vec<Vec<u8>> = Vec.new(),
+	/// What the terminal's status calls this command (cli/status.blood); "" when it isn't reported.
+	label: str = "",
+}
 
 pub fn bad_use(msg: str) -> boxery.Fail { boxery.err_code(msg, USAGE) }
 /// Exit with CODE, saying nothing (what failed has already said why).
@@ -73,28 +81,39 @@ pub fn need_host(x: Cx) fails { boxery.Fail } {
 
 /// How a terminal command ended. code: 128+N when a signal ended it.
 pub struct Ran { code: i32, signal: i32 = 0, interrupted: bool = false }
+/// What terminal() is told besides the command.
+pub struct Term {
+	/// Its stdin instead of ours.
+	input: Option<str> = Option<str>.None,
+	/// A descriptor of ours it gets as fd 3.
+	fd3: i32 = -1,
+	/// Pass on a SIGINT it hasn't ended by a moment later (one sent to us alone, not from the terminal).
+	late_int: bool = false,
+	/// A URL to open in the browser once it has run for a while.
+	open: str = "",
+}
 /// Run a command that shares this terminal to its end. Ctrl-C belongs to it meanwhile, as with a shell's
 /// foreground job: SIGINT and SIGQUIT reach it from the terminal and are ignored here; SIGTERM and SIGHUP sent to
-/// us are passed on. FD3 is a descriptor of ours it gets; LATE_INT passes a SIGINT on after all if it is still
-/// there a moment later (one sent to us alone).
-pub fn terminal(argv: Vec<str>, env: Map<str, str>, input: Option<str>, fd3: i32, late_int: bool) -> Ran needs { boxery.Sys } fails { boxery.Fail } {
-	let watch = try { std.sys.Signals.open([.Int, .Quit, .Term, .Hup])? } catch { std.sys.IoError { .. } => fail boxery.err("cannot watch signals") }
-	let r = try terminal_watched(argv, env, input, fd3, late_int, watch)
+/// us are passed on.
+pub fn terminal(argv: Vec<str>, env: Map<str, str>, t: Term) -> Ran needs { boxery.Sys } fails { boxery.Fail } {
+	let watch = try { std.sys.Signals.open([.Int, .Quit, .Term, .Hup])? } catch { std.sys.IoError { .. } => { fail boxery.err("cannot watch signals") } }
+	let r = try terminal_watched(argv, env, t, watch)
 	let _ = try std.sys.Signals.close(move watch)
 	r?
 }
-priv fn terminal_watched(argv: Vec<str>, env: Map<str, str>, input: Option<str>, fd3: i32, late_int: bool, watch: std.sys.SignalWatcher) -> Ran needs { boxery.Sys } fails { boxery.Fail } {
-	let started = try boxery.proc.start(.{ argv: argv.clone(), env: boxery.env_list(env), stdin: if input is .Some(_) { boxery.proc.In.Text { text: "" } } else { boxery.proc.In.Inherit }, stdout: .Inherit, fd3 })
-	let s = match started { .Ok(s) => s, .Err(e) => { warn("cannot run ${argv[0]}: ${if e.errno == 2 { "not found" } else { "error ${e.errno}" }}"); return Ran { code: 127 } } }
-	if input is .Some(t) {
+priv fn terminal_watched(argv: Vec<str>, env: Map<str, str>, t: Term, watch: std.sys.SignalWatcher) -> Ran needs { boxery.Sys } fails { boxery.Fail } {
+	let list = boxery.env_list(env)
+	let s = boxery.proc.start(.{ argv: argv.clone(), env: list.clone(), stdin: if t.input is .Some(_) { boxery.proc.In.Text { text: "" } } else { boxery.proc.In.Inherit }, stdout: .Inherit, fd3: t.fd3 }) ?? return no_program(argv[0])
+	if t.input is .Some(text) {
 		let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.sys.SIG_IGN)
-		boxery.write_fd(s.stdin, t)
+		boxery.write_fd(s.stdin, text)
 		boxery.proc.close_raw(s.stdin)
 	}
 	let fd: i32 = if std.sys.Signals.poll_fd(watch) is .Some(f) { f.raw_fd() } else { -1 }
 	let begun = boxery.mono_ms()
 	let interrupted = false
 	let int_at: u64 = 0
+	let url = t.open.clone()
 	let ended = loop {
 		if boxery.proc.wait(s.pid, true) is .Some(e) { break e }
 		// Look again after 2% of the time so far: soon for a quick command, seldom for a long one.
@@ -105,13 +124,19 @@ priv fn terminal_watched(argv: Vec<str>, env: Map<str, str>, input: Option<str>,
 		let sig = boxery.signal_pending(watch)
 		if sig > 0 { interrupted = true }
 		if sig == 15 || sig == 1 { let _ = boxery.proc.kill(s.pid, sig) }
-		if sig == 2 && late_int { int_at = now }
+		if sig == 2 && t.late_int { int_at = now }
 		if int_at > 0 && now - int_at > 300 { let _ = boxery.proc.kill(s.pid, 2); int_at = 0 }
+		if url.len > 0 && now - begun > 1500 {
+			let opened = try boxery.proc.start(.{ argv: [if std.os.linux() { "xdg-open" } else { "open" }, url.clone()], env: list.clone(), stdout: .Null, stderr: .Null, detached: true })
+			if opened is .Err(_) { say("open: $url") }
+			url = ""
+		}
 		continue
 	}
 	if boxery.signal_pending(watch) > 0 { interrupted = true }
 	Ran { code: if ended.signal > 0 { 128 + ended.signal } else { ended.code }, signal: ended.signal, interrupted }
 }
+priv fn no_program(name: str) -> Ran needs { boxery.Sys } { warn("cannot run $name: not found"); Ran { code: 127 } }
 /// End the command as R did; nothing when that was a success.
 pub fn exit_with(r: Ran) fails { boxery.Fail } { if r.code != 0 { fail boxery.Fail { msg: "", code: r.code, signal: r.signal, interrupted: r.interrupted } } }
 
@@ -119,7 +144,7 @@ pub fn exit_with(r: Ran) fails { boxery.Fail } { if r.code != 0 { fail boxery.Fa
 pub fn vm_ssh(x: Cx, args: Vec<str>, input: Option<str>) -> Ran needs { boxery.Sys } fails { boxery.Fail } {
 	let argv: Vec<str> = ["ssh", "-F", x.c.host.ssh_conf.clone()]
 	argv.append_cloned(args)
-	let r = terminal(argv, x.c.config.env, input, -1, false)?
+	let r = terminal(argv, x.c.config.env, .{ input: input.clone() })?
 	if r.code == 255 && !r.interrupted { explain(x, args) }
 	r
 }
@@ -148,3 +173,22 @@ pub fn host_pass(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail
 }
 /// A host call's failure as the CLI reports it: its message only if the host hasn't shown one.
 pub fn host_failed(e: boxery.Fail) -> boxery.Fail { if e.reported { quit(e.code) } else { e.clone() } }
+
+// ---------------------------------------------------------------- cancellation
+
+/// A command that Ctrl-C (or a TERM, HUP) cancels instead of ending: the operations of C stop and clean up, and
+/// the caller exits with 128+N.
+pub linear struct Cancel { c: boxery.core.Ctx, watch: std.sys.SignalWatcher }
+pub fn cancellable(x: Cx) -> Cancel needs { boxery.Sys } fails { boxery.Fail } {
+	let watch = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch { std.sys.IoError { .. } => { fail boxery.err("cannot watch signals") } }
+	let c = x.c.clone()
+	c.watch_fd = if std.sys.Signals.poll_fd(watch) is .Some(f) { f.raw_fd() } else { -1 }
+	Cancel { c, watch: move watch }
+}
+/// Stop watching: the signal that came, 0 for none.
+pub fn Cancel.end(move s: Cancel) -> i32 needs { boxery.Sys } {
+	let Cancel { watch, .. } = move s
+	let sig = boxery.signal_pending(watch)
+	let _ = try std.sys.Signals.close(move watch)
+	sig
+}

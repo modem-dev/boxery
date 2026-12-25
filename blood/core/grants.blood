@@ -46,6 +46,10 @@ pub fn grant_json(g: Grant) -> std.json.Value {
 	}
 	boxery.js.obj(f)
 }
+/// The grant grant_json wrote.
+pub fn grant_of(v: std.json.Value) -> Grant {
+	.{ kind: boxery.js.str_of(v, "kind"), var: boxery.js.str_of(v, "var"), cmd: boxery.js.str_of(v, "cmd"), host: boxery.js.str_of(v, "host"), auth: boxery.js.str_of(v, "auth"), readonly: boxery.js.is_true(v, "readonly"), local: boxery.js.str_of(v, "local"), remote: boxery.js.str_of(v, "remote"), provider: boxery.js.str_of(v, "provider") }
+}
 /// A grant, short, for listings: env:VAR, file:PATH (under the VM's home), http:HOST, llm:PROVIDER, ssh-agent.
 pub fn grant_label(g: Grant) -> str {
 	match g.kind {

@@ -1,0 +1,348 @@
+/// boxery ls, version and upgrade-host, and the text listings that span every registered host.
+///
+/// ls is one table: without --host every host's VMs, a section each (the default first). It is drawn here from the
+/// hosts' `ls --json`, so every host's rows share one header and one set of column widths, and what is worth
+/// reading about a VM (its pool lease, outdated guest software, grants) is one STATUS column. Notes (VMs not
+/// checked yet, a host that failed) come after the table, on stderr.
+namespace boxery.cli
+
+/// A host to list, and other names registered for the same one.
+priv struct Listed { h: boxery.core.Described, also: Vec<boxery.core.Described> = Vec.new() }
+/// The hosts to list, the default first; another name for a host already listed is the same host, listed once.
+/// Only the selected host (none here) when the registry can't be read.
+priv fn listed_hosts(x: Cx) -> Vec<Listed> needs { boxery.Sys } {
+	let hosts = match try boxery.core.describe_hosts() { .Ok(h) => h.clone(), .Err(e) => { warn("listing ${x.c.host.name} only: ${e.msg}"); return [] } }
+	let shown: Vec<Listed> = []
+	for pass in 0..2 {
+		for h in hosts {
+			if (h.name == x.c.host.name) != (pass == 0) { continue }
+			let under: i64 = -1
+			for i in 0..shown.len() { if under < 0 && h.same_as.contains(shown[i].h.name) { under = i.to_i64() } }
+			if under >= 0 { shown[under.to_u64()].also.push(h.clone()) } else { shown.push(.{ h: h.clone() }) }
+		}
+	}
+	shown
+}
+priv fn heading(l: Listed, x: Cx) -> str {
+	let place: Vec<str> = []
+	if l.h.backend.len > 0 { place.push(l.h.backend.clone()) }
+	if l.h.destination.len > 0 { place.push(if l.h.destination == "local" { "on this machine" } else { "on ${l.h.destination}" }) }
+	let names: Vec<str> = []
+	if l.h.name == x.c.host.name { names.push("default") }
+	if l.also.len() > 0 { names.push("also ${std.text.join([o.name.clone() for o in l.also], ", ")}") }
+	"${l.h.name}${if names.len() > 0 { " (${std.text.join(names, "; ")})" } else { "" }}${if place.len() > 0 { ": ${std.text.join(place, " ")}" } else { "" }}"
+}
+/// A listed host's context.
+priv fn context(l: Listed, x: Cx) -> Cx needs { boxery.Sys } fails { boxery.Fail } {
+	if l.h.name == x.c.host.name { return x.clone() }
+	select(boxery.core.profile_from(l.h.name, l.h.dir)?, "")?
+}
+
+/// One host's listing, or why there is none.
+priv struct Section { name: str, heading: str = "", vms: Vec<std.json.Value> = Vec.new(), via: Vec<str> = Vec.new(), text: str = "", notes: str = "", error: Option<str> = Option<str>.None, code: i32 = 0 }
+
+/// Ask every host for ARGS_OF(it) at once. → what each said, in order.
+priv fn ask_hosts(cx: Vec<Result<Cx, boxery.Fail>>, args: Vec<str>, timeout_ms: u64) -> Vec<Result<boxery.proc.Done, boxery.Fail>> needs { boxery.Sys } {
+	let cmds: Vec<boxery.proc.Cmd> = []
+	let whose: Vec<i64> = []
+	let failed: Vec<Option<boxery.Fail>> = []
+	for r in cx {
+		match r {
+			.Err(e) => { whose.push(-1); failed.push(.Some(e.clone())) },
+			.Ok(c) => match try boxery.core.call_cmd(c.c.host, c.c.config, "", args, .{ timeout_ms }) {
+				.Ok(cmd) => { whose.push(cmds.len().to_i64()); cmds.push(cmd.clone()); failed.push(.None) },
+				.Err(e) => { whose.push(-1); failed.push(.Some(e.clone())) },
+			},
+		}
+	}
+	let done = boxery.proc.run_many(cmds)
+	let out: Vec<Result<boxery.proc.Done, boxery.Fail>> = []
+	for i in 0..cx.len() { out.push(if whose[i] >= 0 { .Ok(done[whose[i].to_u64()].clone()) } else { .Err(if failed[i] is .Some(e) { e.clone() } else { boxery.err("") }) }) }
+	out
+}
+
+// ---------------------------------------------------------------- ls
+
+priv fn is_running(v: std.json.Value) -> bool { let s = boxery.js.str_of(v, "state"); s == "running" || s == "idle" }
+
+/// ls [--json] [--refresh] [--running]
+pub fn ls(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let (json, refresh, only_running) = (false, false, false)
+	for a in args { match a { "--json" => { json = true }, "--refresh" => { refresh = true }, "--running" => { only_running = true }, _ => { fail usage(x, "ls") } } }
+	if json {
+		need_host(x)?
+		let vms = match try boxery.core.list_vms(x.c, refresh, .{ stderr: .Inherit }) { .Ok(v) => v.clone(), .Err(e) => { fail host_failed(e) } }
+		say(boxery.json_array([v.clone() for v in vms if !only_running || is_running(v)]))
+		return
+	}
+	let hosts = if x.all_hosts { listed_hosts(x) } else { Vec<Listed>.new() }
+	let grouped = hosts.len() > 1
+	if !grouped {
+		need_host(x)?
+		let own = Listed { h: .{ name: x.c.host.name.clone(), dir: x.c.host.dir.clone(), is_default: true, destination: "", backend: "" }, also: if hosts.len() == 1 { hosts[0].also.clone() } else { Vec<boxery.core.Described>.new() } }
+		hosts = [own]
+	}
+	let cx: Vec<Result<Cx, boxery.Fail>> = []
+	for l in hosts {
+		cx.push(try {
+			let c = context(l, x)?
+			if c.c.config.host.len == 0 { fail boxery.err("not configured; run: boxery setup user@host|local --name ${l.h.name}") }
+			c
+		})
+	}
+	let words: Vec<str> = ["ls", "--json"]
+	if refresh { words.push("--refresh") }
+	let said = ask_hosts(cx, words, 120000)
+	let sections: Vec<Section> = []
+	for i in 0..hosts.len() {
+		let l = hosts[i].clone()
+		let s = Section { name: l.h.name.clone(), heading: heading(l, x) }
+		let r = try {
+			let d = match said[i] { .Ok(d) => d.clone(), .Err(e) => { fail e.clone() } }
+			let c = match cx[i] { .Ok(c) => c.clone(), .Err(e) => { fail e.clone() } }
+			let vms = boxery.core.with_grants(c.c, boxery.core.vm_rows(c.c.config, boxery.core.answer(words, .{}, d)?)?)?
+			s.notes = boxery.utf8(d.stderr).trim()
+			vms
+		}
+		match r {
+			.Ok(v) => { s.vms = v.clone(); s.via = grants_of(l, v) },
+			.Err(e) => { s.error = .Some(e.msg.clone()); s.code = e.code },
+		}
+		sections.push(s)
+	}
+	if !grouped && sections[0].error is .Some(m) { fail boxery.err_code(m, sections[0].code) }
+	if print_table(x, sections, only_running, refresh, grouped) { fail quit(1) }
+}
+/// The grants other names for a section's host gave its VMs, as status text per VM: each name keeps its own (in its
+/// profile directory), and only one name is listed.
+priv fn grants_of(l: Listed, vms: Vec<std.json.Value>) -> Vec<str> needs { boxery.Sys } {
+	let out: Vec<str> = []
+	let own = boxery.fs.real(l.h.dir)
+	for v in vms {
+		let parts: Vec<str> = []
+		for o in l.also {
+			if boxery.fs.real(o.dir) == own { continue }
+			let g = try { boxery.core.list_grants(.{ host: boxery.core.resolve_host(o.name)?, config: .{} }, boxery.js.str_of(v, "name"))? } // (an unreadable registration: its grants aren't shown)
+			if g is .Ok(list) && list.len() > 0 { parts.push("grants (${o.name}) ${std.text.join([boxery.core.grant_label(y) for y in list], ",")}") }
+		}
+		out.push(std.text.join(parts, "; "))
+	}
+	out
+}
+
+/// The table on stdout, then the notes on stderr. → whether a host failed.
+priv fn print_table(x: Cx, sections: Vec<Section>, only_running: bool, refresh: bool, grouped: bool) -> bool needs { boxery.Sys } {
+	let columns: Vec<str> = ["NAME", "STATE", "SSH", "DISK", "SHAPE", "KIND", "CONNECTED", "CREATED BY", "STATUS"]
+	let now = boxery.now_ms().to_f64() / 1000.0
+	let widths = [c.len for c in columns]
+	let rows: Vec<Vec<Vec<str>>> = []
+	let any = false
+	for s in sections {
+		let mine: Vec<Vec<str>> = []
+		for i in 0..s.vms.len() {
+			if only_running && !is_running(s.vms[i]) { continue }
+			let r = cells(s.vms[i], s.via[i], now)
+			for j in 0..r.len() { let n = boxery.js_len(r[j]); if n > widths[j] { widths[j] = n } }
+			mine.push(r)
+			any = true
+		}
+		rows.push(mine)
+	}
+	let none = if only_running { "(no running VMs)" } else { "(no VMs)" }
+	let out: Vec<str> = []
+	let notes: Vec<str> = []
+	if any { out.push(row_line(columns, widths)) }
+	let failed = false
+	for i in 0..sections.len() {
+		let s = sections[i].clone()
+		if grouped { if i > 0 { out.push("") }; out.push(s.heading.clone()) }
+		let who = if grouped { "${s.name}: " } else { "" }
+		if s.error is .Some(m) {
+			failed = true
+			out.push("(ls failed: see below)")
+			notes.push("boxery: $who${failure_text(m, "ls")}")
+			continue
+		}
+		if rows[i].len() == 0 { out.push(none.clone()) }
+		for r in rows[i] { out.push(row_line(r, widths)) }
+		if s.notes.len > 0 { notes.push(if grouped { name_lines(s.notes, s.name) } else { s.notes.clone() }) }
+		let unchecked = [boxery.js.str_of(v, "name") for v in s.vms if is_running(v) && boxery.js.at(boxery.js.at(v, "guest"), "checked_at") is .Null]
+		if unchecked.len() > 0 && !refresh { notes.push("==> ${who}guest software not checked yet: ${std.text.join(unchecked, ", ")} (ls --refresh reads it)") }
+		let old = [boxery.js.str_of(v, "name") for v in s.vms if boxery.js.str_of(boxery.js.at(v, "guest"), "status") == "outdated"]
+		let host = if grouped { s.name.clone() } else { x.c.explicit.clone() }
+		if old.len() > 0 { notes.push("==> ${who}outdated guest software on ${std.text.join(old, ", ")}; update with: ${hint_at(host, "patch", Vec.new())} NAME (or ${hint_at(host, "patch", ["--all"])})") }
+	}
+	say(if out.len() > 0 { std.text.join(out, "\n") } else { none })
+	if notes.len() > 0 { note(std.text.join(notes, "\n")) }
+	failed
+}
+priv fn row_line(r: Vec<str>, widths: Vec<u64>) -> str { std.text.join([if i + 1 < r.len() { pad(r[i], widths[i]) } else { r[i].clone() } for i in 0..r.len()], "  ") }
+priv fn failure_text(m: str, command: str) -> str { let t = if m.starts_with("boxery: ") { m[8..m.len].clone() } else { m.clone() }; if t.len > 0 { t } else { "$command failed" } }
+/// A host's notes, each line saying whose it is (after any "==> ").
+priv fn name_lines(notes: str, name: str) -> str {
+	std.text.join([if l.starts_with("==> ") { "==> $name: ${l[4..l.len]}" } else { "$name: $l" } for l in std.text.split(notes, "\n")], "\n")
+}
+
+priv fn number_at(v: std.json.Value, key: str) -> Option<f64> { let n = boxery.js.at(v, key); if n is .Number(_) { n.as_f64() } else { .None } }
+priv fn or_dash_at(v: std.json.Value, key: str) -> str { let n = boxery.js.at(v, key); if n is .Null { "-" } else { n.as_str() ?? "-" } }
+/// "45m", "3h", "2d" for S seconds; minutes rounded up with UP.
+priv fn short_time(s: f64, up: bool) -> str {
+	if s < 3600.0 { let m = (s / 60.0).floor(); "${(if up && m * 60.0 < s { m + 1.0 } else { m }).to_i64()}m" }
+	else if s < 172800.0 { "${(s / 3600.0).floor().to_i64()}h" } else { "${(s / 86400.0).floor().to_i64()}d" }
+}
+/// How long ago an epoch-seconds time was; "-" for none.
+pub fn ago(at: Option<f64>, now: f64) -> str {
+	let .Some(t) = at else { return "-" }
+	if now - t < 60.0 { "just now" } else { "${short_time(now - t, false)} ago" }
+}
+/// What ls says about a VM's auto-delete, "" for a VM that is kept.
+pub fn auto_delete_text(v: std.json.Value, now: f64) -> str {
+	if v is .Null { return "" }
+	let .Some(t) = number_at(v, "deletes_at") else { return "auto-delete after ${boxery.js.at(v, "days").encode()}d stopped" }
+	if t <= now { "auto-delete due" } else { "auto-delete in ${short_time(t - now, true)}" }
+}
+/// A VM's row.
+priv fn cells(v: std.json.Value, via: str, now: f64) -> Vec<str> {
+	// A running VM whose tunnel isn't up (exe.dev, boat.dev) shows why instead of an address.
+	let tunnel = boxery.js.str_of(v, "tunnel")
+	let ssh = if boxery.js.str_of(v, "state") == "running" && !(boxery.js.at(v, "tunnel") is .Null) && tunnel != "up" { "tunnel $tunnel" } else { or_dash_at(v, "ssh_addr") }
+	// USED/SIZE in GiB ("0.5/40GiB"), or only the size when the backend can't tell what's used.
+	let size = boxery.js.at(v, "disk_size")
+	let used = number_at(v, "disk_used")
+	let disk = if size is .Null && used is .None { "-" } else { "${if used is .Some(u) { let t = (u * 10.0 + 0.5).floor().to_i64(); "${t / 10}.${t % 10}/" } else { "" }}${if size is .Null { "?" } else { size.encode() }}GiB" }
+	let parts: Vec<str> = []
+	let l = boxery.js.at(v, "lease")
+	if !(l is .Null) {
+		let holder = boxery.js.str_of(l, "holder")
+		let left = if number_at(l, "expires_at") is .Some(t) && t > 0.0 { if t <= now { ", expired" } else { ", ${short_time(t - now, true)} left" } } else { "" }
+		parts.push(if boxery.js.str_of(l, "state") != "leased" { "pool ${boxery.js.str_of(l, "state")}" } else { "leased${if holder.len > 0 { " by $holder" } else { "" }}$left" })
+	}
+	let auto = auto_delete_text(boxery.js.at(v, "auto_delete"), now)
+	if auto.len > 0 { parts.push(auto) }
+	let guest = boxery.js.at(v, "guest")
+	if boxery.js.str_of(guest, "status") == "outdated" { let why = std.text.join(boxery.js.str_list(boxery.js.at(guest, "reasons")), ", "); parts.push("outdated guest${if why.len > 0 { " ($why)" } else { "" }}") }
+	let grants = std.text.join([boxery.core.grant_label(boxery.core.grant_of(g)) for g in boxery.js.items(boxery.js.at(v, "grants"))], ",")
+	if grants.len > 0 { parts.push("grants $grants") }
+	if via.len > 0 { parts.push(via.clone()) }
+	[boxery.js.str_of(v, "name"), or_dash_at(v, "state"), ssh, disk, or_dash_at(v, "shape"), if boxery.js.at(v, "desktop") is .Bool { value: false } { "headless" } else { "desktop" },
+		ago(number_at(v, "last_connected_at"), now), or_dash_at(v, "created_by"), if parts.len() > 0 { std.text.join(parts, "; ") } else { "-" }]
+}
+
+// ---------------------------------------------------------------- versions
+
+priv fn release_line(r: boxery.core.Release) -> str { "${r.version}${if r.describe.len > 0 { " (${r.describe})" } else { "" }}" }
+priv fn opt(s: str) -> std.json.Value { if s.len > 0 { boxery.js.s(s) } else { boxery.js.null() } }
+
+/// version [--json]; C is none before setup.
+pub fn version_command(c: Option<boxery.core.Ctx>, args: Vec<str>, route: Route) needs { boxery.Sys } fails { boxery.Fail } {
+	let json = at(args, 0) == "--json"
+	if args.len() > 0 && !json { fail usage_of(route, "version", "", "") }
+	let v = boxery.core.versions(c)
+	if json {
+		let h = if v.host is .Some(t) { boxery.js.obj([("name", boxery.js.s(t.0)), ("version", boxery.js.s(t.1.version)), ("describe", opt(t.1.describe)), ("install", boxery.js.s(t.2))]) } else { boxery.js.null() }
+		say(boxery.js.obj([("controller", boxery.js.obj([("version", boxery.js.s(v.controller.version)), ("describe", opt(v.controller.describe))])), ("host", h), ("behind", boxery.js.b(v.note.len > 0))]).encode())
+		return
+	}
+	say("controller  ${release_line(v.controller)}")
+	if v.host is .Some(t) { say("host        ${release_line(t.1)}  ${t.2} install  [${t.0}]") }
+	else if c is .Some(x) && x.config.host.len > 0 { say("host        unknown  [${x.host.name}]") }
+	if v.note.len > 0 { warn(v.note) }
+}
+/// upgrade-host [--check] [--ref REF] [--wait S] [--reinit]
+pub fn upgrade_host_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let h = x.c.config.host.clone()
+	if boxery.core.versions(.Some(x.c.clone())).host is .None {
+		fail boxery.err("the boxery on $h predates 'upgrade'. Upgrade it once by hand: on $h, git pull --ff-only in the checkout (or npm update -g boxery-vm), then boxery-host init for each profile")
+	}
+	let w: Vec<str> = ["upgrade"]
+	w.append_cloned(args)
+	host_pass(x, w)?
+}
+
+// ---------------------------------------------------------------- the other listings, every host
+
+/// Whether this invocation is a read-only host-wide text listing (not a VM or a mutation).
+pub fn is_listing(cmd: str, args: Vec<str>) -> bool {
+	if args.contains("--json") { return false }
+	match cmd {
+		"pool" => at(args, 0) == "ls",
+		"runners" => args.len() == 0 || args[0] == "status",
+		"upgrade-host" => {
+			// A flag-looking ref/value is not an action selector. Never fan out a real upgrade.
+			let i: u64 = 0
+			while i < args.len() { if args[i] == "--ref" || args[i] == "--wait" { i = i + 1 } else if args[i] == "--check" { return true }; i = i + 1 }
+			false
+		},
+		_ => true,
+	}
+}
+/// Print a multi-host listing; false to keep the single-host path.
+pub fn all_hosts_listing(x: Cx, cmd: str, args: Vec<str>) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	if (cmd == "leases" || cmd == "version" || cmd == "shapes") && args.len() > 0 { fail usage(x, cmd) }
+	let hosts = listed_hosts(x)
+	if hosts.len() <= 1 { return false }
+	let controller = boxery.core.controller_version()
+	if cmd == "version" { say("controller  ${release_line(controller)}") }
+	let cx: Vec<Result<Cx, boxery.Fail>> = []
+	for l in hosts { cx.push(try { let c = context(l, x)?; need_host(c)?; c }) }
+	let words: Vec<str> = if cmd == "upgrade-host" { ["upgrade"] } else if cmd == "host-stats" { ["stats"] } else { [cmd.clone()] }
+	if cmd == "version" { words.push("--json") } else { words.append_cloned(args) }
+	let said = if cmd == "leases" { Vec<Result<boxery.proc.Done, boxery.Fail>>.new() } else { ask_hosts(cx, words, if cmd == "host-stats" { 30000 } else { 120000 }) }
+	let sections: Vec<Section> = []
+	for i in 0..hosts.len() {
+		let s = Section { name: hosts[i].h.name.clone(), heading: heading(hosts[i], x) }
+		let r = try {
+			let c = match cx[i] { .Ok(c) => c.clone(), .Err(e) => { fail e.clone() } }
+			if cmd == "leases" { s.text = lease_text(c.c); return_unit() }
+			else {
+				let d = match said[i] { .Ok(d) => d.clone(), .Err(e) => { fail e.clone() } }
+				s.notes = boxery.utf8(d.stderr)
+				let a = try boxery.core.answer(words, .{}, d)
+				if a is .Err(e) && cmd == "host-stats" && e.msg.contains("unknown command: stats") { fail boxery.err("host ${s.name} runs a boxery without 'stats'; upgrade it: ${boxery.core.upgrade_hint(s.name)}") }
+				s.text = a?
+			}
+			if cmd == "host-stats" { s.notes = "" }
+			if cmd == "upgrade-host" { s.text = s.notes.trim(); s.notes = "" } // --check's report is written to stderr
+			if cmd == "version" {
+				let j = boxery.js.parse(s.text)?
+				let v = boxery.js.str_of(j, "version")
+				if v.len == 0 { fail boxery.err("invalid host version response") }
+				let h = boxery.core.Release { version: v, describe: boxery.js.str_of(j, "describe") }
+				let install = boxery.js.str_of(j, "install")
+				s.text = "host        ${release_line(h)}  ${if install.len > 0 { install } else { "unknown" }} install  [${s.name}]"
+				let skew = boxery.core.skew_note(controller, h, s.name)
+				if skew.len > 0 { s.notes = "${s.notes}boxery: $skew\n" }
+			}
+		}
+		if r is .Err(e) { s.error = .Some(e.msg.clone()) }
+		sections.push(s)
+	}
+	if cmd == "images" { print_images(sections) }
+	else { say(std.text.join(["${s.heading}\n${if s.error is .Some(_) { "($cmd failed: see below)" } else { s.text.clone() }}" for s in sections], "\n\n")) }
+	let failed = false
+	for s in sections {
+		if s.error is .Some(m) { failed = true; note("boxery: ${s.name}: ${failure_text(m, cmd)}") }
+		else if s.notes.trim().len > 0 { note(name_lines(s.notes.trim(), s.name)) }
+	}
+	if failed { fail quit(1) }
+	true
+}
+priv fn return_unit() {}
+/// The hosts' image tables as one, with a HOST column and just one header.
+priv fn print_images(sections: Vec<Section>) needs { boxery.Sys } {
+	let width: u64 = 4
+	let header = "IMAGE"
+	let found = false
+	for s in sections {
+		if s.name.len > width { width = s.name.len }
+		let first = boxery.before(s.text, "\n")
+		if !found && s.error is .None && is_image_header(first) { header = first; found = true }
+	}
+	say("${pad("HOST", width)}  $header")
+	for s in sections {
+		if s.error is .Some(_) { say("${pad(s.name, width)}  (images failed: see below)"); continue }
+		let lines = std.text.split(s.text, "\n")
+		for i in 0..lines.len() { if lines[i].len > 0 && !(i == 0 && is_image_header(lines[0].clone())) { say("${pad(s.name, width)}  ${lines[i]}") } }
+	}
+}
+priv fn is_image_header(l: str) -> bool { l == "IMAGE" || (l.starts_with("IMAGE") && std.text.is_ascii_space(l.byte(5))) }

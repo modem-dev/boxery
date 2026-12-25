@@ -1,0 +1,43 @@
+/// A VM's desktop in a browser on this machine: a fresh VNC password for the session, and an ssh tunnel to its
+/// noVNC (127.0.0.1:PORT → the VM's 6080). The password goes to noVNC in the URL fragment, which the browser never
+/// sends, so it stays out of logs. It replaces the previous session's for new logins.
+namespace boxery.core
+
+priv const DESKTOP_SETUP: str = "if test -e /etc/boxery/headless; then echo headless\nelif command -v boxery-vnc-password >/dev/null; then p=$$(boxery-vnc-password --new) && echo \"password $$p\"\nelse echo nopassword; fi"
+
+/// A prepared desktop session. warning: an image from before VNC passwords ("" for none).
+pub struct Desktop { url: str, port: u32, warning: str = "" }
+
+/// Whether nothing listens on local PORT.
+priv fn port_free(port: u32) -> bool needs { boxery.Sys } {
+	let fd = boxery.net.connect_loopback(port.to_u16())
+	boxery.proc.close_raw(fd)
+	fd < 0
+}
+pub fn prepare_desktop(c: Ctx, name: str) -> Desktop needs { boxery.Sys } fails { boxery.Fail } {
+	let d = ssh_run(c, name, DESKTOP_SETUP, .{ timeout_ms: if c.interactive { 0 } else { 60000 }, may_ask: c.interactive })?
+	let out = boxery.utf8(d.stdout).trim()
+	let pw: str = ""
+	let warning: str = ""
+	if out == "headless" { fail boxery.err("$name is headless (boxery new --headless): it has no desktop") }
+	if out.starts_with("password ") {
+		pw = out[9..out.len].clone()
+		let ok = pw.len > 0
+		for i in 0..pw.len { if !std.text.is_ascii_alnum(pw.byte(i)) { ok = false } }
+		if !ok { fail boxery.err("unexpected VNC password from $name") }
+	} else if out == "nopassword" {
+		warning = "$name's desktop has no VNC password: its image predates it, so while this tunnel is open any process on this machine (or a web page) can use it. Rebuild the desktop base (${cli_hint(c, "build-base")}) and create the VM again."
+	} else {
+		let l = std.text.split(boxery.utf8(d.stderr).trim(), "\n")
+		let why = std.text.join([l[i].clone() for i in (if l.len() > 3 { l.len() - 3 } else { 0 })..l.len()], " ")
+		fail boxery.err("couldn't set up the desktop of $name (is it running? ${cli_hint(c, "ls")})${if why.len > 0 { ": $why" } else { "" }}")
+	}
+	for port: u32 in 16080..17080 {
+		if port_free(port) { return .{ url: "http://127.0.0.1:$port/vnc.html?autoconnect=1&resize=remote&reconnect=1${if pw.len > 0 { "#password=$pw" } else { "" }}", port, warning } }
+	}
+	fail boxery.err("no free local port from 16080")
+}
+/// ssh's arguments for the tunnel to NAME's noVNC on local PORT (a connection of its own).
+pub fn tunnel_args(c: Ctx, name: str, port: u32) -> Vec<str> {
+	["-F", c.host.ssh_conf.clone(), "-N", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes", "-L", "127.0.0.1:$port:127.0.0.1:6080", "$name.boxery"]
+}

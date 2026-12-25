@@ -10,6 +10,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdi
 		let args = rest(argv, 1)
 		if part == "host" { return (run(args) & 255).to_u8() }
 		if part == "proxy" { return boxery.proxy.serve() }
+		if part == "cli" {
+			let raw: Vec<Vec<u8>> = []
+			for a in std.os.args_bytes() { let b: Vec<u8> = []; b.push_bytes(a.view_of()); raw.push(b) }
+			let own = [raw[i].clone() for i in 1..raw.len()]
+			return (boxery.cli.run([boxery.utf8(a) for a in own], own) & 255).to_u8()
+		}
 		boxery.eprint("usage: boxery host COMMAND | proxy\n")
 		2
 	}

@@ -1,0 +1,226 @@
+/// boxery, the controller CLI: which command, on which host. Every command's work is shared with the MCP server
+/// (boxery.core); what is only the CLI's lives in this namespace: arguments, the terminal and output formats
+/// (docs/cli.md).
+namespace boxery.cli
+
+/// How -h/--help is told from payload. Legacy: a leading flag, or one word then the flag (snap demo --help).
+/// Leading: only a leading flag; after that the words are the command's (run demo --help).
+priv fn wants_help(leading: bool, args: Vec<str>) -> bool {
+	if args.len() > 0 && is_help(args[0]) { return true }
+	if leading || args.len() != 2 || args[0].len == 0 || !is_help(args[1]) { return false }
+	for i in 0..args[0].len { if !std.text.is_ascii_lower(args[0].byte(i)) { return false } }
+	true
+}
+/// Whether CMD's read-only text listing spans every host when no --host is given.
+priv fn spans_hosts(cmd: str) -> bool {
+	match cmd { "ls" | "shapes" | "images" | "leases" | "pool" | "runners" | "version" | "upgrade-host" | "backends" | "capabilities" | "host-stats" => true, _ => false }
+}
+
+/// Run the command line. → its exit status (or the end of this process, by the signal that ended its ssh).
+pub fn run(argv: Vec<str>, raw: Vec<Vec<u8>>) -> i32 needs { boxery.Sys } {
+	if at(argv, 0) == STATUS_CHILD { return status_child(from(argv, 1)) }
+	finish(try dispatch(argv, raw, ""))
+}
+/// Say what R is and give its exit status.
+pub fn finish(r: Result<(), boxery.Fail>) -> i32 needs { boxery.Sys } {
+	let .Err(e) = r else { return 0 }
+	if e.msg.len > 0 { boxery.eprint("boxery: ${if e.msg.starts_with("boxery: ") { e.msg[8..e.msg.len].clone() } else { e.msg.clone() }}\n") }
+	// A terminal command (ssh, a tunnel) ended by Ctrl-C, a TERM, HUP or PIPE: end by it too, so callers see
+	// what they would with an exec'd ssh.
+	if (e.signal == 1 || e.signal == 2 || e.signal == 13 || e.signal == 15) && e.code == 128 + e.signal { die_by(e.signal) }
+	e.code
+}
+/// End this process by SIG.
+pub fn die_by(sig: i32) needs { boxery.Sys } {
+	let _ = std.sys.ProcSys.signal(sig, std.os.SIG_DFL)
+	let _ = boxery.proc.kill(boxery.CSys.getpid(), sig)
+	boxery.sleep_ms(1000)
+}
+
+pub fn dispatch(words: Vec<str>, raw: Vec<Vec<u8>>, label: str) needs { boxery.Sys } fails { boxery.Fail } {
+	if boxery.core.has_break(boxery.core.boxery_home()) { fail boxery.err("paths cannot contain line breaks or tabs") }
+	let argv = words.clone()
+	let explicit: str = ""
+	let pinned: str = ""
+	if argv.len() > 0 && argv[0] == "--host" {
+		if argv.len() < 3 { fail bad_use("usage: boxery --host NAME COMMAND [ARGS...]") }
+		explicit = argv[1].clone()
+		if explicit.len == 0 { fail boxery.err("invalid host name") }
+		argv = from(argv, 2)
+		// Internal (tests): --profile-dir uses that directory as the host's profile, without the registry.
+		if argv[0] == "--profile-dir" {
+			if argv.len() < 3 { fail bad_use("usage: boxery --host NAME --profile-dir DIR COMMAND") }
+			pinned = argv[1].clone()
+			argv = from(argv, 2)
+		}
+	}
+	let first = if argv.len() > 0 { argv[0].clone() } else { "help" }
+	let rest = from(argv, 1)
+	// (-V, --version, -h and --help are the commands version and help: boxery -h COMMAND shows COMMAND's help.)
+	let word = match first { "--version" | "-V" => "version", "-h" | "--help" => "help", _ => first.clone() }
+	if word == "help" { show_help(rest)?; return }
+	let cli = cli_help()
+	let cmd = if word.starts_with("__") { word.clone() } else { boxery.help.resolve(cli, word) ?? fail bad_use(boxery.help.unknown_command(cli, word)) }
+	let args = rest.clone()
+	let route = Route {}
+	let entry = boxery.help.find(cli, cmd) ?? boxery.help.Entry { name: cmd.clone() }
+	if entry.actions.len() > 0 {
+		// A family's action runs another command's handler, with the same host selection below. Everything here is
+		// decided from the words alone: help and mistakes never reach a host, a profile or a grant.
+		if rest.len() == 0 && cmd != "host" { fail bad_use(boxery.help.unknown_action(cli, cmd, .None)) }
+		let key = if rest.len() > 0 { rest[0].clone() } else { "ls" }
+		if is_help(key) { show_help([cmd.clone()])?; return }
+		let a: Option<boxery.help.Action> = .None
+		for x in entry.actions { if x.name == key { a = .Some(x.clone()) } }
+		let action = a ?? fail bad_use(boxery.help.unknown_action(cli, cmd, .Some(key.clone())))
+		let tail = from(rest, 1)
+		if wants_help(true, tail) { show_help([cmd.clone(), key.clone()])?; return }
+		if action.command.len == 0 {
+			// host's registry actions: this machine's registry, not a host.
+			if explicit.len > 0 { fail boxery.err("--host does not apply to host management") }
+			host_command(key, tail)?
+			return
+		}
+		route = Route { command: action.command.clone(), family: cmd.clone(), action: key.clone() }
+		args = tail.clone()
+		if cmd == "access" && key == "ls" && (tail.len() > 2 || (tail.len() == 2 && tail[1] != "--json")) { fail usage_of(route, "access", "ls", "") }
+		if cmd == "access" && key == "apply" {
+			if tail.len() == 0 || tail.len() > 2 || (tail.len() == 2 && tail[1] != "--quiet") { fail usage_of(route, "access", "apply", "") }
+			args = [tail[0].clone(), "apply"]
+			args.append_cloned(from(tail, 1))
+		}
+		cmd = action.command.clone()
+	} else if wants_help(cmd == "run" || cmd == "ssh", args) { show_help([cmd.clone()])?; return }
+	if cmd == "setup" {
+		if explicit.len > 0 { fail boxery.err("setup takes --name NAME, not --host") }
+		setup_named(args)?
+		return
+	}
+	// Internal (tests): __skew CTL_VERSION CTL_DESCRIBE HOST_VERSION HOST_DESCRIBE [HOST_NAME]
+	if cmd == "__skew" {
+		let n = boxery.core.skew_note(.{ version: at(args, 0), describe: at(args, 1) }, .{ version: at(args, 2), describe: at(args, 3) }, at(args, 4))
+		if n.len > 0 { say(n) }
+		return
+	}
+	// Before setup there is no host to select; version still reports the controller.
+	if cmd == "version" && explicit.len == 0 && boxery.core.default_host()? is .None { version_command(.None, args, route)?; return }
+	// ssh's VM@HOST is CLI shorthand, not an SSH user or a new destination: resolved before reading any config.
+	if cmd == "ssh" && at(args, 0).contains("@") {
+		let p = std.text.split(args[0].clone(), "@")
+		if p.len() != 2 || !boxery.is_name(p[0]) || !boxery.is_name(p[1]) { fail boxery.err("invalid SSH target: ${args[0]} (use NAME@HOST; names: lowercase letters, digits and hyphens, starting with a letter, at most 31 characters)") }
+		if explicit.len > 0 && explicit != p[1] { fail boxery.err("SSH target host ${p[1]} conflicts with --host $explicit; use one host or matching selectors") }
+		explicit = p[1].clone()
+		args[0] = p[0].clone()
+	}
+	let name = if explicit.len > 0 { explicit.clone() } else { boxery.or_empty(boxery.core.default_host()?) }
+	if name.len == 0 { fail boxery.err("no host configured; run: boxery setup user@host|local (or boxery host use NAME)") }
+	if !boxery.is_name(name) { fail boxery.err("invalid host name: $name") }
+	let host = if pinned.len > 0 {
+		if !pinned.starts_with("/") { fail boxery.err("invalid profile directory: $pinned") }
+		if boxery.core.has_break(pinned) { fail boxery.err("paths cannot contain line breaks or tabs") }
+		boxery.core.profile_from(name, pinned)?
+	} else {
+		// A registration whose profile was never set up (no config yet) is a host to configure.
+		let h = try boxery.core.resolve_host(name)
+		if h is .Err(e) && e.msg.starts_with("incomplete profile:") { fail boxery.err("host $name is not configured; run: boxery setup user@host|local --name $name") }
+		h?
+	}
+	if entry.name.starts_with("__") { fail bad_use(boxery.help.unknown_command(cli, word)) }
+	let x = select(host, explicit)?
+	x.route = route
+	x.all_hosts = spans_hosts(cmd) && explicit.len == 0
+	x.raw = raw.clone()
+	x.label = label.clone()
+	boxery.core.refresh_ssh_config(x.c.host, x.c.config)?
+	reporting(x, cmd, args)?
+}
+/// A host's context, its config loaded. EXPLICIT is the --host NAME typed: the host's own hints repeat it.
+pub fn select(host: boxery.core.Host, explicit: str) -> Cx needs { boxery.Sys } fails { boxery.Fail } {
+	let config = boxery.core.load_config(host, if explicit.len > 0 { "boxery --host $explicit" } else { "boxery" })?
+	Cx { c: .{ host: host.clone(), config, explicit: explicit.clone(), interactive: true }, route: Route {} }
+}
+
+/// Run CMD's handler.
+pub fn command(x: Cx, cmd: str, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	if x.all_hosts && cmd != "ls" && is_listing(cmd, args) && all_hosts_listing(x, cmd, args)? { return }
+	match cmd {
+		"cp" => { copy_command(x, args)?; return },
+		"sync" => { sync_command(x, args)?; return },
+		"ls" => { ls(x, args)?; return },
+		"version" => { version_command(.Some(x.c.clone()), args, x.route)?; return },
+		"leases" => { leases_command(x, args)?; return },
+		"grants" => { grants_command(x, args)?; return },
+		"images" | "backends" | "capabilities" | "proxy-log" => { pass_words(x, cmd, args)?; return },
+		"agent-forward" => { agent_forward(x, args)?; return },
+		_ => (),
+	}
+	need_host(x)?
+	match cmd {
+		"build-base" => { if args.len() > 0 { fail usage(x, cmd) }; host_pass(x, ["build-base"])? },
+		"new" => new_command(x, args)?,
+		"start" | "stop" | "rm" => power_command(x, cmd, args)?,
+		"auto-delete" => auto_delete_command(x, args)?,
+		"resize" => resize_command(x, args)?,
+		"fork" => fork_command(x, args)?,
+		"patch" => {
+			if at(args, 0) != "--all" { let _ = need_vm(args, 0)? }
+			let log = boxery.core.Log { direct: true }
+			let _ = lifecycle(try boxery.core.patch(x.c, args, boxery.core.pass_through(), mut log))?
+		},
+		"pin" => {
+			let n = need_vm(args, 0)?
+			if args.len() > 2 || (args.len() == 2 && args[1] != "--from-guest" && args[1] != "") { fail usage(x, cmd) }
+			let _ = lifecycle(try boxery.core.pin_vm(x.c, n, at(args, 1) == "--from-guest", boxery.core.pass_through()))?
+		},
+		"shapes" => { if args.len() > 1 || (args.len() == 1 && args[0] != "--json") { fail usage(x, cmd) }; pass_words(x, cmd, args)? },
+		"snap" => {
+			if at(args, 1).len > 0 && !boxery.is_snap(args[1]) { fail boxery.err("invalid snapshot name: ${args[1]}") }
+			let w: Vec<str> = ["snap", need_vm(args, 0)?]
+			if at(args, 1).len > 0 { w.push(args[1].clone()) }
+			host_pass(x, w)?
+		},
+		"snaps" => { let _ = need_vm(args, 0)?; pass_words(x, cmd, args)? },
+		"revert" => {
+			let snap = at(args, 1)
+			if snap.len == 0 { fail usage(x, cmd) }
+			if !boxery.is_snap(snap) { fail boxery.err("invalid snapshot name: $snap") }
+			let log = boxery.core.Log { direct: true }
+			let _ = lifecycle(try boxery.core.revert_vm(x.c, need_vm(args, 0)?, snap, boxery.core.pass_through(), mut log))?
+		},
+		"snap-rm" => { if !boxery.is_snap(at(args, 1)) { fail usage(x, cmd) }; host_pass(x, ["snap-rm", need_vm(args, 0)?, args[1].clone()])? },
+		"ssh" => ssh_command(x, args)?,
+		"run" => run_command(x, args)?,
+		"desktop" => desktop_command(x, args)?,
+		"forward" => forward_command(x, args)?,
+		"attach" => attach_command(x, args)?,
+		"prompt" => prompt_command(x, args)?,
+		"sessions" => sessions_command(x, args)?,
+		"jobs" => jobs_command(x, args)?,
+		"logs" => logs_command(x, args)?,
+		"wait" => wait_command(x, args)?,
+		"kill" => kill_command(x, args)?,
+		"grant" => grant_command(x, args)?,
+		"revoke" => revoke_command(x, args)?,
+		"acquire" => acquire_command(x, args)?,
+		"renew" => renew_command(x, args)?,
+		"release" => release_command(x, args)?,
+		"pool" => { let _ = lifecycle(try boxery.core.pool(x.c, args, boxery.core.pass_through()))? },
+		"runners" => { if at(args, 0) == "once" { runners_once(x, from(args, 1))? } else { pass_words(x, cmd, args)? } },
+		"upgrade-host" => upgrade_host_command(x, args)?,
+		"host-stats" => { let t = lifecycle(try boxery.core.host_stats(x.c.host, x.c.config, args))?; say(t) },
+		"backend" => {
+			if args.len() > 0 { fail usage(x, cmd) }
+			let b = boxery.core.record_backend(x.c.host, x.c.config)?
+			if b.len == 0 { fail boxery.err("could not read the host's backend (does it predate 'boxery-host backend'? see: ${hint(x, "version", Vec.new())})") }
+			say(b)
+		},
+		_ => { fail boxery.err("internal: $cmd has no handler") },
+	}
+}
+/// A lifecycle operation's result; its failure ends the command as the host's does.
+pub fn lifecycle(r: Result<str, boxery.Fail>) -> str fails { boxery.Fail } { match r { .Ok(t) => t.clone(), .Err(e) => { fail host_failed(e) } } }
+priv fn pass_words(x: Cx, cmd: str, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let w: Vec<str> = [cmd.clone()]
+	w.append_cloned(args)
+	host_pass(x, w)?
+}

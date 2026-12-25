@@ -1,0 +1,165 @@
+/// boxery run --bg | jobs | logs | wait | kill. The logic runs in the VM: core/boxery-jobs.ts is piped over ssh on
+/// every call and run by the VM's Node (type stripping), so a VM never runs an old copy. The remote command is
+/// fixed except for its arguments, which are validated (ids, numbers) or base64.
+namespace boxery.cli
+
+/// core/boxery-jobs.ts next to this program (BOXERY_JOBS_TS overrides).
+priv fn jobs_ts() -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let own = boxery.env("BOXERY_JOBS_TS")
+	let f = if own.len > 0 { own } else { "${boxery.env("BOXERY_ROOT")}/core/boxery-jobs.ts" }
+	if !boxery.fs.exists(f) { fail boxery.err("jobs need core/boxery-jobs.ts next to the controller ($f); run boxery from its checkout or package") }
+	f
+}
+/// ssh's arguments for the helper in VM NAME. OWN: a connection of its own (a long-lived call: if this client
+/// dies, the VM side sees it at once).
+priv fn helper(name: str, args: Vec<str>, own: bool) -> Vec<str> {
+	let w: Vec<str> = ["-T"]
+	if own { w.append_cloned(["-o", "ControlMaster=no", "-o", "ControlPath=none"]) }
+	w.push("$name.boxery")
+	w.push("${boxery.core.JOBS_NODE} ${std.text.join(args, " ")}")
+	w
+}
+/// The helper, sharing this terminal: its end is the command's.
+priv fn jobs_vm(x: Cx, name: str, args: Vec<str>, own: bool) needs { boxery.Sys } fails { boxery.Fail } {
+	exit_with(vm_ssh(x, helper(name, args, own), .Some(boxery.fs.read(jobs_ts()?)?))?)?
+}
+priv fn need_job(x: Cx, args: Vec<str>, i: u64) -> str fails { boxery.Fail } {
+	let id = at(args, i)
+	if boxery.core.is_job(id) { return id }
+	fail if id.len > 0 { boxery.err("invalid job id: $id (see: ${hint(x, "job ls", Vec.new())} NAME)") } else { bad_use("missing job id (see: ${hint(x, "job ls", Vec.new())} NAME)") }
+}
+
+/// run --bg: start ARGV (each word's bytes) in the VM as a job, in CWD (empty: ~/project); its id.
+pub fn start_job(x: Cx, name: str, argv: Vec<Vec<u8>>, cwd: Vec<u8>) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	// argv as NUL-terminated words, base64: survives ssh's re-parsing with no quoting at all.
+	let words: Vec<u8> = []
+	for a in argv { words.push_bytes(a.view_of()); words.push(0) }
+	let ts = jobs_ts()?
+	let runner = "${std.path.parent(ts) ?? "."}/boxery-job-runner.sh"
+	if !boxery.fs.exists(runner) { fail boxery.err("missing $runner") }
+	let args: Vec<str> = ["start", boxery.b64(words.view_of()), if cwd.len() > 0 { boxery.b64(cwd.view_of()) } else { "-" }, boxery.b64(boxery.fs.read(runner)?), "--text"]
+	let (code, out) = vm_ssh_capture(x, helper(name, args, false), .Some(boxery.fs.read(ts)?), true)
+	if code != 0 { fail quit(code) }
+	out.trim()
+}
+
+/// jobs NAME [--json] | NAME --prune [--older-than DURATION] [--json]
+pub fn jobs_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = need_vm(args, 0)?
+	let (json, prune) = (false, false)
+	let older: i64 = 0
+	let i: u64 = 1
+	while i < args.len() {
+		match args[i] {
+			"--json" => { json = true },
+			"--prune" => { prune = true },
+			"--older-than" => { older = duration("--older-than", at(args, i + 1))?; i = i + 1 },
+			_ => { fail usage(x, "jobs") },
+		}
+		i = i + 1
+	}
+	if older > 0 && !prune { fail boxery.err("--older-than goes with --prune") }
+	let w: Vec<str> = if prune { ["prune", "--older-than", "$older"] } else { ["list"] }
+	if !json { w.push("--text") }
+	jobs_vm(x, name, w, false)?
+}
+
+/// logs NAME JOB [-f] [--lines N] [--bytes N] [--strip-ansi]
+pub fn logs_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = need_vm(args, 0)?
+	let w: Vec<str> = ["logs", need_job(x, args, 1)?]
+	let (own, lines) = (false, false)
+	let i: u64 = 2
+	while i < args.len() {
+		match args[i] {
+			"-f" | "--follow" => { w.push("--follow"); own = true },
+			"-n" | "--lines" | "--tail" => { w.push("--lines"); w.push("${flag_number("--lines", args, i, 0)?}"); lines = true; i = i + 1 },
+			"--bytes" => { w.push("--bytes"); w.push("${flag_number("--bytes", args, i, 1)?}"); i = i + 1 },
+			"--strip-ansi" => w.push("--strip-ansi"),
+			_ => { fail usage(x, "logs") },
+		}
+		i = i + 1
+	}
+	if !lines { w.append_cloned(["--lines", "200"]) }
+	jobs_vm(x, name, w, own)?
+}
+priv fn flag_number(flag: str, args: Vec<str>, i: u64, min: i64) -> i64 fails { boxery.Fail } {
+	if i + 1 >= args.len() { fail bad_use("$flag needs a value") }
+	number(flag, args[i + 1], min)?
+}
+
+/// wait NAME JOB [--timeout S] [--json]: exits with the job's exit code, 124 if --timeout passed, 125 if the job is
+/// lost. Those can't be told from a job that exits with the same code; --json prints the job.
+pub fn wait_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = need_vm(args, 0)?
+	let id = need_job(x, args, 1)?
+	let deadline: i64 = -1
+	let json = false
+	let i: u64 = 2
+	while i < args.len() {
+		match args[i] {
+			"--timeout" => { deadline = boxery.now_s() + flag_number("--timeout", args, i, 0)?; i = i + 1 },
+			"--json" => { json = true },
+			_ => { fail usage(x, "wait") },
+		}
+		i = i + 1
+	}
+	let ts = boxery.fs.read(jobs_ts()?)?
+	let drops: i64 = 0
+	let reached = false
+	loop {
+		let left = deadline - boxery.now_s()
+		let limit = if deadline < 0 { -1 } else if left > 0 { left } else { 0 }
+		// --exit0: the helper exits 0 whenever it answers, so ssh's own 255 can't be confused with a job's. (Once the
+		// VM has answered, a dropped connection is a reconnect, not a reason to look into it.)
+		let (code, text) = vm_ssh_capture(x, helper(name, ["wait", id.clone(), "--timeout", "$limit", "--exit0"], false), .Some(ts.clone()), !reached)
+		if text.len > 0 { reached = true }
+		let out = std.text.join(boxery.lines(text), "\n") // newlines sent while waiting (heartbeat)
+		if code != 0 || out.len == 0 {
+			if code != 255 { fail quit(code) }
+			// Unreachable from the start: say so now (the job may not exist). A connection that drops while waiting
+			// doesn't affect the job (tmux in the VM): reconnect and keep waiting, within --timeout.
+			if !reached { fail boxery.err("cannot reach $name") }
+			if deadline >= 0 && boxery.now_s() >= deadline { warn("cannot reach $name; --timeout passed (the job may still be running)"); fail quit(WAIT_TIMEOUT) }
+			drops = drops + 1
+			if drops > 60 { fail boxery.err("cannot reach $name; giving up (the job may still be running: ${hint(x, "job ls", [name.clone()])})") }
+			warn("lost the connection to $name; reconnecting (the job keeps running)")
+			boxery.core.close_master(x.c, name)
+			boxery.sleep_ms(5000)
+			continue
+		}
+		if json { say(out) }
+		let rec = boxery.js.parse(boxery.before(out, "\n")) ?? fail boxery.err("unexpected reply from $name: $out")
+		match boxery.js.str_of(rec, "state") {
+			"exited" => {
+				let c = boxery.js.int_of(rec, "exit_code") ?? 0
+				if !json { note("boxery: $id exited $c") }
+				if c != 0 { fail quit(c.to_i32()) }
+				return
+			},
+			"running" => { if !json { warn("$id is still running") }; fail quit(WAIT_TIMEOUT) },
+			"lost" => { if !json { warn("$id was lost: it stopped without recording an exit code (the VM restarted, or it was killed outside boxery)") }; fail quit(WAIT_LOST) },
+			_ => { fail boxery.err("unexpected reply from $name: $out") },
+		}
+	}
+}
+
+/// kill NAME JOB [--grace S] [--json]
+pub fn kill_command(x: Cx, args: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let name = need_vm(args, 0)?
+	let w: Vec<str> = ["kill", need_job(x, args, 1)?]
+	let more: Vec<str> = []
+	let text = true
+	let i: u64 = 2
+	while i < args.len() {
+		match args[i] {
+			"--grace" => { more.push("--grace"); more.push("${flag_number("--grace", args, i, 0)?}"); i = i + 1 },
+			"--json" => { text = false },
+			_ => { fail usage(x, "kill") },
+		}
+		i = i + 1
+	}
+	if text { w.push("--text") }
+	w.append_cloned(more)
+	jobs_vm(x, name, w, false)?
+}

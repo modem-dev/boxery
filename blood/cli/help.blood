@@ -1,0 +1,48 @@
+/// boxery help and COMMAND --help, from the command table (cli/commands.blood).
+namespace boxery.cli
+
+/// The CLI as boxery.help renders it. A family's usage lines are its actions' (and its `list` the action
+/// names): filled in here, so the two can't differ.
+pub fn cli_help() -> boxery.help.Cli needs { boxery.Sys } {
+	let c = boxery.help.Cli {
+		program: "boxery", error_program: "boxery", title: "boxery — remote desktop VMs for coding agents", usage: "[--host NAME] COMMAND [ARGS...]",
+		groups: [("start", "Getting started"), ("vms", "VMs"), ("use", "Work in a VM"), ("families", "Command families (boxery FAMILY --help)"), ("more", "More"),
+			("legacy", "Older spellings (still work; the same commands as the family actions)")],
+		options: [("--host NAME", "Run COMMAND on a host other than the default (boxery host use)"), ("--json", "JSON output on listings (fields: docs/cli.md#json-output)"),
+			("-h, --help", "Show help; boxery COMMAND --help shows a command's"), ("help --all", "Every command, every family action and every older spelling")],
+		footer: "Docs: ${boxery.help.DOCS}cli.md\nAgents: prefer the vm_* tools (boxery-mcp or the pi extension): ${boxery.help.DOCS}mcp.md",
+		hidden: ["legacy"], families: "families", width: 36, color: boxery.help.colors(), table: command_table(),
+	}
+	for i in 0..c.table.len() {
+		let e = c.table[i].clone()
+		if e.actions.len() == 0 { continue }
+		if e.usage.len() == 0 {
+			let lines: Vec<str> = []
+			for a in e.actions { if boxery.help.action_help(c, e.name, a.name) is .Some(h) { lines.append_cloned(h.usage) } }
+			c.table[i].usage = move lines
+		}
+		if e.list.len == 0 { c.table[i].list = "${e.name} ${std.text.join([a.name.clone() for a in e.actions], "|")}" }
+	}
+	c
+}
+priv fn is_help(w: str) -> bool { w == "-h" || w == "--help" }
+
+/// boxery help [--all | COMMAND [ACTION]]: the same pages as COMMAND --help.
+pub fn show_help(all_words: Vec<str>) needs { boxery.Sys } fails { boxery.Fail } {
+	let cli = cli_help()
+	let words = all_words.clone()
+	// Explicit help has no payload: a redundant trailing help flag is accepted (host add --help).
+	if words.len() > 1 && is_help(words[words.len() - 1]) { let _ = try words.pop() }
+	if words.len() == 0 || words[0] == "--all" {
+		if words.len() > 1 { fail bad_use(boxery.help.usage(cli, "help", "", "")) }
+		boxery.write_fd(1, boxery.help.top(cli, words.len() > 0))
+		return
+	}
+	let cmd = boxery.help.resolve(cli, words[0]) ?? fail bad_use(boxery.help.unknown_command(cli, words[0]))
+	let e = boxery.help.find(cli, cmd) ?? return
+	if e.actions.len() == 0 { boxery.write_fd(1, boxery.help.command(cli, e)); return }
+	if words.len() > 2 { fail bad_use(boxery.help.usage(cli, "help", "", "")) }
+	if words.len() == 1 { boxery.write_fd(1, boxery.help.family(cli, e)); return }
+	let h = boxery.help.action_help(cli, cmd, words[1]) ?? fail bad_use(boxery.help.unknown_action(cli, cmd, .Some(words[1].clone())))
+	boxery.write_fd(1, boxery.help.command(cli, h))
+}
