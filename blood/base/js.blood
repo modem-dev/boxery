@@ -65,3 +65,24 @@ pub fn hundredths(n: i64) -> std.json.Value {
 	let frac = "${if n % 100 < 10 { "0" } else { "" }}${n % 100}"
 	parse("${n / 100}.${if frac.ends_with("0") { frac[0..1].clone() } else { frac.clone() }}") ?? .Null
 }
+/// V[KEY] = X on an object: replaced where it is, or added at the end.
+pub fn set(mut v: std.json.Value, key: str, x: std.json.Value) {
+	let fields: Vec<(str, std.json.Value)> = []
+	let done = false
+	if v is .Object { keys, values } {
+		for i in 0..std.buf.len(keys) {
+			if keys[i] == key { fields.push((key.clone(), x.clone())); done = true } else { fields.push((keys[i].clone(), values[i].clone())) }
+		}
+	}
+	if !done { fields.push((key.clone(), x.clone())) }
+	v = obj(fields)
+}
+/// V[KEY], null when it isn't there.
+pub fn at(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(f) { f.to_owned() } else { .Null } }
+pub fn is_true(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(.Bool { value }) { value } else { false } }
+/// An array's elements.
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> {
+	let out: Vec<std.json.Value> = []
+	for i in 0..v.len() { if v.at_view(i) is .Some(e) { out.push(e.to_owned()) } }
+	out
+}

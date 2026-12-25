@@ -1,0 +1,130 @@
+/// ssh to VMs: running a script in one, and why one can't be reached.
+namespace boxery.core
+
+pub const VM_HOME: str = "/home/agent"
+pub const PROJECT: str = "/home/agent/project"
+
+pub fn assert_name(name: str) -> str fails { boxery.Fail } { if boxery.is_name(name) { name.clone() } else { fail boxery.err("invalid VM name \"$name\"") } }
+
+/// VM path for a path as given: ~ is the VM's home, relative paths are below ~/project.
+pub fn vm_path(p: str) -> str {
+	let s = p.trim()
+	if s.len == 0 || s == "." { return PROJECT }
+	if s == "~" { return VM_HOME }
+	if s.starts_with("~/") { return "$VM_HOME${s[1..s.len]}" }
+	let slash = s.len > 1 && s.ends_with("/")
+	let n = std.path.normalize(if s.starts_with("/") { s } else { "$PROJECT/$s" })
+	if slash && !n.ends_with("/") { "$n/" } else { n }
+}
+
+/// How ssh_run runs. `input` is the script's stdin.
+pub struct Ssh {
+	input: Option<Vec<u8>> = Option<Vec<u8>>.None,
+	timeout_ms: u64 = 0,
+	max_bytes: u64 = 67108864,
+	/// Let ssh ask (a terminal's passphrase).
+	may_ask: bool = false,
+	/// In its own process group, so a terminal's Ctrl-C doesn't cut off a remote step that must finish.
+	detached: bool = false,
+	/// Not stopped by the context's cancellation.
+	keep: bool = false,
+}
+pub fn need_set_up(c: Ctx) needs { boxery.Sys } fails { boxery.Fail } {
+	if !boxery.fs.exists(c.host.ssh_conf) { fail boxery.err("boxery not set up (${c.host.ssh_conf} missing); run: boxery setup user@host") }
+}
+/// Run a bash script in VM. ssh exit 255 fails with why the VM can't be reached, unless a fresh connection
+/// works: then the 255 was the script's own.
+pub fn ssh_run(c: Ctx, vm: str, script: str, how: Ssh) -> boxery.proc.Done needs { boxery.Sys } fails { boxery.Fail } {
+	assert_name(vm)?
+	need_set_up(c)?
+	let argv: Vec<str> = ["ssh", "-F", c.host.ssh_conf.clone()]
+	if !how.may_ask { argv.append_cloned(["-o", "BatchMode=yes"]) }
+	argv.push("$vm.boxery")
+	argv.push("bash -c ${boxery.shell_quote(script)}")
+	let d = boxery.proc.run(.{ argv, env: boxery.env_list(c.config.env), stdin: if how.input is .Some(b) { boxery.proc.In.Bytes { bytes: b.clone() } } else { boxery.proc.In.Null },
+		stderr: .Capture, timeout_ms: how.timeout_ms, max_output: how.max_bytes, detached: how.detached, watch_fd: if how.keep { -1 } else { c.watch_fd }, linger_ms: 1000 }) ?? fail boxery.err("cannot run ssh")
+	if d.too_much { fail boxery.err("output exceeded ${how.max_bytes / 1048576} MiB; refusing to buffer more") }
+	if d.code != 255 || d.signal != 0 || d.stopped || d.timed_out { return d }
+	if vm_problem(c, vm)? is .Some(p) { fail boxery.err(p.message) }
+	d
+}
+/// The same, a failure of the script being ours: its stdout.
+pub fn ssh_ok(c: Ctx, vm: str, script: str, how: Ssh) -> Vec<u8> needs { boxery.Sys } fails { boxery.Fail } {
+	let d = ssh_run(c, vm, script, how)?
+	if d.code != 0 {
+		let why = boxery.utf8(d.stderr).trim()
+		fail boxery.err(if why.len > 0 { why } else { "command failed (exit ${d.code})" })
+	}
+	d.stdout
+}
+
+pub fn no_such_vm(c: Ctx, vm: str) -> str needs { boxery.Sys } { "no such vm: $vm on host ${c.host.name} (${cli_hint(c, "ls")} lists them)" }
+
+/// Why a VM can't be used. known: the host's records explain it. missing: the host has no such VM.
+pub struct Problem { message: str, known: bool, missing: bool = false }
+/// Why ssh to VM exited 255, or None when it can be reached after all. 255 is ssh's own failure but also a
+/// remote command's exit status, and with ControlPersist OpenSSH drops the ProxyCommand's stderr. So: first a
+/// connection of its own, which keeps that stderr; if it works, the 255 was the command's. Otherwise the host's
+/// VM list says what to do.
+pub fn vm_problem(c: Ctx, vm: str) -> Option<Problem> needs { boxery.Sys } fails { boxery.Fail } {
+	assert_name(vm)?
+	let probe = (try boxery.proc.run(.{ argv: ["ssh", "-F", c.host.ssh_conf.clone(), "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "$vm.boxery", "true"],
+		env: boxery.env_list(c.config.env), stdout: .Null, stderr: .Capture, timeout_ms: 20000, watch_fd: c.watch_fd })).ok() ?? boxery.proc.Done { code: 127 }
+	if probe.code == 0 && !probe.timed_out && !probe.stopped { return .None }
+	let said_lines = [l.clone().trim() for l in std.text.split(boxery.utf8(probe.stderr), "\n") if l.clone().trim().len > 0]
+	let from: u64 = if said_lines.len() > 3 { said_lines.len() - 3 } else { 0 }
+	let said = std.text.join([said_lines[i].clone() for i in from..said_lines.len()], "; ")
+	let listed = try list_vms(c, false, .{ timeout_ms: 20000 })
+	let vms = match listed {
+		.Ok(v) => v,
+		.Err(e) => { return .Some(Problem { message: "VM \"$vm\" unreachable over ssh: ${if said.len > 0 { said } else { e.msg }}", known: false }) },
+	}
+	for v in vms {
+		if boxery.js.str_of(v, "name") != vm { continue }
+		let state = boxery.js.str_of(v, "state")
+		if state.len > 0 && state != "running" && state != "idle" {
+			return .Some(Problem { known: true, message: if state.ends_with("ing") { "VM $vm is $state; try again when it's running (${cli_hint(c, "ls")} shows its state)" } else { "VM $vm is $state; start it: ${cli_hint(c, "start $vm")}" } })
+		}
+		if v.get_view("lease") is .Some(l) && !(l is .Null) {
+			let mine = find_lease(c, vm)
+			let .Some(m) = mine else {
+				return .Some(Problem { known: true, message: "VM $vm is in the host's shared pool: only the holder of a lease on it can reach it, and this machine holds none (${cli_hint(c, "acquire")} leases a pool VM; ${cli_hint(c, "leases")} lists yours)" })
+			}
+			if m.expires * 1000 < boxery.now_ms() {
+				return .Some(Problem { known: true, message: "your lease on VM $vm has expired, so it no longer lets you in (${cli_hint(c, "leases")} lists yours; ${cli_hint(c, "acquire")} leases a pool VM again)" })
+			}
+		}
+		let why = if said.len > 0 { said } else if probe.timed_out || probe.signal != 0 { "timed out" } else { "connection failed" }
+		return .Some(Problem { message: "VM \"$vm\" unreachable over ssh: $why", known: false })
+	}
+	.Some(Problem { message: no_such_vm(c, vm), known: true, missing: true })
+}
+
+// ---------------------------------------------------------------- the host's VM list
+
+/// The host's VMs as `ls --json` prints them.
+pub fn host_vms(c: Ctx, refresh: bool, how: Call) -> Vec<std.json.Value> needs { boxery.Sys } fails { boxery.Fail } {
+	let args: Vec<str> = ["ls", "--json"]
+	if refresh { args.push("--refresh") }
+	vm_rows(c.config, host_run(c, args, how)?)?
+}
+pub fn vm_rows(c: Config, out: str) -> Vec<std.json.Value> fails { boxery.Fail } {
+	if !out.starts_with("[") { fail boxery.err("host returned no JSON for 'ls --json' (update boxery-host on ${c.host})") }
+	let v = boxery.js.parse(out)?
+	boxery.js.items(v)
+}
+/// VMS with this machine's grants (docs/cli.md: boxery ls --json).
+pub fn with_grants(c: Ctx, vms: Vec<std.json.Value>) -> Vec<std.json.Value> needs { boxery.Sys } fails { boxery.Fail } {
+	let out: Vec<std.json.Value> = []
+	for v in vms {
+		let name = boxery.js.str_of(v, "name")
+		if !boxery.is_name(name) { fail boxery.err("bad VM name from host: $name") }
+		let row = v.clone()
+		boxery.js.set(mut row, "grants", boxery.js.list([grant_json(g) for g in list_grants(c, name)?]))
+		out.push(row)
+	}
+	out
+}
+pub fn list_vms(c: Ctx, refresh: bool, how: Call) -> Vec<std.json.Value> needs { boxery.Sys } fails { boxery.Fail } {
+	with_grants(c, host_vms(c, refresh, how)?)?
+}

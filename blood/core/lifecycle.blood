@@ -1,0 +1,165 @@
+/// VM lifecycle on this side: what new, fork, rm, start, stop, resize, snap, revert, patch and build-base do,
+/// for the CLI and the MCP server alike. The host does the work; here what lives on this machine is kept in
+/// step: shared ssh connections (closed when a VM restarts or goes), ssh_config, and grants (pushed again when
+/// a restart drops them). Approval of grants belongs to the front-ends; these take approved specs.
+namespace boxery.core
+
+/// Lines for a person: straight to the terminal (the CLI), or kept (a tool's answer).
+pub struct Log { direct: bool = false, lines: Vec<str> = Vec.new() }
+/// A warning or diagnostic: stderr in the terminal.
+pub fn Log.line(mut l: Log, s: str) needs { boxery.Sys } { if l.direct { boxery.eprint(if s.ends_with("\n") { s } else { "$s\n" }) } else { l.lines.push(s.clone()) } }
+/// A result beside the host's: stdout in the terminal.
+pub fn Log.say(mut l: Log, s: str) needs { boxery.Sys } { if l.direct { boxery.print(s) } else { l.lines.push(s.clone()) } }
+
+/// A VM operation that restarts or replaces it: its shared connection is stale before and after.
+priv fn around(c: Ctx, vm: str, args: Vec<str>, how: Call) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	close_master(c, vm)
+	let r = try host_run(c, args, how)
+	close_master(c, vm)
+	r?
+}
+
+/// Shape and size flags for new, fork and resize ("" for one not given).
+pub struct Size { shape: str = "", cpus: str = "", mem: str = "", disk: str = "" }
+priv fn size_args(z: Size) -> Vec<str> fails { boxery.Fail } {
+	let out: Vec<str> = []
+	if z.shape.len > 0 {
+		if !boxery.is_name(z.shape) { fail boxery.err("invalid shape name: ${z.shape}") }
+		out.append_cloned(["--shape", z.shape.clone()])
+	}
+	let sizes: Vec<(str, str)> = [("--cpus", z.cpus.clone()), ("--mem", z.mem.clone()), ("--disk", z.disk.clone())]
+	for (k, v) in sizes {
+		if v.len == 0 { continue }
+		if !boxery.is_digits(v) { fail boxery.err("$k must be a number") }
+		out.push(k.clone())
+		out.push(v.clone())
+	}
+	out
+}
+pub fn assert_snap(s: str) -> str fails { boxery.Fail } { if boxery.is_snap(s) { s.clone() } else { fail boxery.err("invalid snapshot name \"$s\"") } }
+pub fn assert_image(s: str) -> str fails { boxery.Fail } { if boxery.is_image(s) { s.clone() } else { fail boxery.err("invalid image \"$s\" (use VM@SNAP)") } }
+
+/// Drop this machine's grants for NAME.
+pub fn forget_grants(c: Ctx, name: str) needs { boxery.Sys } {
+	let _ = try boxery.fs.remove("${c.host.dir}/grants/$name")
+	let _ = try boxery.fs.remove("${c.host.dir}/grants/.$name.edge")
+}
+/// Before making VMs NAMES: drop the grants kept here for earlier VMs of those names. The host can delete a VM
+/// without this machine, and a new one must not get what was approved for it. A VM that exists keeps its grants.
+priv fn forget_stale_grants(c: Ctx, names: Vec<str>, mut log: Log) needs { boxery.Sys } fails { boxery.Fail } {
+	let dir = "${c.host.dir}/grants"
+	let kept = [n.clone() for n in names if boxery.fs.exists("$dir/$n") || boxery.fs.exists("$dir/.$n.edge")]
+	if kept.len() == 0 { return } // the usual case costs no host call
+	let there = [boxery.js.str_of(v, "name") for v in host_vms(c, false, .{})?]
+	let dropped = false
+	for n in kept {
+		if there.any({ x => x == n }) { continue }
+		let gs = try list_grants(c, n)
+		let had = if gs is .Ok(g) { std.text.join([grant_label(x) for x in g], ", ") } else { "unreadable" }
+		forget_grants(c, n)
+		dropped = true
+		if had.len > 0 { log.line("boxery: dropped the grants of an earlier VM named $n: $had") }
+	}
+	if dropped { write_ssh_config(c)? } // it forwards the ssh agent to VMs granted it
+}
+
+/// What a new VM is made from ("" for what isn't given), and the approved grants it starts with.
+pub struct NewVm { size: Size = Size {}, from: str = "", headless: bool = false, layers: str = "", auto_delete: bool = false, grants: Vec<Spec> = Vec.new() }
+pub fn new_vm(c: Ctx, name: str, n: NewVm, how: Call, mut log: Log) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	assert_name(name)?
+	if n.from.len > 0 { assert_image(n.from)? }
+	for i in 0..n.layers.len { let b = n.layers.byte(i); if !(b >= 97 && b <= 122) && !std.text.is_ascii_digit(b) && b != 44 && b != 45 { fail boxery.err("invalid layer list: ${n.layers}") } }
+	forget_stale_grants(c, [name.clone()], mut log)?
+	let args: Vec<str> = ["new", name.clone()]
+	if n.headless { args.push("--headless") }
+	if n.layers.len > 0 { args.append_cloned(["--layers", n.layers.clone()]) }
+	args.append_cloned(size_args(n.size)?)
+	if n.from.len > 0 { args.append_cloned(["--from", n.from.clone()]) }
+	if n.auto_delete { args.push("--auto-delete") }
+	let out = host_run(c, args, how)?
+	if n.grants.len() > 0 { log.say(add_grants(c, name, n.grants)?) }
+	out
+}
+/// Copy SRC into new VMs DSTS, each given GRANTS. The forks that were made keep them even if another failed.
+pub fn fork_vm(c: Ctx, src: str, dsts: Vec<str>, size: Size, grants: Vec<Spec>, how: Call, mut log: Log) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	assert_name(src)?
+	if dsts.len() == 0 { fail boxery.err("fork needs at least one destination") }
+	for d in dsts { assert_name(d)? }
+	forget_stale_grants(c, dsts, mut log)?
+	let args: Vec<str> = ["fork", src.clone()]
+	args.append_cloned(dsts)
+	args.append_cloned(size_args(size)?)
+	let r = try host_run(c, args, how)
+	if grants.len() > 0 {
+		for d in dsts {
+			if (try add_grants(c, d, grants)) is .Ok(t) { log.say(t) } else { log.line("boxery: could not apply grants to $d") }
+		}
+	}
+	r?
+}
+pub fn rm_vm(c: Ctx, name: str, how: Call) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	assert_name(name)?
+	let out = around(c, name, ["rm", name.clone()], how)?
+	forget_grants(c, name)
+	write_ssh_config(c)?
+	out
+}
+pub fn start_vm(c: Ctx, name: str, how: Call, mut log: Log) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	assert_name(name)?
+	let out = around(c, name, ["start", name.clone()], how)?
+	reapply_pushed(c, name, false, true, mut log)
+	out
+}
+pub fn stop_vm(c: Ctx, name: str, how: Call) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	assert_name(name)?
+	around(c, name, ["stop", name.clone()], how)?
+}
+/// Change a VM's size (it restarts if running; disk only grows).
+pub fn resize_vm(c: Ctx, name: str, size: Size, how: Call, mut log: Log) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	assert_name(name)?
+	let args: Vec<str> = ["resize", name.clone()]
+	args.append_cloned(size_args(size)?)
+	let out = around(c, name, args, how)?
+	reapply_pushed(c, name, false, false, mut log)
+	out
+}
+/// Back to snapshot SNAP. Its tmpfs comes back too: grants are always reconciled to the current ones.
+pub fn revert_vm(c: Ctx, name: str, snap: str, how: Call, mut log: Log) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	assert_name(name)?
+	assert_snap(snap)?
+	let out = around(c, name, ["revert", name.clone(), snap.clone()], how)?
+	reapply_pushed(c, name, true, false, mut log)
+	out
+}
+/// Pool administration passed through; a pool VM named in it gets its shared connection closed around it.
+pub fn pool(c: Ctx, args: Vec<str>, how: Call) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let all: Vec<str> = ["pool"]
+	all.append_cloned(args)
+	if args.len() > 1 && boxery.is_name(args[1]) { return around(c, args[1], all, how)? }
+	host_run(c, all, how)?
+}
+/// Update running VMs' guest software (NAME or --all, [--wait S]). A restart drops the shared connection and the
+/// pushed grants: both are renewed, for every VM it may have touched.
+pub fn patch(c: Ctx, args: Vec<str>, how: Call, mut log: Log) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let names: Vec<str> = []
+	if args.len() > 0 && args[0] == "--all" {
+		for v in host_vms(c, false, .{})? {
+			let n = boxery.js.str_of(v, "name")
+			if boxery.js.str_of(v, "state") == "running" && boxery.is_name(n) { names.push(n) }
+		}
+	} else { names.push(assert_name(if args.len() > 0 { args[0] } else { "" })?) }
+	for n in names { close_master(c, n) }
+	let all: Vec<str> = ["patch"]
+	all.append_cloned(args)
+	let r = try host_run(c, all, how)
+	for n in names { close_master(c, n); reapply_pushed(c, n, false, false, mut log) }
+	r?
+}
+/// Re-pin VM NAME's ssh host key on the host.
+pub fn pin_vm(c: Ctx, name: str, from_guest: bool, how: Call) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	assert_name(name)?
+	close_master(c, name)
+	let args: Vec<str> = ["pin", name.clone()]
+	if from_guest { args.push("--from-guest") }
+	host_run(c, args, how)?
+}

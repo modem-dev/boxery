@@ -1,0 +1,491 @@
+/// Grants: what a VM may use of this machine's credentials, and pushing them to it. A person's approval belongs
+/// to the front-ends; nothing here asks.
+///
+/// Stored one per line in the profile's grants/VM, tab-separated: KIND KEY EXTRA (env VAR CMD; file LOCAL
+/// REMOTE; http HOST AUTH;ro|;CMD; llm PROVIDER; ssh-agent). grants/.VM.edge marks VMs with edge routes on the host.
+namespace boxery.core
+
+/// A stored grant.
+pub struct Grant { kind: str, var: str = "", cmd: str = "", host: str = "", auth: str = "", readonly: bool = false, local: str = "", remote: str = "", provider: str = "" }
+/// A validated request. `requested` is the path the asker named, when it leads elsewhere through a symlink.
+pub struct Spec { kind: str, spec: str, readonly: bool = false, cmd: str = "", auth: str = "", host: str = "", var: str = "", provider: str = "", local: str = "", requested: str = "", remote: str = "" }
+
+pub const OPENSHELL_GRANTS: str = "OpenShell credentials and egress are managed through OpenShell providers/policy, not Boxery grants"
+
+priv fn split3(line: str) -> (str, str, str) {
+	let f = std.text.split(line, "\t")
+	(f[0].clone(), if f.len() > 1 { f[1].clone() } else { "" }, if f.len() > 2 { f[2].clone() } else { "" })
+}
+pub fn list_grants(c: Ctx, vm: str) -> Vec<Grant> needs { boxery.Sys } fails { boxery.Fail } {
+	assert_name(vm)?
+	let out: Vec<Grant> = []
+	for line in boxery.lines(boxery.or_empty(boxery.fs.read_opt("${c.host.dir}/grants/$vm")?)) {
+		let (kind, a, b) = split3(line)
+		out.push(match kind {
+			"ssh-agent" => .{ kind },
+			"env" => .{ kind, var: a, cmd: b },
+			"file" => .{ kind, local: a, remote: if b.starts_with("$VM_HOME/") { b } else { "$VM_HOME/$b" } },
+			"llm" => .{ kind, provider: a },
+			"http" => {
+				let rest = boxery.after(b, ";")
+				.{ kind, host: a, auth: boxery.before(b, ";"), readonly: boxery.before(rest, ";") == "ro", cmd: boxery.after(rest, ";") }
+			},
+			_ => fail boxery.err("unknown stored grant kind: $kind"),
+		})
+	}
+	out
+}
+pub fn grant_json(g: Grant) -> std.json.Value {
+	let f: Vec<(str, std.json.Value)> = [("kind", boxery.js.s(g.kind))]
+	match g.kind {
+		"env" => { f.push(("var", boxery.js.s(g.var))); f.push(("cmd", if g.cmd.len > 0 { boxery.js.s(g.cmd) } else { boxery.js.null() })) },
+		"file" => { f.push(("local", boxery.js.s(g.local))); f.push(("remote", boxery.js.s(g.remote))) },
+		"llm" => f.push(("provider", boxery.js.s(g.provider))),
+		"http" => { f.push(("host", boxery.js.s(g.host))); f.push(("auth", boxery.js.s(g.auth))); f.push(("readonly", boxery.js.b(g.readonly))); f.push(("cmd", boxery.js.s(g.cmd))) },
+		_ => (),
+	}
+	boxery.js.obj(f)
+}
+/// A grant, short, for listings: env:VAR, file:PATH (under the VM's home), http:HOST, llm:PROVIDER, ssh-agent.
+pub fn grant_label(g: Grant) -> str {
+	match g.kind {
+		"env" => "env:${g.var}",
+		"file" => "file:${if g.remote.starts_with("$VM_HOME/") { g.remote[VM_HOME.len + 1..g.remote.len].clone() } else { g.remote.clone() }}",
+		"http" => "http:${g.host}",
+		"llm" => "llm:${g.provider}",
+		_ => g.kind.clone(),
+	}
+}
+pub fn format_grants(name: str, grants: Vec<Grant>) -> str {
+	if grants.len() == 0 { return "no grants for $name" }
+	let out: Vec<str> = ["grants for $name:"]
+	for g in grants {
+		out.push(match g.kind {
+			"ssh-agent" => "  ssh-agent   forward the user's local ssh agent",
+			"env" => "  env:${g.var}${if g.cmd.len > 0 { "   (from: ${g.cmd})" } else { "" }}",
+			"http" => "  http:${g.host}   (${g.auth}${if g.readonly { ", read-only" } else { "" }}; injected by the host proxy, never in the VM)",
+			"llm" => "  llm:${g.provider}   the host proxy's ${g.provider} route (credential stays on the host)",
+			_ => "  file:${g.local} → ${g.remote}",
+		})
+	}
+	std.text.join(out, "\n")
+}
+/// VM's grants. With none recorded, the host is asked whether VM exists, so a typo says "no such vm"; a host
+/// that can't be asked doesn't fail the listing.
+pub fn vm_grants(c: Ctx, vm: str) -> Vec<Grant> needs { boxery.Sys } fails { boxery.Fail } {
+	let grants = list_grants(c, vm)?
+	if grants.len() > 0 { return grants }
+	if (try list_vms(c, false, .{ timeout_ms: 20000 })) is .Ok(vms) && !vms.any({ v => boxery.js.str_of(v, "name") == vm }) { fail boxery.err(no_such_vm(c, vm)) }
+	grants
+}
+
+// ---------------------------------------------------------------- paths no request reaches
+
+/// DIR is one of the user's key directories (KEYS), or boxery's own state or other credentials.
+pub struct Denied { dir: str, keys: bool }
+pub fn is_within(p: str, dir: str) -> bool { p == dir || p.starts_with(if dir.ends_with("/") { dir } else { "$dir/" }) }
+/// boxery's own state (BOXERY_CONF and other ~/.config/boxery* profiles, BOXERY_HOME, registered profile
+/// directories, EXTRA) and the user's keys and agent credentials (~/.ssh, ~/.gnupg, ~/.pi): each as named and,
+/// when it exists, by its real path.
+pub fn denied_dirs(extra: Vec<str>) -> Vec<Denied> needs { boxery.Sys } {
+	let h = home()
+	let config = std.path.join(h, ".config")
+	let all: Vec<Denied> = [.{ dir: "$h/.ssh", keys: true }, .{ dir: "$h/.gnupg", keys: true }, .{ dir: boxery.env("BOXERY_CONF"), keys: false }, .{ dir: "$config/boxery", keys: false }]
+	for n in boxery.fs.names(config) { if n.starts_with("boxery") { all.push(.{ dir: "$config/$n", keys: false }) } }
+	all.push(.{ dir: boxery_home(), keys: false })
+	for d in registered_dirs() { all.push(.{ dir: d.clone(), keys: false }) }
+	all.push(.{ dir: "$h/.pi", keys: false })
+	for d in extra { all.push(.{ dir: d.clone(), keys: false }) }
+	let out: Vec<Denied> = []
+	for d in all {
+		if d.dir.len == 0 { continue }
+		let p = boxery.fs.absolute(d.dir)
+		let both: Vec<str> = [p.clone(), if boxery.fs.exists(p) { boxery.fs.real(p) } else { p.clone() }]
+		for x in both { if !out.any({ o => o.dir == x }) { out.push(.{ dir: x.clone(), keys: d.keys }) } }
+	}
+	out
+}
+
+// ---------------------------------------------------------------- requests
+
+/// A request as given. CLI: a person's own command line, which may name commands and http: grants.
+pub struct Request { spec: str, readonly: bool = false, cmd: str = "", auth: str = "", cwd: str = "", cli: bool = false }
+priv fn is_var(s: str) -> bool { plain_var(s) }
+priv fn dns_name(h: str) -> bool {
+	if h.len == 0 || h.len > 253 || h.starts_with(".") || h.starts_with("-") || h.ends_with(".") || h.ends_with("-") || h.contains("..") { return false }
+	for i in 0..h.len { let b = h.byte(i); if !(b >= 97 && b <= 122) && !std.text.is_ascii_digit(b) && b != 46 && b != 45 { return false } }
+	let dot = h.rfind(".") ?? return false
+	let tld = h[dot + 1..h.len].clone()
+	for i in 0..tld.len { if !(tld.byte(i) >= 97 && tld.byte(i) <= 122) { return false } }
+	tld.len >= 2 && dot > 0
+}
+priv fn all_of(s: str, extra: str) -> bool { for i in 0..s.len { if !std.text.is_ascii_alnum(s.byte(i)) && !extra.contains(s[i..i + 1]) { return false } }; s.len > 0 }
+priv fn valid_auth(a: str) -> bool {
+	if a == "bearer" { return true }
+	if a.starts_with("basic:") { return all_of(a[6..a.len].clone(), "._@+-") }
+	if !a.starts_with("header:") || !all_of(a[7..a.len].clone(), "-") { return false }
+	let h = std.text.ascii_lower_str(a[7..a.len].clone())
+	let framing: Vec<str> = ["host", "content-length", "connection", "transfer-encoding", "te", "upgrade", "proxy-connection", "keep-alive", "trailer"]
+	!framing.any({ x => x == h })
+}
+/// Validate a requested grant and resolve it to exactly what is stored. A file is resolved to its real path:
+/// every apply re-reads it, and a symlink left in the spec could be re-pointed after the user approved it.
+pub fn parse_grant(c: Ctx, r: Request) -> Spec needs { boxery.Sys } fails { boxery.Fail } {
+	let s = r.spec.trim()
+	if (r.readonly || r.auth.len > 0) && s != "github" && !(r.cli && s.starts_with("http:")) { fail boxery.err(if r.cli { "--auth/--readonly only apply to http: grants or github" } else { "readonly applies only to the github grant" }) }
+	if has_break(r.cmd) { fail boxery.err("--cmd must be a single line") }
+	if r.cmd.len > 0 && !r.cli { fail boxery.err("only the user can supply --cmd") }
+	if r.cmd.len > 0 && s != "github" && !s.starts_with("http:") && !s.starts_with("env:") { fail boxery.err("--cmd only applies to env/http/github grants") }
+	if s == "ssh-agent" { return .{ kind: "ssh-agent", spec: s } }
+	if s == "github" {
+		if r.auth.len > 0 { fail boxery.err("the github preset sets its own --auth") }
+		return .{ kind: "github", spec: s, readonly: r.readonly, cmd: r.cmd.clone() }
+	}
+	if r.cli && s.starts_with("http:") {
+		let host = s[5..s.len].clone()
+		if !dns_name(host) { fail boxery.err("invalid host '$host' (a DNS name; no scheme, port, path or IP)") }
+		let a = if r.auth.len > 0 { r.auth.clone() } else { "bearer" }
+		if !valid_auth(a) { fail boxery.err("invalid --auth '$a'") }
+		if r.cmd.len == 0 { fail boxery.err("$s needs --cmd CMD") }
+		return .{ kind: "http", spec: s, host, cmd: r.cmd.clone(), auth: a, readonly: r.readonly }
+	}
+	if s.starts_with("llm:") {
+		let p = s[4..s.len].clone()
+		if p != "chatgpt" && p != "openai" && p != "anthropic" && p != "ollama" { fail boxery.err("unknown LLM provider \"$p\" (llm:chatgpt, llm:openai, llm:anthropic or llm:ollama)") }
+		return .{ kind: "llm", spec: s, provider: p }
+	}
+	if s.starts_with("env:") && is_var(s[4..s.len].clone()) {
+		let v = s[4..s.len].clone()
+		// boxery's own settings, some of them its credentials (BOXERY_MCP_TOKEN drives every VM over HTTP MCP).
+		if v.starts_with("BOXERY_") { fail boxery.err("$$$v is boxery's own setting and can't be requested: BOXERY_* variables configure boxery, and some are its credentials") }
+		return .{ kind: "env", spec: s, var: v, cmd: r.cmd.clone() }
+	}
+	if s.starts_with("http:") { fail boxery.err("$s needs a command, run on the user's machine, that prints the secret; only the user can add it (boxery grant VM $s --cmd '…'). For GitHub, request the github grant.") }
+	if !s.starts_with("file:") { fail boxery.err("unknown grant \"$s\" (llm:PROVIDER, ssh-agent, env:VAR, file:LOCAL[=REMOTE] or github)") }
+	parse_file_grant(c, s, r.cwd)?
+}
+priv fn parse_file_grant(c: Ctx, s: str, cwd: str) -> Spec needs { boxery.Sys } fails { boxery.Fail } {
+	let rest = s[5..s.len].clone()
+	let loc = boxery.before(rest, "=")
+	if loc.len == 0 { fail boxery.err("usage: file:LOCAL[=REMOTE]") }
+	let named = expand_home(loc)
+	let local = boxery.fs.absolute(if named.starts_with("/") || cwd.len == 0 { named } else { std.path.join(cwd, named) })
+	let st = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(local))).ok() ?? fail boxery.err("no such local file: $local")
+	let real = boxery.fs.real(local)
+	if !(st.kind is .File) { fail boxery.err("not a regular file: $local") }
+	if st.len > 1048576 { fail boxery.err("file grants are limited to 1 MiB: $local") }
+	// Keys, boxery's own credentials and agent logins are never requestable. (A broken registry refuses rather
+	// than miss a profile.)
+	let shown = if real == local { local.clone() } else { "$local (→ $real)" }
+	let extra = [h.dir.clone() for h in registered_hosts()?]
+	extra.push(c.host.dir.clone())
+	for d in denied_dirs(extra) {
+		if !is_within(real, d.dir) { continue }
+		if d.keys { fail boxery.err("$shown holds keys; request ssh-agent instead (the keys stay on the user's machine)") }
+		fail boxery.err("$shown is inside ${d.dir} (boxery's own configuration or the user's credentials) and can't be granted")
+	}
+	// REMOTE is relative to the VM's home; ~/… and /home/agent/… spellings are accepted too.
+	let remote = if !rest.contains("=") { "project/${std.path.file_name(local) ?? ""}" } else { boxery.after(rest, "=") }
+	if remote.starts_with("~/") { remote = remote[2..remote.len].clone() }
+	if remote.starts_with("$VM_HOME/") { remote = remote[VM_HOME.len + 1..remote.len].clone() }
+	if remote.len == 0 || remote.starts_with("/") || "/$remote/".contains("/../") || has_break("$remote$real") { fail boxery.err("invalid remote path: ${if remote.len > 0 { remote } else { "(empty)" }} (relative to $VM_HOME)") }
+	.{ kind: "file", spec: "file:$real=$remote", local: real.clone(), requested: if real == local { "" } else { local.clone() }, remote }
+}
+/// The person's spec words: SPEC [--readonly] [--cmd CMD] [--auth AUTH] …
+pub fn parse_grant_args(c: Ctx, words: Vec<str>) -> Vec<Spec> needs { boxery.Sys } fails { boxery.Fail } {
+	if words.len() == 0 { fail boxery.err("grant needs at least one spec") }
+	let out: Vec<Spec> = []
+	let i: u64 = 0
+	while i < words.len() {
+		let r = Request { spec: words[i].clone(), cli: true }
+		i = i + 1
+		while i < words.len() && words[i].starts_with("--") {
+			let flag = words[i].clone()
+			i = i + 1
+			if flag == "--readonly" { r.readonly = true; continue }
+			if flag != "--cmd" && flag != "--auth" { fail boxery.err("unknown flag $flag") }
+			if i >= words.len() { fail boxery.err("$flag needs a value") }
+			if flag == "--cmd" { r.cmd = words[i].clone() } else { r.auth = words[i].clone() }
+			i = i + 1
+		}
+		out.push(parse_grant(c, r)?)
+	}
+	out
+}
+/// VM's stored grants as specs, validated again: what fork --grants copies.
+pub fn stored_specs(c: Ctx, vm: str) -> Vec<Spec> needs { boxery.Sys } fails { boxery.Fail } {
+	let out: Vec<Spec> = []
+	for g in list_grants(c, vm)? {
+		let spec = match g.kind { "file" => "file:${g.local}=${g.remote}", "env" => "env:${g.var}", "http" => "http:${g.host}", "llm" => "llm:${g.provider}", _ => g.kind.clone() }
+		out.push(parse_grant(c, .{ spec, readonly: g.readonly, cmd: g.cmd.clone(), auth: g.auth.clone(), cli: true })?)
+	}
+	out
+}
+
+// ---------------------------------------------------------------- what the person is asked
+
+priv fn tilde(p: str) -> str needs { boxery.Sys } {
+	let h = boxery.fs.real(home())
+	if is_within(p, h) { "~${p[h.len..p.len]}" } else { p.clone() }
+}
+/// Whitespace runs as one space, trimmed.
+pub fn one_line(s: str) -> str { std.text.join(std.text.split_whitespace(s), " ") }
+/// What the user is agreeing to, in their terms. The agent's reason comes last and is labelled as such.
+pub fn grant_prompt(c: Ctx, vm: str, g: Spec, reason: str) -> str needs { boxery.Sys } {
+	let host = c.host.name.clone()
+	let out: Vec<str> = ["Give VM \"$vm\" on host \"$host\" access to:", ""]
+	match g.kind {
+		"llm" => out.append_cloned(["llm:${g.provider}: the VM host's ${g.provider} credential, through its proxy.", "The VM never holds the key, but its agents can spend on it (inference only) until you revoke it."]),
+		"ssh-agent" => out.append_cloned(["ssh-agent: your ssh agent is forwarded while you're connected.", "Processes in the VM can ask it to sign (git over ssh, ssh to other machines). Your keys stay on this machine."]),
+		"env" => out.append_cloned(["env:${g.var}: ${if g.cmd.len > 0 { "the output of `${g.cmd}` on this machine" } else { "the value of $$${g.var} on this machine (${boxery.host.hostname()})" }}.", "It is set in the VM's login shells, from memory (tmpfs). Anything running in the VM can read it."]),
+		"file" => {
+			out.push("file: ${tilde(g.local)}")
+			if g.requested.len > 0 { out.push("  (the agent asked for ${tilde(g.requested)}, which leads here through a symlink)") }
+			out.push("  → in the VM: ~/${g.remote}")
+			out.push("Its contents are copied into the VM's memory (tmpfs, never its disk or snapshots). Anything running in the VM can read it.")
+		},
+		"http" => out.append_cloned(["http:${g.host}${if g.readonly { " (read-only)" } else { "" }}: HTTPS access using ${g.auth}.", "The secret comes from `${g.cmd}` on this machine. It stays on the VM host's proxy; the VM never holds it."]),
+		_ => out.append_cloned(["github${if g.readonly { " (read-only)" } else { "" }}: git over https and the GitHub API, as this machine's `${if g.cmd.len > 0 { g.cmd } else { "gh auth token" }}`.",
+			"The token stays on the VM host's proxy; the VM never holds it.${if g.readonly { " Only clone/fetch and GET requests are allowed." } else { " That includes git push and API writes." }}"]),
+	}
+	out.push("")
+	out.push("Revoke any time: ${grant_command("revoke", vm, host, g)}")
+	let why = boxery.utf8_cut(one_line(reason), 300)
+	if why.len > 0 { out.push(""); out.push("The agent's reason: \"$why\"") }
+	std.text.join(out, "\n")
+}
+/// Grant arguments, for whoever spells the command.
+pub fn grant_args(verb: str, vm: str, g: Spec) -> Vec<str> {
+	let out: Vec<str> = [vm.clone(), if verb == "revoke" && g.kind == "file" { "file:${g.local}" } else { g.spec.clone() }]
+	if verb == "grant" {
+		if g.readonly { out.push("--readonly") }
+		if g.cmd.len > 0 { out.append_cloned(["--cmd", g.cmd.clone()]) }
+		if g.auth.len > 0 { out.append_cloned(["--auth", g.auth.clone()]) }
+	}
+	out
+}
+pub fn grant_command(verb: str, vm: str, host: str, g: Spec) -> str {
+	let w: Vec<str> = ["boxery", "--host", host.clone(), verb.clone()]
+	w.append_cloned(grant_args(verb, vm, g))
+	std.text.join([boxery.help.shell_word(x) for x in w], " ")
+}
+
+// ---------------------------------------------------------------- the store
+
+/// Change VM's stored rows under its lock.
+priv fn edit_store(c: Ctx, vm: str, rows_of: Edit) -> Vec<str> needs { boxery.Sys } fails { boxery.Fail } {
+	assert_name(vm)?
+	let dir = "${c.host.dir}/grants"
+	let (file, lock) = ("$dir/$vm", "$dir/.$vm.lock")
+	boxery.fs.mkdirs(dir, 448)?
+	boxery.fs.chmod(dir, 448)?
+	let tries: u64 = 0
+	while !boxery.fs.create_new(lock, "")? {
+		tries = tries + 1
+		if tries > 300 { fail boxery.err("$lock: file already exists") }
+		boxery.sleep_ms(100)
+	}
+	let r = try {
+		let rows = boxery.lines(boxery.or_empty(boxery.fs.read_opt(file)?))
+		let messages: Vec<str> = []
+		match rows_of {
+			.Add { rows: more } => {
+				for m in more {
+					let (k, a, _) = split3(m)
+					rows = [x.clone() for x in rows if split3(x).0 != k || split3(x).1 != a]
+					rows.push(m.clone())
+				}
+			},
+			.Drop { specs, selectors } => {
+				for i in 0..specs.len() {
+					let before = rows.len()
+					rows = [x.clone() for x in rows if !selected(split3(x), selectors[i])]
+					messages.push(if rows.len() < before || specs[i] == "all" { "==> revoked ${specs[i]}" } else { "boxery: no grant ${specs[i]}" })
+				}
+			},
+		}
+		if rows.len() == 0 { boxery.fs.remove(file)? } else { publish(file, "${std.text.join(rows, "\n")}\n", 384)? }
+		messages
+	}
+	let _ = try boxery.fs.remove(lock)
+	r?
+}
+enum Edit { Add { rows: Vec<str> }, Drop { specs: Vec<str>, selectors: Vec<Vec<(str, str)>> } }
+priv fn selected(row: (str, str, str), by: Vec<(str, str)>) -> bool {
+	for (k, a) in by {
+		if k == "all" { return true }
+		if k == "github" { if row.0 == "http" && (row.1 == "github.com" || row.1 == "api.github.com") { return true }; continue }
+		if row.0 == k && (k == "ssh-agent" || row.1 == a || row.2 == a) { return true }
+	}
+	false
+}
+priv fn rows_for(g: Spec) -> Vec<str> {
+	let ro = if g.readonly { "ro" } else { "" }
+	match g.kind {
+		"github" => {
+			let cmd = if g.cmd.len > 0 { g.cmd.clone() } else { "gh auth token" }
+			["http\tgithub.com\tbasic:x-access-token;$ro;$cmd", "http\tapi.github.com\tbearer;$ro;$cmd"]
+		},
+		"http" => ["http\t${g.host}\t${g.auth};$ro;${g.cmd}"],
+		"env" => ["env\t${g.var}\t${g.cmd}"],
+		"file" => ["file\t${g.local}\t${g.remote}"],
+		"llm" => ["llm\t${g.provider}\t"],
+		_ => ["ssh-agent\t\t"],
+	}
+}
+/// Save a validated, approved batch, then reconcile. Everything is validated again before any write.
+pub fn add_grants(c: Ctx, vm: str, specs: Vec<Spec>) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	if host_backend(c.host) == "openshell" { fail boxery.err(OPENSHELL_GRANTS) }
+	assert_name(vm)?
+	let rows: Vec<str> = []
+	let said: Vec<str> = []
+	for g in specs {
+		let checked = parse_grant(c, .{ spec: g.spec.clone(), readonly: g.readonly, cmd: g.cmd.clone(), auth: g.auth.clone(), cli: true })?
+		if g.kind == "file" && checked.local != g.local { fail boxery.err("grant file:${g.local}: path changed since approval; ask again") }
+		rows.append_cloned(rows_for(checked))
+		said.push("==> granted ${checked.spec} to $vm")
+	}
+	let _ = edit_store(c, vm, .Add { rows })?
+	"${std.text.join(said, "\n")}\n${grants_changed(c, vm)}"
+}
+pub fn revoke_grants(c: Ctx, vm: str, specs: Vec<str>) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	if specs.len() == 0 { fail boxery.err("revoke needs a grant or all") }
+	let selectors: Vec<Vec<(str, str)>> = []
+	for s in specs {
+		if s == "all" || s == "ssh-agent" || s == "github" { selectors.push([(s.clone(), "")]); continue }
+		let kind = if s.contains(":") { boxery.before(s, ":") } else { "" }
+		if kind != "env" && kind != "file" && kind != "llm" && kind != "http" { fail boxery.err("unknown grant '$s'") }
+		let key = boxery.after(s, ":")
+		if kind != "file" { selectors.push([(kind, key)]); continue }
+		// Match old path-spelled grants as well as new canonical ones.
+		let abs = boxery.fs.absolute(expand_home(key))
+		selectors.push([(kind.clone(), if boxery.fs.exists(abs) { boxery.fs.real(abs) } else { key }), (kind.clone(), abs)])
+	}
+	let messages = edit_store(c, vm, .Drop { specs: specs.clone(), selectors })?
+	"${std.text.join(messages, "\n")}\n${grants_changed(c, vm)}"
+}
+
+// ---------------------------------------------------------------- applying
+
+/// What a grant's command prints, without its trailing newlines; None when it fails.
+priv fn command_value(c: Ctx, command: str, env: bool) -> Option<str> needs { boxery.Sys } {
+	let asks = c.interactive && env
+	let d = (try boxery.proc.run(.{ argv: ["sh", "-c", command.clone()], env: boxery.env_list(boxery.env_vars()), stdin: if asks { boxery.proc.In.Inherit } else { boxery.proc.In.Null },
+		stderr: if c.interactive { boxery.proc.Out.Inherit } else { boxery.proc.Out.Null }, timeout_ms: if asks { 0 } else { 30000 }, max_output: 2097152 })).ok() ?? return .None
+	if d.code != 0 || d.signal != 0 || d.timed_out || d.too_much { return .None }
+	let t = boxery.utf8(d.stdout)
+	while t.ends_with("\n") { t = t[0..t.len - 1].clone() }
+	.Some(t)
+}
+priv fn header_for(auth: str, value: str) -> (str, str) {
+	if auth.starts_with("header:") { return (auth[7..auth.len].clone(), value.clone()) }
+	if auth.starts_with("basic:") { return ("Authorization", "Basic ${boxery.b64("${auth[6..auth.len]}:$value")}") }
+	("Authorization", if auth == "bearer" { "Bearer $value" } else { value.clone() })
+}
+/// Bring VM and the host's edge routes in line with the store: the values go into the VM's tmpfs, http and llm
+/// credentials only to the host's proxy. Returns the report.
+pub fn apply_grants(c: Ctx, vm: str) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	if host_backend(c.host) == "openshell" { fail boxery.err("OpenShell does not support Boxery pushed grants; use OpenShell providers") }
+	let grants = list_grants(c, vm)?
+	let hosts: Vec<(str, std.json.Value)> = []
+	let llm: Vec<str> = []
+	let values: Vec<str> = []
+	let out: Vec<str> = []
+	let cache: Map<str, str> = Map.new()
+	let deny = denied_dirs([c.host.dir.clone()])
+	let edge = false
+	for g in grants {
+		if g.kind == "llm" { llm.push(g.provider.clone()); edge = true }
+		if g.kind == "file" {
+			// Stores from before real paths may hold symlinks; never follow a later retarget into credentials.
+			let real = boxery.fs.real(g.local)
+			let into = if real != g.local { deny.any({ d => is_within(real, d.dir) }) && !deny.any({ d => is_within(g.local, d.dir) }) } else { false }
+			if into { out.push("boxery: grant file:${g.local}: now leads through a symlink to $real, where keys or boxery's own state live; skipped"); continue }
+			let bytes = (try std.sys.Fs.read(real)).ok()
+			let .Some(b) = bytes else { out.push("boxery: grant file:${g.local}: not readable; skipped"); continue }
+			let rel = if g.remote.starts_with("$VM_HOME/") { g.remote[VM_HOME.len + 1..g.remote.len].clone() } else { g.remote.clone() }
+			values.push("put_file ${boxery.shell_quote(rel)} ${boxery.shell_quote(boxery.b64(b.view_of()))}")
+		}
+		if g.kind != "env" && g.kind != "http" { continue }
+		if g.kind == "http" { edge = true }
+		let name = "${g.kind}:${if g.kind == "http" { g.host } else { g.var }}"
+		let value: str = ""
+		if g.cmd.len > 0 {
+			let key = "${g.kind} ${g.cmd}"
+			if !cache.contains_str(key) {
+				let got = command_value(c, g.cmd, g.kind == "env")
+				let .Some(v) = got else { out.push("boxery: grant $name: command failed: ${g.cmd}; skipped"); continue }
+				cache.insert(key.clone(), v.clone())
+			}
+			value = boxery.env_get(cache, key)
+		} else { value = boxery.env(g.var) }
+		if value.len == 0 { out.push("boxery: grant $name: no value on this machine; skipped"); continue }
+		if g.kind == "env" { values.push("put_env ${boxery.shell_quote(g.var)} ${boxery.shell_quote(boxery.b64(value))}"); continue }
+		value = value.replace("\r", "").replace("\n", "")
+		if has_control(value) { out.push("boxery: grant http:${g.host}: value has control characters; skipped"); continue }
+		let (hn, hv) = header_for(g.auth, value)
+		hosts.push((g.host.clone(), boxery.js.obj([("headers", boxery.js.obj([(hn, boxery.js.s(hv))])), ("readonly", boxery.js.b(g.readonly))])))
+	}
+	let marker = "${c.host.dir}/grants/.$vm.edge"
+	if edge || boxery.fs.exists(marker) {
+		let args: Vec<str> = ["edge-set", vm.clone()]
+		// Bind the write to the current lease, if this machine holds one on it.
+		if find_lease(c, vm) is .Some(l) { args.append_cloned(["--lease", l.id.clone()]) }
+		let routes = if llm.len() > 0 { boxery.js.obj([("hosts", boxery.js.obj(hosts)), ("llm", boxery.js.strs(llm))]) } else { boxery.js.obj(hosts) }
+		let sent = try {
+			let _ = host_run(c, args, .{ input: .Some(routes.encode()) })?
+			if edge { boxery.fs.write(marker, "", 384)? } else { boxery.fs.remove(marker)? }
+		}
+		if sent is .Err(_) { out.push("boxery: could not set edge routes for $vm on the host") }
+	}
+	// The HTTP URL setup goes in even if a credential command failed.
+	for g in grants { if g.kind == "http" { values.push("put_edge ${boxery.shell_quote(g.host)}") } }
+	let script = boxery.fs.read("${root()}/core/grants-guest.sh")?.replace("# BOXERY_GRANT_VALUES", std.text.join(values, "\n"))
+	let d = boxery.proc.run(.{ argv: ["ssh", "-F", c.host.ssh_conf.clone(), "$vm.boxery", "bash -s"], env: boxery.env_list(boxery.env_vars()), stdin: boxery.proc.In.Text { text: script }, stderr: .Capture, timeout_ms: 120000, max_output: 2097152, linger_ms: 1000 }) ?? fail boxery.err("could not apply grants to $vm: cannot run ssh")
+	if d.code != 0 || d.signal != 0 || d.timed_out { let e = boxery.utf8(d.stderr); fail boxery.err("could not apply grants to $vm: ${if e.len > 0 { e } else { "ssh failed (exit ${d.code})" }}") }
+	out.push("==> ${"${boxery.utf8(d.stdout)}${boxery.utf8(d.stderr)}".trim()}")
+	std.text.join(out, "\n")
+}
+/// After a store write: a failure from here on is reported as saved but not applied, never as a no-op.
+priv fn grants_changed(c: Ctx, vm: str) -> str needs { boxery.Sys } {
+	let stage = "refreshing SSH configuration"
+	let r = try {
+		write_ssh_config(c)?
+		close_master(c, vm)
+		stage = "applying grants"
+		apply_grants(c, vm)?
+	}
+	match r {
+		.Ok(t) => t,
+		.Err(e) => "boxery: grants for $vm are saved, but the change is not fully applied ($stage: ${e.msg}). Fix the error and retry the grant/revoke command.",
+	}
+}
+/// After a restart, revert or new lease: push VM's pushed grants again, if it has any (ALWAYS: even with none,
+/// as after a revert). Never fails the caller. SHOW gives the whole report, else only the warnings.
+pub fn reapply_pushed(c: Ctx, vm: str, always: bool, show: bool, mut log: Log) needs { boxery.Sys } {
+	let r: Result<Option<str>, boxery.Fail> = try {
+		let pushed = always || list_grants(c, vm)?.any({ g => g.kind != "ssh-agent" })
+		if !pushed { Option<str>.None } else { .Some(apply_grants(c, vm)?) }
+	}
+	match r {
+		.Ok(.None) => (),
+		.Ok(.Some(t)) => if show { log.say(t) } else { for l in boxery.lines(t) { if l.starts_with("boxery:") { log.line(l) } } },
+		.Err(e) => log.line("boxery: ${if e.msg.starts_with("could not apply grants") { e.msg } else { "could not apply grants to $vm: ${e.msg}" }}"),
+	}
+}
+
+/// The llm: grant VM's pi needs for its configured provider and VM lacks ("llm:chatgpt"), or "": it has the
+/// grant, or the provider doesn't go through the host proxy. The texts are the VM's pi files; the project's
+/// settings win over the user's.
+pub fn missing_pi_grant(c: Ctx, vm: str, settings: str, project: str, models: str) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let p = boxery.js.at(boxery.js.parse(project) ?? boxery.js.null(), "defaultProvider")
+	if p is .Null { p = boxery.js.at(boxery.js.parse(settings) ?? boxery.js.null(), "defaultProvider") }
+	let provider = p.as_str() ?? return ""
+	let base = boxery.js.str_of(boxery.js.at(boxery.js.at(boxery.js.parse(models) ?? boxery.js.null(), "providers"), provider), "baseUrl")
+	let at = "http://127.0.0.1:8088/"
+	if !base.starts_with(at) { return "" }
+	let route = boxery.before(base[at.len..base.len].clone(), "/")
+	if route != "chatgpt" && route != "openai" && route != "anthropic" && route != "ollama" { return "" }
+	if list_grants(c, vm)?.any({ g => g.kind == "llm" && g.provider == route }) { return "" }
+	"llm:$route"
+}

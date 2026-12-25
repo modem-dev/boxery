@@ -3,7 +3,13 @@ namespace boxery
 
 /// A command's failure: its message goes to stderr and CODE is the exit status. `reported` ones have
 /// already said why on stderr.
-pub struct boxery.Fail { msg: str, code: i32 = 1, reported: bool = false }
+pub struct boxery.Fail {
+	msg: str, code: i32 = 1, reported: bool = false,
+	/// The signal that ended the terminal command this repeats: the program then ends by it too.
+	signal: i32 = 0,
+	/// A signal arrived while a terminal command ran, so its exit status says little.
+	interrupted: bool = false,
+}
 impl std.Show for boxery.Fail { fn show(x: Self, mut s: str) { s.push(x.msg) } }
 
 pub fn boxery.err(msg: str) -> boxery.Fail { boxery.Fail { msg: msg.clone() } }
@@ -219,4 +225,9 @@ pub fn boxery.utf8_cut(s: str, n: u64) -> str {
 	let at = if n < s.len { n } else { s.len }
 	while at > 0 && at < s.len && s.byte(at) >= 128 && s.byte(at) < 192 { at = at - 1 }
 	s[0..at].clone()
+}
+
+/// The number of a signal WATCH has caught, 0 for none.
+pub fn boxery.signal_pending(watch: std.sys.SignalWatcher) -> i32 needs { boxery.Sys } {
+	if (try std.sys.Signals.try_recv(watch)) is .Ok(.Some(s)) { if s is .Term { 15 } else if s is .Hup { 1 } else if s is .Quit { 3 } else { 2 } } else { 0 }
 }

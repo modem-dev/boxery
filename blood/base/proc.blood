@@ -4,7 +4,7 @@
 namespace boxery.proc
 
 /// Where a child's stdin comes from.
-pub enum In { Null, Inherit, Text { text: str }, Raw { fd: i32 } }
+pub enum In { Null, Inherit, Text { text: str }, Bytes { bytes: Vec<u8> }, Raw { fd: i32 } }
 /// Where a child's stdout or stderr goes. `Stderr` is this process's stderr, `Stdout` its stdout, and
 /// `Merge` (stderr only) wherever the child's stdout goes.
 pub enum Out { Inherit, Null, Capture, Stderr, Stdout, Merge, Raw { fd: i32 } }
@@ -30,6 +30,8 @@ pub struct Cmd {
 	max_output: u64 = 0,
 	/// Kill the child (its group, when detached) after this long; 0 for never.
 	timeout_ms: u64 = 0,
+	/// Stop the child (SIGTERM) once this descriptor is readable: a signal watcher's; -1 for none.
+	watch_fd: i32 = -1,
 }
 
 /// How a child ended. `code` is what a shell would report as $? except that a signal gives `signal` too.
@@ -40,6 +42,8 @@ pub struct Done {
 	stderr: Vec<u8> = Vec.new(),
 	timed_out: bool = false,
 	too_much: bool = false,
+	/// `watch_fd` ended it.
+	stopped: bool = false,
 }
 
 /// The program couldn't be started at all.
@@ -93,7 +97,7 @@ priv fn wire(cmd: Cmd, mut actions: std.sys.SpawnActions, mut s: Started, mut ch
 		.Inherit => (),
 		.Null => { let _ = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", 0, 0u16) },
 		.Raw { fd } => { let _ = std.sys.ProcSys.actions_dup(mut actions, fd, 0) },
-		.Text { .. } => {
+		.Text { .. } | .Bytes { .. } => {
 			let (r, w) = pipe()?
 			child_ends[0] = r
 			s.stdin = w
@@ -212,6 +216,7 @@ pub fn run(cmd: Cmd) -> Done needs { boxery.Sys } fails { SpawnError } {
 	let s = start(cmd)?
 	let input: Vec<u8> = []
 	if cmd.stdin is .Text(text) { input.push_bytes(text) }
+	if cmd.stdin is .Bytes(bytes) { input.push_bytes(bytes.view_of()) }
 	let sent: u64 = 0
 	let out: Vec<u8> = []
 	let err: Vec<u8> = []
@@ -222,6 +227,7 @@ pub fn run(cmd: Cmd) -> Done needs { boxery.Sys } fails { SpawnError } {
 	let stop: bool = false
 	let gone: Option<Ended> = .None
 	let let_go: u64 = 0
+	let stopped = false
 	if s.stdin >= 0 {
 		let _ = try std.os.fcntl_nonblocking(s.stdin, true)
 		let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.sys.SIG_IGN) // a child that stops reading its stdin is not our end
@@ -250,7 +256,9 @@ pub fn run(cmd: Cmd) -> Done needs { boxery.Sys } fails { SpawnError } {
 			} else if now >= let_go { break }
 			if wait_ms < 0 || wait_ms > 100 { wait_ms = 100 }
 		}
-		let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(3), wait_ms) ?? 0
+		batch.items[3] = std.os.PollFd { fd: cmd.watch_fd, events: std.os.POLLIN, revents: 0 }
+		let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(4), wait_ms) ?? 0
+		if cmd.watch_fd >= 0 && batch.items[3].revents != 0 { stopped = true; let _ = kill(s.pid, 15); break }
 		if fin >= 0 && batch.items[0].revents != 0 {
 			let n: i64 = std.os.Libc.write(fin, input.view_of()[sent..input.len()]) ?? -1
 			if n < 0 { close_raw(fin); fin = -1 } else { sent = sent + n.to_u64() }
@@ -264,9 +272,14 @@ pub fn run(cmd: Cmd) -> Done needs { boxery.Sys } fails { SpawnError } {
 	close_raw(ferr)
 	let ended: Option<Ended> = gone
 	while !stop && ended is .None {
-		ended = wait(s.pid, deadline > 0)
+		ended = wait(s.pid, deadline > 0 || (cmd.watch_fd >= 0 && !stopped))
 		if ended is .Some(_) { break }
-		if std.perf.now_ns() / 1000000 >= deadline { timed_out = true; break }
+		if deadline > 0 && std.perf.now_ns() / 1000000 >= deadline { timed_out = true; break }
+		if cmd.watch_fd >= 0 && !stopped {
+			let w = std.os.poll_batch(cmd.watch_fd, std.os.POLLIN)
+			if (std.os.Libc.poll(mut w, std.ffi.CNfds.from_u64(1), 5) ?? 0) > 0 { stopped = true; let _ = kill(s.pid, 15) }
+			continue
+		}
 		let nap = std.os.poll_batch(-1, 0)
 		let _ = std.os.Libc.poll(mut nap, std.ffi.CNfds.from_u64(0), 5) ?? 0
 	}
@@ -275,7 +288,7 @@ pub fn run(cmd: Cmd) -> Done needs { boxery.Sys } fails { SpawnError } {
 		ended = wait(s.pid, false)
 	}
 	let e = ended ?? Ended { code: 1, signal: 0 }
-	Done { code: e.code, signal: e.signal, stdout: move out, stderr: move err, timed_out, too_much }
+	Done { code: e.code, signal: e.signal, stdout: move out, stderr: move err, timed_out, too_much, stopped }
 }
 
 /// Run CMDS at once, output captured; one that can't start ends with 127. Meant for short outputs.
@@ -291,4 +304,56 @@ pub fn run_all(cmds: Vec<Cmd>) -> Vec<Done> needs { boxery.Sys } {
 		out.push(Done { code: e.code, signal: e.signal, stdout: move text })
 	}
 	out
+}
+
+/// Run CMDS at once, each to its end, collecting what they print on both streams (inputs aren't fed). One that
+/// can't start ends with 127.
+pub fn run_many(cmds: Vec<Cmd>) -> Vec<Done> needs { boxery.Sys } {
+	let started = [start(c) ?? Started { pid: -1 } for c in cmds]
+	let texts: Vec<Vec<u8>> = []
+	let fds: Vec<i32> = []
+	for s in started {
+		fds.push(s.stdout)
+		fds.push(s.stderr)
+		texts.push(Vec.new())
+		texts.push(Vec.new())
+	}
+	let begun = std.perf.now_ns() / 1000000
+	let ends: Vec<Option<Ended>> = [Option<Ended>.None for _ in started]
+	let gone_at: Vec<u64> = [0 for _ in started]
+	let late: Vec<bool> = [false for _ in started]
+	let chunk = std.buf.filled<u8>(65536, 0u8)
+	loop {
+		let set = boxery.PollSet { items: [std.os.PollFd { fd: -1, events: 0, revents: 0 }; 1024] }
+		for i in 0..fds.len() { if i < 1024 { set.items[i] = std.os.PollFd { fd: fds[i], events: std.os.POLLIN, revents: 0 } } }
+		let _ = boxery.CSys.poll_set(mut set, std.ffi.CNfds.from_u64(if fds.len() < 1024 { fds.len() } else { 1024 }), 50) ?? 0
+		for i in 0..fds.len() {
+			if fds[i] >= 0 && i < 1024 && set.items[i].revents != 0 && !read_more(fds[i], mut texts[i], mut chunk) { close_raw(fds[i]); fds[i] = -1 }
+		}
+		let now = std.perf.now_ns() / 1000000
+		let left = false
+		for i in 0..started.len() {
+			if started[i].pid < 0 { continue }
+			if ends[i] is .None {
+				ends[i] = wait(started[i].pid, true)
+				if ends[i] is .Some(_) { gone_at[i] = now }
+				else if cmds[i].timeout_ms > 0 && now - begun > cmds[i].timeout_ms { late[i] = true; let _ = kill(started[i].pid, 9) }
+			}
+			// (A daemon it left may hold its output: a second, then on.)
+			let open = fds[2 * i] >= 0 || fds[2 * i + 1] >= 0
+			if ends[i] is .None || (open && now - gone_at[i] < 1000) { left = true }
+		}
+		if !left { break }
+		continue
+	}
+	for fd in fds { close_raw(fd) }
+	let out: Vec<Done> = []
+	for i in 0..started.len() {
+		let e = ends[i] ?? Ended { code: 127, signal: 0 }
+		out.push(Done { code: e.code, signal: e.signal, stdout: texts[2 * i].clone(), stderr: texts[2 * i + 1].clone(), timed_out: late[i] })
+	}
+	out
+}
+pub fn signal_name(sig: i32) -> str {
+	if sig == 1 { "SIGHUP" } else if sig == 2 { "SIGINT" } else if sig == 3 { "SIGQUIT" } else if sig == 6 { "SIGABRT" } else if sig == 9 { "SIGKILL" } else if sig == 11 { "SIGSEGV" } else if sig == 13 { "SIGPIPE" } else if sig == 15 { "SIGTERM" } else { "$sig" }
 }

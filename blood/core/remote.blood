@@ -1,0 +1,327 @@
+/// Commands on a profile's host, the profile's ssh_config, and its shared ssh connections.
+namespace boxery.core
+
+/// How to run a boxery-host command. A timeout of 0 is none.
+pub struct Call {
+	input: Option<str> = Option<str>.None,
+	/// Give it our stdin (when there is no input).
+	stdin: bool = false,
+	stdout: boxery.proc.Out = boxery.proc.Out.Capture,
+	stderr: boxery.proc.Out = boxery.proc.Out.Capture,
+	timeout_ms: u64 = 120000,
+	/// Text as printed, not trimmed.
+	raw: bool = false,
+	/// Stop it once this descriptor is readable (boxery.proc.Cmd.watch_fd).
+	watch_fd: i32 = -1,
+}
+/// The CLI's way: the host's output is the command's.
+pub fn pass_through() -> Call { .{ stdin: true, stdout: .Inherit, stderr: .Inherit, timeout_ms: 0 } }
+
+priv fn profile_args(c: Config) -> str { if c.host_profile.len > 0 { " --profile ${c.host_profile}" } else { "" } }
+
+priv fn clean_client(s: str) -> str {
+	let out: str = ""
+	let i: u64 = 0
+	while i < s.len {
+		let c = s.byte(i)
+		// Control characters go, and the invisible formatting ones (U+00AD, U+200B–F, U+202A–E, U+2060–F, U+FEFF).
+		let two = if i + 1 < s.len { s.byte(i + 1) } else { 0 }
+		let three = if i + 2 < s.len { s.byte(i + 2) } else { 0 }
+		if c < 32 || c == 127 { i = i + 1; continue }
+		if c == 194 && (two < 160 || two == 173) { i = i + 2; continue }
+		if (c == 226 && two == 128 && ((three >= 139 && three <= 143) || (three >= 170 && three <= 174))) || (c == 226 && two == 129 && three >= 160 && three <= 175) || (c == 239 && two == 187 && three == 191) { i = i + 3; continue }
+		let n: u64 = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+		out.push(s[i..i + n])
+		i = i + n
+	}
+	boxery.utf8_cut(out.trim(), 40)
+}
+pub fn hostname() -> str needs { boxery.Sys } { boxery.before(boxery.host.hostname(), ".") }
+priv fn user() -> str needs { boxery.Sys } {
+	let d = (try boxery.proc.run(.{ argv: ["id", "-un"], env: boxery.env_list(boxery.env_vars()), stderr: .Null })).ok()
+	let name = if d is .Some(x) { boxery.utf8(x.stdout).trim() } else { "" }
+	if name.len > 0 { return name }
+	let u = boxery.env("USER")
+	if u.len > 0 { u } else { "user" }
+}
+/// Who makes a VM, as the host records it: "user@machine", and "via CLIENT" for an agent client.
+pub fn creator_label(client: str) -> str needs { boxery.Sys } {
+	let c = clean_client(client)
+	"${user()}@${hostname()}${if c.len > 0 { " via $c" } else { "" }}"
+}
+
+pub fn need_host(host: Host, c: Config) fails { boxery.Fail } {
+	if c.host.len == 0 { fail boxery.err("host ${host.name} is not configured; run: boxery setup user@host|local --name ${host.name}") }
+	check_target(c)?
+}
+/// The process that runs boxery-host ARGS on the profile's host: here, or over ssh.
+pub fn host_command(host: Host, c: Config, client: str, args: Vec<str>) -> (Vec<str>, Map<str, str>) needs { boxery.Sys } fails { boxery.Fail } {
+	need_host(host, c)?
+	let by = if args.len() > 0 && (args[0] == "new" || args[0] == "fork") { creator_label(client) } else { "" }
+	let env = c.env.clone()
+	if c.host == "local" {
+		let h = boxery.env_get(env, "HOME")
+		let argv: Vec<str> = [local_bin(c.host_bin, if h.len > 0 { h } else { home() })]
+		if c.host_profile.len > 0 { argv.push("--profile"); argv.push(c.host_profile.clone()) }
+		argv.append_cloned(args)
+		if by.len > 0 { env.insert("BOXERY_BY", by) }
+		return (argv, env)
+	}
+	let set: str = ""
+	let cli = boxery.env_get(env, "BOXERY_CLI")
+	if cli.len > 0 { set = "BOXERY_CLI=${boxery.shell_quote(cli)} " }
+	if by.len > 0 { set = "${set}BOXERY_BY=${boxery.shell_quote(by)} " }
+	let words = std.text.join([boxery.shell_quote(a) for a in args], " ")
+	(["ssh", "-o", "LogLevel=ERROR", "--", c.host.clone(), "exec ${if set.len > 0 { "env $set" } else { "" }}${remote_path(c.host_bin)}${profile_args(c)} $words"], env)
+}
+pub fn call_cmd(host: Host, c: Config, client: str, args: Vec<str>, how: Call) -> boxery.proc.Cmd needs { boxery.Sys } fails { boxery.Fail } {
+	let (argv, env) = host_command(host, c, client, args)?
+	let input = if how.input is .Some(t) { boxery.proc.In.Text { text: t.clone() } } else if how.stdin { boxery.proc.In.Inherit } else { boxery.proc.In.Null }
+	// Something the command started may keep our pipes open after it exits: don't wait for that.
+	.{ argv, env: boxery.env_list(env), stdin: input, stdout: how.stdout.clone(), stderr: how.stderr.clone(), timeout_ms: how.timeout_ms, linger_ms: 1000, max_output: 10485760, watch_fd: how.watch_fd }
+}
+/// A finished host command as text, or its failure: its stderr, else its exit status.
+pub fn answer(args: Vec<str>, how: Call, d: boxery.proc.Done) -> str fails { boxery.Fail } {
+	let text = boxery.utf8(d.stdout)
+	if d.code == 0 && d.signal == 0 && !d.timed_out && !d.too_much { return if how.raw { text } else { text.trim() } }
+	let why = boxery.utf8(d.stderr).trim()
+	let sig = if d.timed_out || d.too_much { 15 } else { d.signal }
+	let code = if sig > 0 { 128 + sig } else { d.code }
+	let inherited = how.stderr is .Inherit
+	fail boxery.Fail { msg: if why.len > 0 { why } else { "boxery-host ${if args.len() > 0 { args[0].clone() } else { "" }} failed (${if sig > 0 { "signal ${boxery.proc.signal_name(sig)}" } else { "exit $code" }})" },
+		code, reported: inherited && sig == 0 }
+}
+/// boxery-host ARGS on the profile's host, however it ends.
+pub fn host_done(host: Host, c: Config, client: str, args: Vec<str>, how: Call) -> boxery.proc.Done needs { boxery.Sys } fails { boxery.Fail } {
+	let cmd = call_cmd(host, c, client, args, how)?
+	try { boxery.proc.run(cmd)? } catch { boxery.proc.SpawnError { program, errno } => fail boxery.err_code("cannot run $program: ${if errno == 13 { "permission denied (EACCES)" } else { "no such file (ENOENT)" }}", 127) }
+}
+/// boxery-host ARGS on the profile's host: its trimmed stdout.
+pub fn host_run_at(host: Host, c: Config, args: Vec<str>, how: Call) -> str needs { boxery.Sys } fails { boxery.Fail } { answer(args, how, host_done(host, c, "", args, how)?)? }
+pub fn host_run(c: Ctx, args: Vec<str>, how: Call) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	answer(args, how, ctx_done(c, args, how)?)?
+}
+/// host_done for a context: its cancellation stops the command.
+pub fn ctx_done(c: Ctx, args: Vec<str>, how: Call) -> boxery.proc.Done needs { boxery.Sys } fails { boxery.Fail } {
+	let h = how.clone()
+	if h.watch_fd < 0 { h.watch_fd = c.watch_fd }
+	let d = host_done(c.host, c.config, c.client, args, h)?
+	if d.stopped { fail boxery.Fail { msg: "aborted", code: 130 } }
+	d
+}
+/// A host listing as JSON: `boxery-host ARGS --json`.
+pub fn host_json(c: Ctx, args: Vec<str>) -> std.json.Value needs { boxery.Sys } fails { boxery.Fail } {
+	let all = args.clone()
+	all.push("--json")
+	let out = host_run(c, all, .{})?
+	boxery.js.parse(out) ?? fail boxery.err("boxery-host ${std.text.join(args, " ")} --json: not JSON: ${boxery.utf8_cut(out, 200)}")
+}
+
+/// Does the host support something its `help` shows (a line starting with PATTERN)? Remembered in the profile as
+/// MARKER once it does. RECHECK asks again, and forgets the marker if it no longer does.
+priv fn host_supports(host: Host, c: Config, marker: str, pattern: str, recheck: bool) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	let file = std.path.join(host.dir, marker)
+	if !recheck && boxery.fs.exists(file) { return true }
+	if c.host.len == 0 { return false }
+	// No answer at all (ssh failed, a timeout) says nothing about the host: only an answer counts.
+	let args: Vec<str> = ["help"]
+	let got = (try host_done(host, c, "", args, .{ timeout_ms: 60000 })).ok()
+	let help = if got is .Some(d) { boxery.utf8(d.stdout) } else { "" }
+	if help.starts_with(pattern) || help.contains("\n$pattern") { boxery.fs.write(file, "", 420)?; return true }
+	if help.trim().len == 0 { return recheck && boxery.fs.exists(file) }
+	boxery.fs.remove(file)?
+	false
+}
+/// Does the host answer acquire and renew with --json?
+pub fn host_lease_json(c: Ctx, recheck: bool) -> bool needs { boxery.Sys } fails { boxery.Fail } {
+	host_supports(c.host, c.config, "host-lease-json", "  renew LEASE [--ttl S] [--json]", recheck)?
+}
+
+// ---------------------------------------------------------------- ssh_config
+
+/// An ssh_config value (OpenSSH unquotes "…" with \ escapes and expands %).
+pub fn ssh_value(s: str) -> str { ssh_word(s).replace("%", "%%") }
+/// One ssh_config argument whose percents are already escaped.
+priv fn ssh_word(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+/// A double-quoted local-shell word that also passes OpenSSH's ProxyCommand quote check.
+priv fn shell_double(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("$$", "\\$$").replace("`", "\\`")}\"" }
+/// An Include path: glob characters literal too (Include expands globs after parsing).
+pub fn ssh_include(s: str) -> str { ssh_value(s.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\[")) }
+
+/// The leases (name, id) and ssh-agent grants ssh_config names; a record without a valid name and id is skipped.
+priv fn ssh_entries(dir: str) -> (Vec<(str, str)>, Vec<str>) needs { boxery.Sys } {
+	let leases: Vec<(str, str)> = []
+	let agents: Vec<str> = []
+	let ldir = std.path.join(dir, "leases")
+	for f in boxery.fs.names(ldir) {
+		if !f.ends_with(".lease") || f.starts_with(".") { continue }
+		let (name, id) = ("", "")
+		for l in boxery.lines(boxery.fs.read(std.path.join(ldir, f)) ?? "") {
+			if l.starts_with("name=") && name.len == 0 { name = l[5..l.len].clone() }
+			if l.starts_with("id=") && id.len == 0 { id = l[3..l.len].clone() }
+		}
+		if boxery.is_name(name) && is_lease(id) { leases.push((name, id)) }
+	}
+	let gdir = std.path.join(dir, "grants")
+	for vm in boxery.fs.names(gdir) {
+		if !boxery.is_name(vm) { continue }
+		let agent = false
+		for l in boxery.lines(boxery.fs.read(std.path.join(gdir, vm)) ?? "") { if boxery.before(l, "\t") == "ssh-agent" { agent = true } }
+		if agent { agents.push(vm.clone()) }
+	}
+	(leases, agents)
+}
+pub fn is_lease(s: str) -> bool {
+	if s.len != 34 || !s.starts_with("l-") { return false }
+	for i in 2..s.len { let c = s.byte(i); if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false } }
+	true
+}
+
+/// The profile's ssh_config. PINS: the host pins VM host keys.
+pub fn render_ssh_config(host: Host, c: Config, pins: bool, leases: Vec<(str, str)>, agents: Vec<str>) -> str needs { boxery.Sys } {
+	let out: Vec<str> = ["# generated by boxery setup — VMs are reached as <name>.boxery through the host"]
+	// Leased pool VMs: that lease's own key (IdentitiesOnly so nothing else is offered).
+	for (name, id) in leases {
+		out.push("Host $name.boxery")
+		out.push("  IdentityFile ${ssh_value("${host.dir}/leases/$id.key")}")
+		out.push("  IdentitiesOnly yes")
+	}
+	// Per-VM ssh-agent grants. Never forward to the host.
+	for vm in agents { out.push("Host $vm.boxery"); out.push("  ForwardAgent yes") }
+	out.append_cloned(["Host *.boxery", "  ForwardAgent no", "  User agent"])
+	// ssh joins remote argv; the whole executable expression survives the local shell as one word. OpenSSH
+	// expands percent tokens before the shell, so user-supplied percents are escaped.
+	let h = boxery.env_get(c.env, "HOME")
+	let proxy = (if c.host == "local" { "${shell_double(local_bin(c.host_bin, if h.len > 0 { h } else { home() }))}${profile_args(c)}" }
+		else { "ssh -o LogLevel=ERROR -- ${shell_double(c.host)} ${shell_double("exec ${remote_path(c.host_bin)}${profile_args(c)}")}" }).replace("%", "%%")
+	out.push("  ProxyCommand $proxy connect %h %p")
+	if pins {
+		// Each VM's host key is pinned on the host and checked strictly: the host prints the known_hosts line
+		// for %H. KnownHostsCommand has no shell of its own, so it runs the same command line through /bin/sh.
+		out.push("  KnownHostsCommand /bin/sh -c ${ssh_word("exec $proxy known-hosts \"$$1\"")} sh %H")
+		out.append_cloned(["  StrictHostKeyChecking yes", "  UserKnownHostsFile none", "  GlobalKnownHostsFile none", "  CheckHostIP no", "  UpdateHostKeys no"])
+	} else {
+		// A host from before pinned keys: nothing to check against.
+		out.append_cloned(["  StrictHostKeyChecking no", "  UserKnownHostsFile /dev/null"])
+	}
+	out.append_cloned(["  LogLevel ERROR", "  ConnectTimeout 15", "  ServerAliveInterval 10", "  ServerAliveCountMax 3", "  ControlMaster auto",
+		"  ControlPath ${ssh_value("${host.dir}/cm-")}%h", "  ControlPersist 10m"])
+	if c.identity.len > 0 { out.push("  IdentityFile ${ssh_value(c.identity)}") }
+	"${std.text.join(out, "\n")}\n"
+}
+/// FILE := TEXT, whole: a temporary file renamed over it.
+pub fn publish(file: str, text: str, mode: u32) needs { boxery.Sys } fails { boxery.Fail } {
+	let tmp = "$file.tmp.${boxery.CSys.getpid()}"
+	let r = try { boxery.fs.write(tmp, text, mode)?; boxery.fs.rename(tmp, file)? }
+	if r is .Err(e) { let _ = try boxery.fs.remove(tmp); fail e }
+}
+/// Rewrite the profile's ssh_config from its config, leases and grants.
+pub fn write_ssh_config_at(host: Host, c: Config) needs { boxery.Sys } fails { boxery.Fail } {
+	let pins = host_supports(host, c, "host-pins-keys", "  known-hosts NAME", false)?
+	let (leases, agents) = ssh_entries(host.dir)
+	let text = render_ssh_config(host, c, pins, leases, agents)
+	boxery.fs.mkdirs(host.dir, 511)?
+	publish(host.ssh_conf, text, 420)?
+}
+pub fn write_ssh_config(c: Ctx) needs { boxery.Sys } fails { boxery.Fail } { write_ssh_config_at(c.host, c.config)? }
+
+/// Close VM's shared connection: after a reset it points at a dead session. Never fails.
+pub fn close_master(c: Ctx, vm: str) needs { boxery.Sys } {
+	let _ = try boxery.proc.run(.{ argv: ["ssh", "-F", c.host.ssh_conf.clone(), "-O", "exit", "$vm.boxery"], env: boxery.env_list(c.config.env), stdout: .Null, stderr: .Null, timeout_ms: 30000 })
+}
+
+/// An ssh_config written before the host pinned VM keys trusts any VM key: rewrite it once the host does, asking
+/// at most once a day while it doesn't. A KnownHostsCommand that ssh can't run (0.9.0) is rewritten too.
+pub fn refresh_ssh_config(host: Host, c: Config) needs { boxery.Sys } fails { boxery.Fail } {
+	let text = boxery.fs.read_opt(host.ssh_conf)? ?? return
+	if c.host.len == 0 { return }
+	if text.starts_with("  KnownHostsCommand ") || text.contains("\n  KnownHostsCommand ") {
+		if !text.contains("\n  KnownHostsCommand /bin/sh -c ") { write_ssh_config_at(host, c)? }
+		return
+	}
+	let probe = std.path.join(host.dir, ".host-pins-keys-checked")
+	if boxery.fs.mtime_ms(probe) is .Some(at) && boxery.now_ms() - at < 86400000 { return }
+	if host_supports(host, c, "host-pins-keys", "  known-hosts NAME", false)? {
+		write_ssh_config_at(host, c)?
+		boxery.fs.remove(probe)?
+	} else {
+		boxery.fs.write(probe, "", 420)?
+		boxery.eprint("boxery: host ${host.name} doesn't pin VM ssh host keys yet, so VM connections aren't verified; run: ${if host.name == default_or_none() { "boxery" } else { "boxery --host ${host.name}" }} upgrade-host\n")
+	}
+}
+
+// ---------------------------------------------------------------- versions
+
+pub struct Release { version: str, describe: str = "" }
+priv fn root() -> str needs { boxery.Sys } { boxery.env("BOXERY_ROOT") }
+/// package.json's version, plus git describe in a checkout.
+pub fn controller_version() -> Release needs { boxery.Sys } {
+	let v = boxery.js.str_of(boxery.js.parse(boxery.fs.read("${root()}/package.json") ?? "{}") ?? boxery.js.null(), "version")
+	let describe: str = ""
+	if boxery.fs.exists("${root()}/.git") {
+		if (try boxery.proc.run(.{ argv: ["git", "-C", root(), "describe", "--tags", "--always", "--dirty"], env: boxery.env_list(boxery.env_vars()), stderr: .Null })) is .Ok(d) && d.code == 0 { describe = boxery.utf8(d.stdout).trim() }
+	}
+	Release { version: if v.len > 0 { v } else { "unknown" }, describe }
+}
+priv fn version_parts(v: str) -> Vec<i64> {
+	let t = if v.starts_with("v") { v[1..v.len].clone() } else { v.clone() }
+	let end: u64 = 0
+	while end < t.len && (std.text.is_ascii_digit(t.byte(end)) || t.byte(end) == 46) { end = end + 1 }
+	let out = [std.text.parse_i64(p.clone()) ?? 0 for p in std.text.split(t[0..end].clone(), ".")]
+	while out.len() < 3 { out.push(0) }
+	out
+}
+/// Is release A older than B? (MAJOR.MINOR.PATCH; anything after is ignored)
+priv fn version_lt(a: str, b: str) -> bool {
+	let (x, y) = (version_parts(a), version_parts(b))
+	for i in 0..3 { if x[i] != y[i] { return x[i] < y[i] } }
+	false
+}
+/// git describe's commits since its tag; None when it doesn't say.
+priv fn describe_ahead(d: str) -> Option<i64> {
+	if !d.starts_with("v") { return .None }
+	let t = if d.ends_with("-dirty") { d[0..d.len - 6].clone() } else { d.clone() }
+	let p = std.text.split(t, "-")
+	let n = p.len()
+	if n >= 3 && p[n - 1].starts_with("g") && boxery.is_digits(p[n - 2]) { (try std.text.parse_i64(p[n - 2].clone())).ok() } else { .Some(0) }
+}
+pub fn upgrade_hint(host: str) -> str needs { boxery.Sys } { if host == default_or_none() { "boxery upgrade-host" } else { "boxery --host $host upgrade-host" } }
+/// A note when the host is behind the controller, "" when it isn't.
+pub fn skew_note(c: Release, h: Release, host: str) -> str needs { boxery.Sys } {
+	let behind = version_lt(h.version, c.version)
+	if !behind && h.version == c.version && c.describe.len > 0 && h.describe.len > 0 && describe_ahead(c.describe) is .Some(ca) && describe_ahead(h.describe) is .Some(ha) {
+		behind = boxery.before(c.describe, "-") == boxery.before(h.describe, "-") && ha < ca
+	}
+	if !behind { return "" }
+	"host ${if h.describe.len > 0 { h.describe } else { h.version }} is older than this controller (${if c.describe.len > 0 { c.describe } else { c.version }}); upgrade it: ${upgrade_hint(host)}"
+}
+/// boxery version's answer: {controller, host, behind, note} (host null before setup or for an old host).
+pub struct Versions { controller: Release, host: Option<(str, Release, str)> = .None, note: str = "" }
+pub fn versions(c: Option<Ctx>) -> Versions needs { boxery.Sys } {
+	let controller = controller_version()
+	let .Some(ctx) = c else { return .{ controller } }
+	if ctx.config.host.len == 0 { return .{ controller } }
+	let args: Vec<str> = ["version", "--json"]
+	let j = boxery.js.parse(host_run(ctx, args, .{ timeout_ms: 60000 }) ?? "") ?? boxery.js.null()
+	let name = ctx.host.name.clone()
+	let v = boxery.js.str_of(j, "version")
+	if v.len == 0 { return .{ controller, note: "host predates 'boxery-host version'; upgrade it by hand (git pull or npm update -g boxery-vm, then boxery-host init), after that: ${upgrade_hint(name)}" } }
+	let r = Release { version: v, describe: boxery.js.str_of(j, "describe") }
+	let install = boxery.js.str_of(j, "install")
+	let note = skew_note(controller, r, name)
+	.{ controller, host: .Some((name, r, if install.len > 0 { install } else { "unknown" })), note }
+}
+
+/// `boxery-host stats ARGS` on a host.
+pub fn host_stats(host: Host, c: Config, args: Vec<str>) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let all: Vec<str> = ["stats"]
+	all.append_cloned(args)
+	let r = try host_run_at(host, c, all, .{ timeout_ms: 30000 })
+	match r {
+		.Ok(t) => t,
+		.Err(e) => {
+			if !e.msg.contains("unknown command: stats") { fail e }
+			fail boxery.err("host ${host.name} runs a boxery without 'stats'; upgrade it: ${upgrade_hint(host.name)}")
+		},
+	}
+}

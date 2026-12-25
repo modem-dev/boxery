@@ -1,0 +1,176 @@
+/// Pool leases on this side. The host owns the lease state; this machine keeps one record per lease it holds,
+/// in the profile's leases/ directory: ID.lease (name= id= expires= ttl= holder=), ID.key and ID.key.pub (the
+/// lease's own throwaway ssh key, whose public half the host installs in the VM).
+namespace boxery.core
+
+/// A lease this machine holds. expires: unix seconds. ttl: -1 when the record doesn't say.
+pub struct Lease { name: str, id: str, expires: i64 = 0, ttl: i64 = -1, holder: str = "", file: str }
+priv fn leases_dir(c: Ctx) -> str { std.path.join(c.host.dir, "leases") }
+priv fn key_file(c: Ctx, id: str) -> str { "${leases_dir(c)}/$id.key" }
+
+priv fn read_lease(file: str) -> Option<Lease> needs { boxery.Sys } {
+	let l = Lease { name: "", id: "", file: file.clone() }
+	for line in boxery.lines(boxery.fs.read(file) ?? return .None) {
+		let (k, v) = (boxery.before(line, "="), boxery.after(line, "="))
+		if k == "name" { l.name = v } else if k == "id" { l.id = v } else if k == "holder" { l.holder = v }
+		else if k == "expires" { l.expires = std.text.parse_i64(v) ?? 0 } else if k == "ttl" { l.ttl = std.text.parse_i64(v) ?? -1 }
+	}
+	if boxery.is_name(l.name) && is_lease(l.id) { .Some(l) } else { .None }
+}
+priv fn write_lease(l: Lease) needs { boxery.Sys } fails { boxery.Fail } {
+	publish(l.file, "name=${l.name}\nid=${l.id}\nexpires=${l.expires}\nttl=${if l.ttl < 0 { "" } else { "${l.ttl}" }}\nholder=${l.holder}\n", 384)?
+}
+/// Leases this machine holds on the host, by lease id.
+pub fn local_leases(c: Ctx) -> Vec<Lease> needs { boxery.Sys } {
+	let out: Vec<Lease> = []
+	for f in boxery.fs.names(leases_dir(c)) { if f.ends_with(".lease") && read_lease(std.path.join(leases_dir(c), f)) is .Some(l) { out.push(l.clone()) } }
+	out
+}
+/// The local lease for a VM name or lease id.
+pub fn find_lease(c: Ctx, ref: str) -> Option<Lease> needs { boxery.Sys } {
+	if is_lease(ref) { return read_lease("${leases_dir(c)}/$ref.lease") }
+	for l in local_leases(c) { if l.name == ref { return .Some(l.clone()) } }
+	.None
+}
+priv fn need_lease(c: Ctx, ref: str) -> Lease needs { boxery.Sys } fails { boxery.Fail } {
+	find_lease(c, ref) ?? fail boxery.err("no local lease for '$ref' (${cli_hint(c, "leases")})")
+}
+priv fn seconds(what: str, v: str) -> i64 fails { boxery.Fail } {
+	if !boxery.is_digits(v) { fail boxery.err("$what must be a number") }
+	std.text.parse_i64(v.clone()) ?? fail boxery.err("$what must be a number")
+}
+
+/// The host's answer to acquire or renew: (name, lease id or "", expires), from its last line.
+priv fn lease_reply(out: str, json: bool) -> Option<(str, str, i64)> {
+	let lines = [l.clone().trim() for l in std.text.split(out, "\n") if l.clone().trim().len > 0]
+	if lines.len() == 0 { return .None }
+	let last = lines[lines.len() - 1].clone()
+	if json {
+		let j = boxery.js.parse(last) ?? return .None
+		let (name, id) = (boxery.js.str_of(j, "name"), boxery.js.str_of(j, "lease_id"))
+		let at = boxery.js.int_of(j, "expires_at") ?? return .None
+		return if boxery.is_name(name) && is_lease(id) { .Some((name, id, at)) } else { .None }
+	}
+	let w = std.text.split(last, " ")
+	let at = std.text.parse_i64(w[w.len() - 1].clone()) ?? return .None
+	if w.len() == 3 && boxery.is_name(w[0]) && is_lease(w[1]) { return .Some((w[0].clone(), w[1].clone(), at)) }
+	if w.len() == 2 { .Some((w[0].clone(), "", at)) } else { .None }
+}
+/// How a failed lease operation reached the host: whether the failure is the host's (its command failed).
+pub struct LeaseFail { why: boxery.Fail, from_host: bool = false }
+priv fn ours(e: boxery.Fail) -> LeaseFail { LeaseFail { why: e.clone() } }
+/// acquire/renew on the host, with --json when it answers that way. A --json call that fails makes us ask the
+/// host again: one that no longer understands it is asked without. (It rejects an unknown flag before doing anything.)
+priv fn lease_call(c: Ctx, args: Vec<str>, how: Call) -> (str, bool) needs { boxery.Sys } fails { LeaseFail } {
+	let json = try { host_lease_json(c, false)? } catch { e => fail ours(e) }
+	let all = args.clone()
+	if json { all.push("--json") }
+	let d = try { ctx_done(c, all, how)? } catch { e => fail LeaseFail { from_host: e.code == 127, why: e } }
+	let r = try answer(all, how, d)
+	match r {
+		.Ok(t) => (t, json),
+		.Err(e) => {
+			let still = if json && e.code == 1 { host_lease_json(c, true) ?? true } else { true }
+			if still { fail LeaseFail { why: e, from_host: true } }
+			(try { host_run(c, args, how)? } catch { f => fail LeaseFail { why: f, from_host: true } }, false)
+		},
+	}
+}
+
+pub fn default_holder() -> str needs { boxery.Sys } { let u = boxery.env("USER"); "${if u.len > 0 { u } else { "user" }}@${hostname()}" }
+priv fn has_control(s: str) -> bool { for i in 0..s.len { if s.byte(i) < 32 || s.byte(i) == 127 { return true } }; false }
+
+/// Lease a free pool VM: a fresh ssh key, the host's `acquire`, then the local record and ssh_config. Its pushed
+/// grants (if this machine had some for that VM name) are applied again.
+pub fn acquire_lease(c: Ctx, ttl: str, wait: str, holder: str, how: Call, mut log: Log) -> Lease needs { boxery.Sys } fails { LeaseFail } {
+	let t = try { seconds("--ttl", ttl)? } catch { e => fail ours(e) }
+	let w = try { seconds("--wait", wait)? } catch { e => fail ours(e) }
+	if holder.len == 0 || has_control(holder) { fail ours(boxery.err("invalid --holder")) }
+	let dir = leases_dir(c)
+	let tmp = "$dir/.new-${boxery.CSys.getpid()}-${boxery.now_ms()}"
+	let got = try {
+		boxery.fs.mkdirs(dir, 448)?
+		boxery.fs.chmod(dir, 448)?
+		let k = boxery.proc.run(.{ argv: ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "boxery-lease $holder", "-f", tmp.clone()], env: boxery.env_list(c.config.env), stdout: .Null, stderr: .Capture }) ?? fail boxery.err("ssh-keygen failed: not found")
+		if k.code != 0 { let e = boxery.utf8(k.stderr).trim(); fail boxery.err("ssh-keygen failed${if e.len > 0 { ": $e" } else { "" }}") }
+		boxery.fs.read("$tmp.pub")?
+	}
+	let drop_tmp: Vec<str> = [tmp.clone(), "$tmp.pub"]
+	let pub_key = match got { .Ok(p) => p.clone(), .Err(e) => { drop_files(drop_tmp); fail ours(e) } }
+	let call = how.clone()
+	call.input = .Some(pub_key)
+	if how.timeout_ms > 0 { call.timeout_ms = (w.to_u64() + 300) * 1000 }
+	let reached = try lease_call(c, ["acquire", "--holder", holder.clone(), "--ttl", "$t", "--wait", "$w"], call)
+	let (out, json) = match reached { .Ok(r) => (r.0.clone(), r.1), .Err(e) => { drop_files(drop_tmp); fail e } }
+	let reply = lease_reply(out, json) ?? ("", "", 0)
+	if reply.1.len == 0 {
+		drop_files(drop_tmp)
+		// Never leave a lease we can't use on the host.
+		let at = out.find("l-") ?? out.len
+		while at + 34 <= out.len {
+			if is_lease(out[at..at + 34].clone()) { let _ = release_on_host(c, out[at..at + 34].clone()); break }
+			at = out.find_from("l-", at + 2) ?? out.len
+		}
+		fail ours(boxery.err("bad response from host: ${boxery.utf8_cut(out, 300)}"))
+	}
+	let (name, id, expires) = reply
+	let l = Lease { name: name.clone(), id: id.clone(), expires, ttl: t, holder: holder.clone(), file: "$dir/$id.lease" }
+	// The host holds the lease now. Without the local record, key and ssh_config entry it is unusable, and
+	// nothing here would renew or release it: give it back rather than strand it until its TTL.
+	let set = try {
+		boxery.fs.rename(tmp, key_file(c, id))?
+		boxery.fs.rename("$tmp.pub", "${key_file(c, id)}.pub")?
+		write_lease(l)?
+		close_master(c, name)
+		write_ssh_config(c)?
+	}
+	if set is .Err(e) {
+		let released = release_on_host(c, id)
+		drop_files([tmp.clone(), "$tmp.pub", l.file.clone(), key_file(c, id), "${key_file(c, id)}.pub"])
+		let _ = try write_ssh_config(c)
+		fail ours(boxery.err("leased $name but could not set it up on this machine (${e.msg}); ${if released { "released it again" } else { "could not release it either: it expires on the host in ${t}s" }}"))
+	}
+	reapply_pushed(c, name, false, false, mut log)
+	l
+}
+priv fn drop_files(files: Vec<str>) needs { boxery.Sys } { for f in files { let _ = try boxery.fs.remove(f) } }
+priv fn release_on_host(c: Ctx, id: str) -> bool needs { boxery.Sys } {
+	let args: Vec<str> = ["release", id.clone()]
+	(try host_run(c, args, .{ timeout_ms: 180000 })) is .Ok(_)
+}
+
+/// Extend a lease (VM name or lease id); TTL "" is the one it was acquired with.
+pub fn renew_lease(c: Ctx, ref: str, ttl: str, how: Call) -> Lease needs { boxery.Sys } fails { LeaseFail } {
+	let rec = try { need_lease(c, ref)? } catch { e => fail ours(e) }
+	let t = try { seconds("--ttl", if ttl.len > 0 { ttl } else if rec.ttl >= 0 { "${rec.ttl}" } else { "" })? } catch { e => fail ours(e) }
+	let (out, json) = lease_call(c, ["renew", rec.id.clone(), "--ttl", "$t"], how)?
+	let reply = lease_reply(out, json) ?? ("", "-", 0)
+	if reply.1.len > 0 && reply.1 != rec.id { fail ours(boxery.err("bad response from host: ${boxery.utf8_cut(out, 300)}")) }
+	// A release that ran while the host answered removed the record: don't bring it back, pointing at a deleted key.
+	if read_lease(rec.file) is .None { fail ours(boxery.err("lease ${rec.id} was released meanwhile")) }
+	let l = rec.clone()
+	l.expires = reply.2
+	try { write_lease(l)? } catch { e => fail ours(e) }
+	l.ttl = t
+	l
+}
+
+/// Give a lease back: the host resets the VM. The local record, key and grants go even if the host no longer
+/// knows the lease.
+pub fn release_lease(c: Ctx, ref: str, how: Call, mut log: Log) -> Lease needs { boxery.Sys } fails { boxery.Fail } {
+	let rec = need_lease(c, ref)?
+	close_master(c, rec.name)
+	let args: Vec<str> = ["release", rec.id.clone()]
+	if (try host_run(c, args, how)) is .Err(_) { log.line("boxery: host did not release ${rec.id} (already expired?); forgetting it locally") }
+	drop_files([rec.file.clone(), key_file(c, rec.id), "${key_file(c, rec.id)}.pub"])
+	forget_grants(c, rec.name) // they were for this lease; the host's reset clears its edge routes
+	write_ssh_config(c)?
+	rec
+}
+
+/// `boxery leases --json` rows (docs/cli.md).
+pub fn lease_rows(c: Ctx) -> Vec<std.json.Value> needs { boxery.Sys } {
+	let now = boxery.now_s()
+	[boxery.js.obj([("name", boxery.js.s(l.name)), ("lease_id", boxery.js.s(l.id)), ("expires_at", boxery.js.n(l.expires)), ("expires_in", boxery.js.n(if l.expires > now { l.expires - now } else { 0 })),
+		("ttl", if l.ttl < 0 { boxery.js.null() } else { boxery.js.n(l.ttl) }), ("holder", if l.holder.len > 0 { boxery.js.s(l.holder) } else { boxery.js.null() })]) for l in local_leases(c)]
+}

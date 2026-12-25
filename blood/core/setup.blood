@@ -1,0 +1,259 @@
+/// Setting a host up and keeping the registry: boxery setup, host add/use/rm and backend, and vm_manage's
+/// host_add and host_rm. In the terminal (the CLI) the host's own init and checks pass through and may ask; for
+/// a tool everything is captured into its answer, and nothing can ask.
+namespace boxery.core
+
+/// setup's options; "" for one not given.
+pub struct SetupOpts { key: str = "", host_bin: str = "", host_profile: str = "", backend: str = "" }
+
+pub fn need_alias(name: str) -> str fails { boxery.Fail } { if boxery.is_name(name) { name.clone() } else { fail boxery.err("invalid host name: $name") } }
+/// Is something there at all? A symlink, even a dangling one, is something.
+priv fn present(p: str) -> bool needs { boxery.Sys } { (try std.sys.Fs.stat(p)) is .Ok(_) }
+priv fn plain_path(p: str) -> str fails { boxery.Fail } { if has_break(p) { fail boxery.err("paths cannot contain line breaks or tabs") } else { p.clone() } }
+pub fn is_registered(name: str) -> bool needs { boxery.Sys } { present("${registry_dir()}/$name") }
+/// The default host, its registration checked.
+pub fn checked_default() -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let .Some(d) = default_host()? else { return "" }
+	let _ = resolve_host(d)?
+	d
+}
+pub fn set_default(name: str) needs { boxery.Sys } fails { boxery.Fail } { publish("${boxery_home()}/default-host", "$name\n", 420)? }
+
+/// A host command whose output is for the person: in the terminal, or into the log.
+priv fn host_says(host: Host, c: Config, args: Vec<str>, input: Option<str>, watch: i32, mut log: Log) needs { boxery.Sys } fails { boxery.Fail } {
+	if log.direct {
+		let how = pass_through()
+		how.input = input.clone()
+		how.watch_fd = watch
+		let _ = host_run_at(host, c, args, how)?
+		return
+	}
+	let how = Call { input: input.clone(), timeout_ms: 600000, watch_fd: watch }
+	let d = host_done(host, c, "", args, how)?
+	let text = "${boxery.utf8(d.stdout)}${boxery.utf8(d.stderr)}".trim()
+	if text.len > 0 {
+		let lines = std.text.split(text, "\n")
+		let from: u64 = if lines.len() > 40 { lines.len() - 40 } else { 0 }
+		// (A progress bar redraws its line with \r: only what it ended as.)
+		for i in from..lines.len() { let parts = [p.clone() for p in std.text.split(lines[i], "\r") if p.len > 0]; log.line(if parts.len() > 0 { parts[parts.len() - 1] } else { "" }) }
+	}
+	let _ = answer(args, how, d)?
+}
+/// A command on this machine: whether it worked. Its stderr is shown, or kept for a tool.
+priv fn check(argv: Vec<str>, env: Map<str, str>, watch: i32, mut log: Log) -> bool needs { boxery.Sys } {
+	let r = try boxery.proc.run(.{ argv: argv.clone(), env: boxery.env_list(env), stdout: .Null, stderr: if log.direct { boxery.proc.Out.Inherit } else { boxery.proc.Out.Capture }, timeout_ms: if log.direct { 0 } else { 120000 }, watch_fd: watch })
+	match r {
+		.Ok(d) => {
+			if d.timed_out { log.line("boxery: ${argv[0]} took over 2 minutes; stopped") }
+			let e = boxery.utf8(d.stderr).trim()
+			if e.len > 0 { log.line(e) }
+			d.code == 0 && d.signal == 0 && !d.timed_out
+		},
+		.Err(_) => { log.line("boxery: cannot run ${argv[0]}"); false },
+	}
+}
+
+priv const USUAL_KEYS: [str; 3] = ["id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"]
+priv fn is_file(p: str) -> bool needs { boxery.Sys } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))) is .Ok(s) && s.kind is .File }
+/// An IDENTITY as ssh_config reads it → its public key, if both halves are there.
+priv fn held(home_dir: str, identity: str) -> str needs { boxery.Sys } {
+	let f = if identity == "~" { home_dir.clone() } else if identity.starts_with("~/") { "$home_dir/${identity[2..identity.len]}" } else { identity.clone() }
+	if f.starts_with("/") && is_file(f) && is_file("$f.pub") { "$f.pub" } else { "" }
+}
+/// The public key setup registers when no --key is given, or "": the host's own from before (its VMs trust it);
+/// else a usual name in ~/.ssh; else the key a registered host uses (the default host's first); else the first
+/// other ~/.ssh/id_*.pub. Past the usual names a key counts only next to its private half, and not
+/// certificates or DSA keys.
+pub fn default_key(home_dir: str, previous: str) -> str needs { boxery.Sys } {
+	if previous.len > 0 { let k = held(home_dir, previous); if k.len > 0 { return k } }
+	let ssh = "$home_dir/.ssh"
+	for k in USUAL_KEYS { if is_file("$ssh/$k") { return "$ssh/$k" } }
+	let def = default_or_none()
+	let names: Vec<str> = []
+	for n in registry_names() { if n == def { names.push(n.clone()) } }
+	for n in registry_names() { if n != def { names.push(n.clone()) } }
+	for n in names {
+		let id = try { load_config(resolve_host(n)?, "")?.identity.clone() }
+		if id is .Ok(i) && i.len > 0 { let k = held(home_dir, i); if k.len > 0 { return k } }
+	}
+	for f in boxery.fs.names(ssh) {
+		if !f.starts_with("id_") || !f.ends_with(".pub") || f.len < 8 || f.ends_with("-cert.pub") || f.starts_with("id_dsa") { continue }
+		let k = held(home_dir, "$ssh/${f[0..f.len - 4]}")
+		if k.len > 0 { return k }
+	}
+	""
+}
+
+/// The host's VM backend, recorded in the profile's `backend` file so listings need no round trip. A host that
+/// can't say leaves no record rather than a stale one.
+pub fn record_backend(host: Host, c: Config) -> str needs { boxery.Sys } fails { boxery.Fail } {
+	let args: Vec<str> = ["backend"]
+	let b = host_run_at(host, c, args, .{}) ?? ""
+	let file = std.path.join(host.dir, "backend")
+	if boxery.is_name(b) { publish(file, "$b\n", 420)?; return b }
+	boxery.fs.remove(file)?
+	""
+}
+
+/// Configure the profile in HOST.dir for DEST: check the host, create its host-side profile (a backend), register
+/// this machine's ssh key, then write config and ssh_config. BEFORE is what the profile's config said (its
+/// HOST_BIN and HOST_PROFILE stay unless O changes them). NAME is the host-side profile a backend gets by default.
+pub fn setup(host: Host, before: Config, dest: str, o: SetupOpts, name: str, watch: i32, mut log: Log) needs { boxery.Sys } fails { boxery.Fail } {
+	let c = before.clone()
+	c.host = dest.clone()
+	if o.host_bin.len > 0 { c.host_bin = o.host_bin.clone() }
+	if o.host_profile.len > 0 { c.host_profile = o.host_profile.clone() }
+	c.identity = ""
+	if o.backend.len > 0 {
+		if c.host_profile.len == 0 { c.host_profile = name.clone() }
+		if c.host_profile.len == 0 { fail boxery.err("--backend creates a host profile: pass --profile NAME (boxery host add NAME DEST --backend B uses NAME)") }
+		if !boxery.is_name(o.backend) { fail boxery.err("invalid backend: ${o.backend}") }
+	}
+	check_target(c)?
+	let env_home = boxery.env_get(c.env, "HOME")
+	let h = if env_home.len > 0 { env_home } else { home() }
+	if dest == "local" {
+		log.say("==> local mode: the VM host is this machine")
+		let bin = local_bin(c.host_bin, h)
+		if !boxery.fs.executable(bin) { fail boxery.err("$bin not found; run host/boxery-host init here first") }
+		if !check([bin.clone(), "help"], c.env, watch, mut log) { fail boxery.err("cannot run $bin") }
+	} else {
+		log.say("==> checking ssh to $dest")
+		let argv: Vec<str> = ["ssh", "-o", "LogLevel=ERROR"]
+		// (A tool can't answer a password or host-key prompt. The CLI's user can.)
+		if !log.direct { argv.append_cloned(["-o", "BatchMode=yes", "-o", "ConnectTimeout=30"]) }
+		argv.append_cloned(["--", dest.clone(), "${remote_path(c.host_bin)} help >/dev/null"])
+		if !check(argv, c.env, watch, mut log) { fail boxery.err("cannot run ${c.host_bin} on $dest (is it installed? did you run boxery-host init?)") }
+	}
+	let quiet = Call { timeout_ms: if log.direct { 0 } else { 600000 }, watch_fd: watch }
+	let help_args: Vec<str> = ["help"]
+	if o.backend.len == 0 && c.host_profile.len > 0 {
+		let how = quiet.clone()
+		if log.direct { how.stderr = .Inherit }
+		if (try host_run_at(host, c, help_args, how)) is .Err(_) { fail boxery.err("cannot use host profile ${c.host_profile} on $dest") }
+	}
+	// The key VMs will trust, found before the slower init and capability checks. (OpenShell's gateway
+	// authenticates instead.)
+	let ask_backend: Vec<str> = ["backend"]
+	let auth = if o.backend.len > 0 { o.backend.clone() } else { host_run_at(host, c, ask_backend, quiet) ?? "" }
+	let key: str = ""
+	if auth != "openshell" {
+		key = if o.key.len > 0 { o.key.clone() } else { default_key(h, before.identity) }
+		if !is_file(key) {
+			fail boxery.err(if o.key.len > 0 { "no such ssh public key: ${o.key}" } else { "no ssh public key found: tried ~/.ssh/id_ed25519.pub, id_ecdsa.pub and id_rsa.pub, the keys your registered hosts use, and other ~/.ssh/id_*.pub with their private key. Pass --key PATH.pub, or make one: ssh-keygen -t ed25519" })
+		}
+		let usual = false
+		for k in USUAL_KEYS { if key == "$h/.ssh/$k" { usual = true } }
+		if o.key.len == 0 && !usual { log.say("==> no --key given: using $key (pass --key to choose another)") }
+	}
+	if o.backend.len > 0 {
+		log.say("==> creating host profile ${c.host_profile} (${o.backend} backend; its own state, proxy port and services)")
+		if (try host_says(host, c, ["init", "--backend", o.backend.clone()], .None, watch, mut log)) is .Err(_) {
+			fail boxery.err("boxery-host --profile ${c.host_profile} init --backend ${o.backend} failed on $dest (see above); fix it and re-run, init is safe to repeat")
+		}
+	}
+	// Check boxery-host, not this side; old hosts remain registrable with a warning.
+	let hd = (try host_done(host, c, "", help_args, quiet)).ok()
+	let help = if hd is .Some(d) { boxery.utf8(d.stdout) } else { "" }
+	if help.contains("capabilities") {
+		if (try host_says(host, c, ["capabilities", "--check"], .None, watch, mut log)) is .Err(_) { fail boxery.err("host backend requirements not met (see above); fix them before setup") }
+	} else { log.line("==> warning: host predates capability checks; upgrade it for backend preflight") }
+	if auth == "openshell" { log.say("==> OpenShell gateway authenticates access; no guest SSH key registration needed") }
+	else {
+		c.identity = plain_path(if key.ends_with(".pub") { key[0..key.len - 4].clone() } else { key.clone() })?
+		log.say("==> registering $key with host (applies to VMs created from now on)")
+		let added = try host_says(host, c, ["add-key"], .Some(boxery.fs.read(key)?), watch, mut log)
+		// (One the host has already explained, in the terminal, ends with its exit status and no more words.)
+		if added is .Err(e) { fail boxery.Fail { msg: if e.reported { "" } else { e.msg.clone() }, code: e.code } }
+	}
+	boxery.fs.mkdirs(host.dir, 511)?
+	publish("${host.dir}/config", "HOST=${boxery.shell_quote(dest)}\nHOST_BIN=${boxery.shell_quote(c.host_bin)}\nIDENTITY=${boxery.shell_quote(c.identity)}\n${if c.host_profile.len > 0 { "HOST_PROFILE=${boxery.shell_quote(c.host_profile)}\n" } else { "" }}", 420)?
+	write_ssh_config_at(host, c)?
+	let b = record_backend(host, c)?
+	if b.len > 0 { log.say("==> backend: $b") }
+	// Only the default host gets the global Include: several profiles' *.boxery aliases would be ambiguous.
+	let def = checked_default()?
+	if def.len > 0 && def != host.name {
+		log.say("==> not the default host: use boxery --host ${host.name} ssh VM (do not globally Include multiple profiles' *.boxery aliases)")
+	} else if host.ssh_conf.contains("%") {
+		// Older OpenSSH treats Include's % literally; newer clients expand percent tokens. -F reads it as is.
+		log.say("==> config path contains %; use boxery ssh VM or ssh -F ${boxery.shell_quote(host.ssh_conf)} VM.boxery instead of a global Include")
+	} else {
+		let include = "Include ${ssh_include(host.ssh_conf)}"
+		let lines = std.text.split(boxery.fs.read("$h/.ssh/config") ?? "", "\n")
+		if !lines.any({ l => l == include || l == "Include ${host.ssh_conf}" }) {
+			log.say("==> add this line to the TOP of ~/.ssh/config so 'ssh NAME.boxery', VS Code, Zed etc. work:")
+			log.say("    $include")
+		}
+	}
+	if b == "openshell" { log.say("==> done. Try: boxery --host ${host.name} new demo --headless (no desktop or build-base)") }
+	else if o.backend.len > 0 { log.say("==> done. Headless VMs work now; desktop VMs need the base image once (~3 min): ${if host.name == def { "boxery build-base" } else { "boxery --host ${host.name} build-base" }}") }
+	else { log.say("==> done. Try: boxery new demo") }
+}
+
+// ---------------------------------------------------------------- the registry, locked
+
+/// What to do with the registry held.
+pub enum Registry {
+	Add { name: str, dest: str, opts: SetupOpts },
+	Import { name: str, dir: str },
+	Remove { name: str },
+	Use { name: str },
+}
+/// Do OP holding the registry lock. A signal meanwhile stops the host's commands, removes the lock and a
+/// half-made profile, and fails with 128+N.
+pub fn change_registry(op: Registry, mut log: Log) needs { boxery.Sys } fails { boxery.Fail } {
+	boxery.fs.mkdirs(registry_dir(), 511)?
+	let lock = "${registry_dir()}/.lock"
+	if !boxery.fs.create_new(lock, "")? { fail boxery.err("host registry is locked; retry") }
+	let watch = try { std.sys.Signals.open([.Term, .Int, .Hup])? } catch { std.sys.IoError { .. } => { let _ = try boxery.fs.remove(lock); fail boxery.err("cannot watch signals") } }
+	let fd: i32 = if std.sys.Signals.poll_fd(watch) is .Some(f) { f.raw_fd() } else { -1 }
+	let r = try change_locked(op, fd, mut log)
+	let sig = boxery.signal_pending(watch)
+	let _ = try std.sys.Signals.close(move watch)
+	let _ = try boxery.fs.remove(lock)
+	if r is .Err(_) && sig > 0 { fail boxery.Fail { msg: "", code: 128 + sig } }
+	r?
+}
+priv fn change_locked(op: Registry, watch: i32, mut log: Log) needs { boxery.Sys } fails { boxery.Fail } {
+	match op {
+		.Use { name } => {
+			let _ = resolve_host(name)?
+			let _ = checked_default()? // never replace malformed selection metadata
+			set_default(name)?
+		},
+		.Remove { name } => {
+			need_alias(name)?
+			let entry = "${registry_dir()}/$name"
+			// (A symlinked entry is malformed everywhere else; it may still be removed: only the link goes.)
+			let there = if (try std.sys.Fs.stat(entry)) is .Ok(s) { s.kind is .File || s.kind is .Symlink } else { false }
+			if !there { fail boxery.err("unknown host: $name") }
+			if checked_default()? == name { fail boxery.err("cannot forget the default host; first run boxery host use OTHER") }
+			boxery.fs.remove(entry)?
+			log.say("forgot $name; profile data, VMs and grants were NOT deleted or revoked")
+		},
+		.Import { name, dir } => {
+			if is_registered(name) { fail boxery.err("host already registered: $name") }
+			if !boxery.fs.is_dir(dir) { fail boxery.err("no such config directory: $dir") }
+			let real = boxery.fs.real(dir)
+			if !is_file("$real/config") || !is_file("$real/ssh_config") { fail boxery.err("config and ssh_config required: $real") }
+			register(name, real, mut log)?
+		},
+		.Add { name, dest, opts } => {
+			if is_registered(name) { fail boxery.err("host already registered: $name") }
+			let dir = "${boxery_home()}/profiles/$name"
+			if present(dir) { fail boxery.err("profile data already exists: $dir (import it explicitly)") }
+			plain_path(dir)?
+			boxery.fs.mkdirs(dir, 511)?
+			let host = Host { name: name.clone(), dir: dir.clone(), ssh_conf: "$dir/ssh_config" }
+			let made = try { setup(host, .{ env: boxery.env_vars() }, dest, opts, name, watch, mut log)?; register(name, dir, mut log)? }
+			if made is .Err(e) { let _ = try boxery.fs.remove(dir); fail e }
+		},
+	}
+}
+priv fn register(name: str, dir: str, mut log: Log) needs { boxery.Sys } fails { boxery.Fail } {
+	plain_path(dir)?
+	publish("${registry_dir()}/$name", "$dir\n", 420)?
+	if checked_default()?.len == 0 { set_default(name)?; log.say("registered $name ($dir); it is the default host") }
+	else { log.say("registered $name ($dir); select with: boxery host use $name") }
+}
