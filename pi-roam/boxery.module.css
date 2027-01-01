@@ -135,9 +135,55 @@
 	font-weight: 600;
 	text-overflow: ellipsis;
 }
-.link {
-	margin-inline-start: 0.75rem;
+/* One line: a long reason gives way, then a long name; what helps stays whole. */
+.hostHead[data-unknown] .hostName {
+	flex: 0 0 auto;
+	max-inline-size: 40%;
+}
+.reason,
+.help {
+	min-block-size: 1.5rem;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	cursor: pointer;
+}
+.reason {
+	flex: 0 1 auto;
+	min-inline-size: 0;
+	margin-inline-start: auto;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.reason:hover {
+	color: var(--semantic-color-text-primary);
+}
+.help {
+	display: inline-flex;
+	flex: none;
+	align-items: center;
 	color: var(--semantic-color-text-link, var(--semantic-color-text-information));
+}
+.help[aria-disabled="true"] {
+	color: inherit;
+	cursor: default;
+}
+.whole {
+	padding: 0 0.75rem 0.5rem;
+	color: var(--semantic-color-text-secondary);
+}
+.why {
+	display: grid;
+	gap: 0.25rem;
+	max-inline-size: 26rem;
+	white-space: normal;
+}
+.said {
+	font-family: ui-monospace, monospace;
+	font-size: 0.75rem;
+	overflow-wrap: anywhere;
 }
 .more {
 	display: inline-flex;
@@ -244,6 +290,8 @@ a.who:hover {
 }
 .name:focus-visible,
 .more:focus-visible,
+.reason:focus-visible,
+.help:focus-visible,
 .who:focus-visible {
 	border-radius: 0.125rem;
 	outline: 2px solid var(--semantic-color-border-information);
@@ -328,7 +376,9 @@ a.who:hover {
 	.vm {
 		min-block-size: 2.25rem;
 	}
-	.more {
+	.more,
+	.reason,
+	.help {
 		min-block-size: 2.25rem;
 	}
 }
