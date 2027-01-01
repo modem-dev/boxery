@@ -2,7 +2,7 @@
 
 See your boxery VMs from any [Pi Roam](https://github.com/earendil-works) session: which are on, which are free to use, and [who used each one last](#who-used-a-vm).
 
-A button below the message box sums it up, such as "2 VMs free". Press it for the list of every host's VMs, and press a session's name there to open it. The plugin reads the VMs from the `boxery` command, and notes which ones your agents work in as they go.
+A button below the message box sums it up, such as "2 VMs free". Press it for the list of every host's VMs, and press a session's name there to open it. The plugin reads the VMs from the `boxery` command, and notes which ones your agents work in as they go. The gear opens its [settings](#send-heavy-work-to-one-host).
 
 ## Install
 
@@ -15,7 +15,7 @@ A button below the message box sums it up, such as "2 VMs free". Press it for th
 
    Press **Look up**, then **Install**.
 
-The button appears in every session, for the owner only.
+The button appears in every session, for the owner only. To have agents run heavy work in VMs, [choose a host for it](#send-heavy-work-to-one-host) in the settings.
 
 Some parts need a recent boxery, on this machine and on the VM's host ([upgrading](../docs/install.md#upgrading)):
 
@@ -23,6 +23,39 @@ Some parts need a recent boxery, on this machine and on the VM's host ([upgradin
 |---|---|
 | Who made a VM, by person and machine, and when it was last connected to | 0.13.0 or newer |
 | Which session made a VM | newer than 0.13.0 |
+| Deleting stopped VMs, and a host's free capacity in agents' advice | 0.13.0 or newer |
+
+## Send heavy work to one host
+
+Open Global's **Settings**, press **Boxery**, and choose a **Host for heavy work**: one of those `boxery host ls` lists. Agents then run installs, builds, test suites and browsers in VMs there. It starts as **None**, which tells agents nothing.
+
+The gear in the VM list opens the same page for the project or session you are in. To choose differently there, press **Override here**. The override starts as a copy and replaces the whole page there, not single rows: later changes above don't reach it. The nearest one applies.
+
+With a host chosen, agents are told to:
+
+- borrow a VM from the host's [pool](../docs/pool.md) first, and make one as [you allow](#vms-agents-make);
+- keep that VM for follow-up work, then release or remove it;
+- keep light work, and work that needs macOS, this machine's kind of CPU or its private files, where they are;
+- say so when the host can't be reached, and run one heavy job at a time at most;
+- follow you when you name another machine.
+
+If the pool is too small, the agent that needs a VM tells you: how many are leased, how long it waited, and what CPU, memory and disk the host has free. It recommends a size, or old VMs to clear, and changes nothing until you agree. Where the host is too [old](#install) to say what is free, so does the agent.
+
+This is guidance: an agent can still ignore it, and nothing stops a command that runs elsewhere.
+
+### VMs agents make
+
+With a host chosen, the page also has these. A row shows only where it matters.
+
+| Setting | Choices | At first |
+|---|---|---|
+| New VMs | When the pool is busy, Whenever they need one (skips the pool), Ask me first, Never | When the pool is busy |
+| Wait for a pool VM | Don't wait, 1, 5 or 15 minutes, before the choice above counts | 5 minutes |
+| Delete stopped VMs after | Never, 1, 7 or 30 days | Never |
+
+- On a host without a pool, "Never" leaves agents no VM. They tell you what they need one for, and don't run the work on their own machine instead.
+- Deleting uses Boxery's [auto-delete](../docs/cli.md#auto-delete), which the agent turns on for each VM it makes. It takes the VM's disk and any work left on it. A running VM is never deleted, and neither is one an agent made before you chose this.
+- There is no limit on how many VMs agents make: Boxery hosts can't yet tell reliably which VMs those are.
 
 ## What the button says
 
@@ -54,8 +87,12 @@ Sessions are recorded from when you install this version, for a month. Agents ou
 
 ## Details
 
-- It only reads: `boxery host ls --json`, and `boxery --host NAME ls --json` for each host. It never starts, stops or leases a VM.
+- It only reads: `boxery host ls --json`, `boxery --host NAME ls --json` for each host, and `pool ls --json` on the host for heavy work. It never starts, stops or leases a VM.
 - It checks only while a page shows the button: this machine every 30 seconds, other hosts every 2 minutes, and another host that failed every 15 minutes. Refresh checks them all now.
+- Whether the host for heavy work has a pool is checked every 10 minutes while a session or page uses the setting, and 15 minutes after a failure. Until the first answer, agents are told to look for a pool themselves.
+- An agent on another machine is taken to be on the chosen host when Pi's name for that machine is the host's name, or the machine in its ssh address. It is then told to find what that machine's own Boxery calls itself (the host whose destination is `local`) and to name it, so Boxery must be set up there too, with `boxery setup local`. On any other machine, that machine's own Boxery must list the host.
+- A host that is this device itself applies only to agents on this device.
+- Editors of a place may change the setting there and see the hosts' names. Agents only read it.
 - When Tailscale SSH wants you to sign in again, the list links to its sign-in page.
 - "Using" is a best guess from the agent's last 100 transcript entries: `boxery run demo …`, `ssh demo.boxery`, or a `vm_*` tool given a `vm`. It misses subagents.
 - "Last used by" reads the same calls as agents make them, on the device that runs Pi Roam. It keeps the VM's name, its host, the session and the time, never the command. A call that was blocked doesn't count, nor does a `new` that failed.
