@@ -139,7 +139,7 @@ const SCRIPTS = {
 esac`,
 	// Asks for a sign-in, a piece of the address at a time, and waits for it as Tailscale's does.
 	ssh: `case "$*" in
--G*) echo "hostname $(cat $D/name)";;
+-G*) echo "hostname $(cat $D/name)"; echo "told name" >> $D/asked;;
 *) [ -f $D/up ] || [ -f $D/ssh-ok ] && exit 0
 [ -f $D/ssh-says ] && { cat $D/ssh-says >&2; exit 255; }
 printf '# To authenticate, visit: https://login.tailscale.com/a/ab' >&2; sleep 0.1; echo "$(wc -l < $D/asked | tr -d ' ')" >&2
@@ -147,7 +147,8 @@ echo $$ > $D/pid
 while [ ! -f $D/up ] && [ ! -f $D/denied ]; do sleep 0.05; done
 [ -f $D/up ];;
 esac`,
-	tailscale: `cat $D/status 2>/dev/null || exit 1`,
+	tailscale: `cat $D/status 2>/dev/null || exit 1
+echo "told status" >> $D/asked`,
 };
 
 beforeEach(async () => {
@@ -497,8 +498,12 @@ it(
 			await put("status", JSON.stringify(running({})));
 			await put("up");
 			await page((now) => now?.kind === "vms");
-			for (let tries = 0; tries < 100 && (await calls("tailscale")) === 0; tries++)
-				await new Promise((done) => setTimeout(done, 50));
+			// Both answers are out before they change: the plugin learns from the two together where the host is.
+			for (const told of ["told name", "told status"]) {
+				for (let tries = 0; tries < 200 && (await calls(told)) === 0; tries++)
+					await new Promise((done) => setTimeout(done, 50));
+				assert.ok((await calls(told)) > 0, told);
+			}
 			await put("name", "tower");
 			await put("status", JSON.stringify({ BackendState: "NeedsLogin", Peer: null }));
 			await put("ssh-says", "ssh: Could not resolve hostname tower: not known");
