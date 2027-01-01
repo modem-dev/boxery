@@ -136,9 +136,26 @@ npx add-mcp boxery-vm      # Claude Code, Codex, Cursor, VS Code, opencode, Zed,
 pi install npm:boxery-vm   # or the native pi extension
 ```
 
-Using Pi Roam? The [plugin](pi-roam/README.md) shows which VMs are on and free in every session.
-
 And ask: *"Clone my repo in a VM, start the dev server, and screenshot the homepage in Chrome."*
+
+## In Pi Roam
+
+If you use [Pi Roam](https://pi.dev/roam), the boxery plugin shows your VMs in every session: which are on, which are free, and which session used each one last. Press a session's name to open it. In its settings you can also choose a host for heavy work, and agents are told to run builds, tests and browsers there.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/pi-roam-dark.png">
+    <img src="docs/pi-roam-light.png" alt="The Boxery VMs list in Pi Roam, by host. local: demo, last used by the session “Add dark mode to the settings page”. cloud: no VMs. tower: pool1 is free, pool2 is leased and last used by “Fix the login redirect”, pool3 is leased by sam@desk, and api-tests was made by “Upgrade the database client”." width="680">
+  </picture>
+</p>
+
+With boxery set up on the machine that runs Pi Roam, open **Plugins** there, choose **Add plugin**, and install:
+
+```text
+git:github.com/modem-dev/boxery
+```
+
+[More about the plugin →](pi-roam/README.md)
 
 ## What your agent gets
 
@@ -164,7 +181,7 @@ You can also drive VMs yourself with the [CLI](docs/cli.md): `boxery attach demo
 | [Install](docs/install.md) | Hosts on every backend, laptop setup, LLM providers |
 | [MCP server](docs/mcp.md) | stdio on your laptop, or Streamable HTTP over Tailscale |
 | [pi extension](docs/pi-extension.md) | `--vm`, `/vm` commands, tools, fan-out |
-| [Pi Roam plugin](pi-roam/README.md) | VM status below the message box |
+| [Pi Roam plugin](pi-roam/README.md) | Which VMs are on and free, and which session used each |
 | [CLI reference](docs/cli.md) | Every `boxery` and `boxery-host` command, and their `--json` output |
 | [Backends](host/backends/README.md) | libvirt, Lima, Cloud Hypervisor, exe.dev, boat.dev, OpenShell, and the backend contract |
 | [Grants](docs/grants.md) | Give a VM LLM providers, GitHub/HTTPS APIs (secret stays on the host), your ssh-agent, env vars, or files |

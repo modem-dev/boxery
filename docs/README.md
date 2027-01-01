@@ -10,6 +10,7 @@
 
 - **[pi extension](pi-extension.md)**: `pi --vm demo`, `/vm` commands, fan-out across VMs.
 - **[MCP server](mcp.md)**: Claude Code, Cursor, opencode, and other MCP clients.
+- **[Pi Roam plugin](../pi-roam/README.md)**: your VMs in every Pi Roam session, and which session used each.
 - **[CLI reference](cli.md)**: the `boxery` command on your laptop (everyday commands and [command families](cli.md#command-families)) and `boxery-host` on the host.
 
 ## Features
