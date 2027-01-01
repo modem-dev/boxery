@@ -9,6 +9,7 @@ import {
 	nul,
 	num,
 	obj,
+	oneOf,
 	Server,
 	SessionId,
 	type Static,
@@ -57,9 +58,37 @@ export const Vm = obj({
 export type Vm = Static<typeof Vm>;
 
 /**
- * A host and what its last check found. `unknown` is never shown as "off": `signIn` is the page that lets this Mac in
- * again, where Tailscale asked for one.
+ * A host that couldn't be checked, never shown as "off", and why. `link` is the page of login.tailscale.com that may
+ * help, as long as it works; `since`, when Tailscale last saw it, in epoch milliseconds; `detail`, what ssh or Boxery
+ * said; `checking`: a person asked to try again.
  */
+export const Unknown = obj({
+	kind: lit("unknown"),
+	why: oneOf(
+		"sign-in",
+		"tailscale-off",
+		"tailscale-signed-out",
+		"key-expired",
+		"offline",
+		"no-answer",
+		"no-route",
+		"no-name",
+		"refused",
+		"denied",
+		"host-key",
+		"no-boxery",
+		"boxery-slow",
+		"boxery-failed",
+		"unknown",
+	),
+	link: union([str(), nul()]),
+	since: union([num(), nul()]),
+	detail: union([str(), nul()]),
+	checking: bool(),
+});
+export type Unknown = Static<typeof Unknown>;
+
+/** A host and what its last check found. */
 export const Host = obj({
 	name: str(),
 	/** Other names registered for the same host. */
@@ -67,11 +96,7 @@ export const Host = obj({
 	/** Where a command without `--host` goes. */
 	default: bool(),
 	remote: bool(),
-	found: union([
-		obj({ kind: lit("checking") }),
-		obj({ kind: lit("vms"), vms: arr(Vm) }),
-		obj({ kind: lit("unknown"), signIn: union([str(), nul()]) }),
-	]),
+	found: union([obj({ kind: lit("checking") }), obj({ kind: lit("vms"), vms: arr(Vm) }), Unknown]),
 });
 export type Host = Static<typeof Host>;
 
@@ -96,14 +121,14 @@ export const NamedVm = obj({ vm: str(), host: str(), cli: bool() });
 export const SessionUse = obj({ vm: str(), host: str(), session: SessionId, at: EpochMs });
 export type SessionUse = Static<typeof SessionUse>;
 
-/** Live while a page shows it; `refresh` checks every host now. */
+/** Live while a page shows it; `refresh` checks every host now, `checkHost` one. */
 export const BoxeryStatus = boxeryPlugin.remote("status", {
-	version: 2,
+	version: 3,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
 	state: { status: Status, uses: listOf(SessionUse) },
-	methods: { refresh: method() },
+	methods: { refresh: method(), checkHost: method(obj({ host: str() })) },
 });
 
 /** A session's worker tells which VMs its agents just worked in, from which machine. */

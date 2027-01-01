@@ -16,7 +16,8 @@ import { type PageStandIns, pageStandIns, standInRows, standInValue } from "@ear
 import type { ComposerButtonProps } from "@earendil-works/pi-roam/v1/web/transcript";
 import { waitFor } from "@testing-library/dom";
 import { BoxeryPart } from "../boxery-item.tsx";
-import { BoxeryStatus, SessionUse, type Status, type Vm } from "../contract.ts";
+import { BoxeryStatus, SessionUse, type Status, type Unknown, type Vm } from "../contract.ts";
+import { unknown } from "../reach.ts";
 import { VmHostKind } from "../vm-host.ts";
 import web from "../web.tsx";
 
@@ -37,6 +38,8 @@ let page: PageStandIns;
 let transcript: unknown[] = [];
 let status: Status;
 let uses: SessionUse[] = [];
+/** The hosts tried again. */
+let retried: string[] = [];
 /** Boxery's settings as this session has them: what Global's is there, and one of its own. */
 let settings: { readonly thing: ThingId; readonly hidden?: boolean }[] = [];
 const UseOrder = ordered(SessionUse, { key: ["vm", "host"] });
@@ -71,6 +74,10 @@ async function open(conversation: ConversationKey | undefined = MAIN, inSession 
 								status: standInValue(status).watch(self),
 								uses: rows.list(self, "uses").value,
 								refresh: async () => null,
+								checkHost: async ({ host }) => {
+									retried.push(host);
+									return null;
+								},
 							}),
 							{ admit: (_params, _principal, self) => self.derive([], () => allow({})) },
 						),
@@ -127,7 +134,7 @@ const hosts = (running: boolean): Status => ({
 			aliases: [],
 			default: false,
 			remote: true,
-			found: { kind: "unknown", signIn: "https://login.tailscale.com/a/x1" },
+			found: unknown("sign-in", { link: "https://login.tailscale.com/a/x1" }),
 		},
 		{ name: "local", aliases: [], default: true, remote: false, found: { kind: "vms", vms: [vm("shot", running)] } },
 	],
@@ -136,6 +143,7 @@ const hosts = (running: boolean): Status => ({
 beforeEach(() => {
 	transcript = [];
 	uses = [];
+	retried = [];
 	settings = [];
 });
 afterEach(() => page.close(context));
@@ -147,9 +155,46 @@ it("never calls an unchecked host off, and offers its sign-in", async () => {
 	await open();
 	await page.user.click(await button("VMs off, tower not checked"));
 	assert.equal(
-		(await page.screen.findByRole("link", { name: "Sign in" })).getAttribute("href"),
+		(await page.screen.findByRole("link", { name: "Reconnect" })).getAttribute("href"),
 		"https://login.tailscale.com/a/x1",
 	);
+	assert.deepEqual(page.errors, []);
+});
+
+it("says why a host couldn't be checked, in full on focus or a press, and tries again", async () => {
+	const row = (name: string, found: Unknown) => ({ name, aliases: [], default: false, remote: true, found });
+	const detail = "ssh: connect to host tower port 22: Operation timed out";
+	status = {
+		kind: "hosts",
+		hosts: [
+			row("tower", unknown("offline", { since: Date.now() - 8 * 3_600_000, detail })),
+			row("busy", { ...unknown("no-answer"), checking: true }),
+			row("old", unknown("key-expired", { link: "https://login.tailscale.com/admin/machines" })),
+			row("stale", unknown("sign-in")),
+		],
+	};
+	await open();
+	await page.user.click(await button("VMs off, tower not checked"));
+	const lines = (await page.screen.findAllByRole("heading", { level: 3 })).map(
+		(heading) => heading.parentElement?.textContent,
+	);
+	assert.deepEqual(lines, [
+		"towerOffline, last seen 8 hours agoTry again",
+		"busyNo answerChecking…",
+		"oldTailscale key expiredOpen Tailscale",
+		"staleSign-in neededTry again",
+	]);
+	const reason = await button("Offline, last seen 8 hours ago");
+	reason.focus();
+	await page.user.keyboard("{Enter}");
+	assert.equal(reason.getAttribute("aria-expanded"), "true");
+	await page.screen.findByText(detail);
+	await page.screen.findByText(/^Tailscale last saw tower 8 hours ago\./);
+	await page.user.click(await button("Checking…"));
+	const again = page.screen.getAllByRole("button", { name: "Try again" })[0];
+	assert.ok(again);
+	await page.user.click(again);
+	await waitFor(() => assert.deepEqual(retried, ["tower"]));
 	assert.deepEqual(page.errors, []);
 });
 
@@ -313,7 +358,7 @@ it("opens a VM's details with a press on its name, for a keyboard or touch, and 
 			{ name: "exe", ...at, found: { kind: "vms", vms: [] } },
 			{ name: "tower", ...at, found: { kind: "vms", vms } },
 			{ name: "spare", ...at, found: { kind: "checking" } },
-			{ name: "lost", ...at, found: { kind: "unknown", signIn: null } },
+			{ name: "lost", ...at, found: unknown("unknown") },
 		],
 	};
 	await open();
@@ -321,7 +366,7 @@ it("opens a VM's details with a press on its name, for a keyboard or touch, and 
 	const sections = (await page.screen.findAllByRole("heading", { level: 3 })).map(
 		(heading) => heading.parentElement?.textContent,
 	);
-	assert.deepEqual(sections, ["exeNo VMs", "tower2 on · 16 GB", "spareChecking…", "lostCouldn't check"]);
+	assert.deepEqual(sections, ["exeNo VMs", "tower2 on · 16 GB", "spareChecking…", "lostCouldn't checkTry again"]);
 	await page.screen.findByText("broken");
 	assert.ok(page.screen.queryByText("Unknown") === null, "the pool's word says more");
 	const name = await button("pool1, Leased, desktop");

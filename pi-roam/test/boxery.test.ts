@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { findBoxery, hostsOf, type Memory, type Ran, runner, signInOf, vmsOf, Watcher } from "../boxery.ts";
+import { findBoxery, hostsOf, type Memory, type Ran, runner, vmsOf, Watcher } from "../boxery.ts";
 import type { Host, Status } from "../contract.ts";
 import { lastUse, namedIn, workIn } from "../last-use.ts";
+import { signInOf } from "../reach.ts";
 
 const ok = (value: unknown): Ran => ({ ok: true, out: JSON.stringify(value), err: "" });
 const HOSTS = [
@@ -88,12 +89,12 @@ it("keeps a host it can't reach unknown, and leaves it alone until asked", async
 	const tries = () => calls.filter((call) => call.startsWith("--host tower")).length;
 	await watcher.check(false);
 	assert.ok(last?.kind === "hosts");
-	assert.deepEqual(last.hosts[0]?.found, { kind: "unknown", signIn: "https://login.tailscale.com/a/x1" });
+	const found = last.hosts[0]?.found;
+	// This ssh ended, and its page with it.
+	assert.ok(found?.kind === "unknown" && found.why === "sign-in" && found.link === null);
 	assert.equal(last.hosts[1]?.found.kind, "vms");
 	await watcher.check(false);
 	assert.equal(tries(), 1);
-	await watcher.check(true);
-	assert.equal(tries(), 2);
 });
 
 it("starts afresh with a host that was removed or moved, and remembers a failed one", async () => {

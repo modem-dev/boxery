@@ -26,6 +26,7 @@ import styles from "./boxery.module.css";
 import { BoxeryStatus, type Host, type SessionUse, type Status } from "./contract.ts";
 import { lastUse, type Use } from "./last-use.ts";
 import { type Say, useSay } from "./say.ts";
+import { UnknownHost } from "./unknown-host.tsx";
 import { type Used, useUsed } from "./used-by-cell.tsx";
 import { VmHostKind } from "./vm-host.ts";
 import { isHere, StateSign, type Tone, VmRow } from "./vm-row.tsx";
@@ -219,6 +220,7 @@ type HostProps = { readonly host: Host; readonly use: Use | undefined; readonly 
 function HostPart({ host: { name, found }, use, used }: HostProps) {
 	const t = useSay();
 	const [open, setOpen] = useState(false);
+	if (found.kind === "unknown") return <UnknownHost found={found} name={name} />;
 	const vms = found.kind === "vms" ? found.vms : [];
 	const running = vms.filter((vm) => vm.running);
 	const off = vms.filter((vm) => !vm.running);
@@ -230,16 +232,6 @@ function HostPart({ host: { name, found }, use, used }: HostProps) {
 				{found.kind === "checking" ? <span>{t("hostChecking")}</span> : null}
 				{found.kind === "vms" && vms.length === 0 ? <span>{t("noVms")}</span> : null}
 				{running.length > 0 ? <span>{t("hostOn", running.length, gib)}</span> : null}
-				{found.kind === "unknown" ? (
-					<span>
-						{t(found.signIn === null ? "hostUnknown" : "hostSignIn")}
-						{found.signIn === null ? null : (
-							<a className={styles.link} href={found.signIn} rel="noreferrer" target="_blank">
-								{t("signIn")}
-							</a>
-						)}
-					</span>
-				) : null}
 				{off.length > 0 ? (
 					<button
 						aria-expanded={open}

@@ -1,5 +1,49 @@
 // The texts people read.
+import type { Unknown } from "./contract.ts";
 import { boxeryPlugin } from "./plugin.ts";
+
+/** Why a host couldn't be checked, in the few words its line has room for. */
+const WHY: { readonly [why in Unknown["why"]]: string } = {
+	"sign-in": "Sign-in needed",
+	"tailscale-off": "Tailscale is off here",
+	"tailscale-signed-out": "Tailscale is signed out here",
+	"key-expired": "Tailscale key expired",
+	offline: "Offline",
+	"no-answer": "No answer",
+	"no-route": "No network route",
+	"no-name": "Name not found",
+	refused: "SSH refused",
+	denied: "SSH login denied",
+	"host-key": "Host key not trusted",
+	"no-boxery": "Boxery not found there",
+	"boxery-slow": "Boxery didn't answer",
+	"boxery-failed": "Boxery failed",
+	unknown: "Couldn't check",
+};
+
+/** The same in full, with what helps. */
+const HINTS: { readonly [why in Unknown["why"]]: (host: string, seen: string | undefined) => string } = {
+	"sign-in": (host) =>
+		`Tailscale wants you to sign in again to reach ${host}. It is checked again by itself once you have.`,
+	"tailscale-off": (host) =>
+		`${host} is reached through Tailscale, which is stopped on the device that runs Pi. Start it there, and ${host} is checked again by itself.`,
+	"tailscale-signed-out": (host) =>
+		`${host} is reached through Tailscale, which is signed out on the device that runs Pi. Sign in there, and ${host} is checked again by itself.`,
+	"key-expired": (host) =>
+		`${host}'s Tailscale key has expired. Extend it on Tailscale's Machines page, or sign in to Tailscale again on ${host}.`,
+	offline: (host, seen) =>
+		`Tailscale ${seen === undefined ? `says ${host} is offline` : `last saw ${host} ${seen}`}. Once it is online again, it is checked by itself.`,
+	"no-answer": (host) => `${host} didn't answer over ssh.`,
+	"no-route": (host) => `This device found no way to ${host} on the network.`,
+	"no-name": (host) => `This device couldn't find the address of ${host}.`,
+	refused: (host) => `${host} is there but takes no ssh connections.`,
+	denied: (host) => `${host} didn't let this device log in over ssh.`,
+	"host-key": (host) => `ssh doesn't trust the key ${host} showed. Connect to it once in a terminal to check.`,
+	"no-boxery": (host) => `ssh reaches ${host}, but Boxery isn't where this device expects it there.`,
+	"boxery-slow": (host) => `Boxery didn't list the VMs on ${host} in time.`,
+	"boxery-failed": (host) => `Boxery couldn't list the VMs on ${host}.`,
+	unknown: (host) => `${host} couldn't be checked.`,
+};
 
 export const messages = boxeryPlugin.messages({
 	en: {
@@ -65,9 +109,14 @@ export const messages = boxeryPlugin.messages({
 		leasedByWord: "Leased by",
 		noVms: "No VMs",
 		hostChecking: "Checking…",
-		hostUnknown: "Couldn't check",
-		hostSignIn: "Not checked",
-		signIn: "Sign in",
+		tryAgain: "Try again",
+		why: (why: Unknown["why"], seen: string | undefined) =>
+			why === "offline" && seen !== undefined ? `Offline, last seen ${seen}` : WHY[why],
+		whyHint: (why: Unknown["why"], host: string, seen: string | undefined) => HINTS[why](host, seen),
+		signInOver: (host: string) =>
+			`Tailscale wants you to sign in again to reach ${host}, but there is no working sign-in page now. Try again to get a new one.`,
+		helps: (why: Unknown["why"]) =>
+			why === "sign-in" ? "Reconnect" : why === "key-expired" ? "Open Tailscale" : "Sign in",
 		refresh: "Refresh",
 		tickRead: "See Boxery's settings",
 		tickEdit: "Change Boxery's settings",

@@ -85,15 +85,34 @@ The (i) in the list explains each sign and word. Point at a VM, or press its nam
 
 Sessions are recorded from when you install this version, for a month. Agents outside this Pi appear only as a lease holder or maker. Who made a VM is recorded when it is made, so a VM from before a [recent enough boxery](#install) doesn't say.
 
+## Get a host back
+
+A host that can't be checked says why in the list. Point at the reason, or press it, for the whole of it and what ssh or Boxery said.
+
+| It says | What helps |
+|---|---|
+| Sign-in needed | **Reconnect** opens Tailscale's sign-in page. Once you have signed in, the VMs appear by themselves |
+| Offline, last seen 8 hours ago | Wake the host or check its network. It is checked again once Tailscale sees it |
+| Tailscale is off here, or signed out here | Start Tailscale, or sign in to it, on the device that runs Pi Roam |
+| Tailscale key expired | **Open Tailscale** leads to its Machines page, where an admin can extend the key |
+| No answer, No network route, Name not found, SSH refused | Check the host and its ssh, then **Try again** |
+| SSH login denied, Host key not trusted | `ssh` to the host once in a terminal, then **Try again** |
+| Boxery not found there, Boxery didn't answer, Boxery failed | See what it said, then check `boxery --host NAME ls` |
+| Couldn't check | Nothing gave a known reason. See what ssh said, then **Try again** |
+
+Tailscale isn't needed: without it, hosts get the reasons ssh gives.
+
 ## Details
 
 - It only reads: `boxery host ls --json`, `boxery --host NAME ls --json` for each host, and `pool ls --json` on the host for heavy work. It never starts, stops or leases a VM.
-- It checks only while a page shows the button: this machine every 30 seconds, other hosts every 2 minutes, and another host that failed every 15 minutes. Refresh checks them all now.
+- It checks only while a page shows the button: this machine every 30 seconds, other hosts every 2 minutes, also one that failed. It waits 15 minutes where a login was refused or a sign-in is needed. Refresh checks them all now.
+- **Try again** checks one host, at most once in 10 seconds however often you press.
+- While another host can't be checked, `tailscale status --json` is read every 30 seconds, without a login to the host. So a host that goes off or comes back is soon shown so. The plugin never changes Tailscale.
 - Whether the host for heavy work has a pool is checked every 10 minutes while a session or page uses the setting, and 15 minutes after a failure. Until the first answer, agents are told to look for a pool themselves.
 - An agent on another machine is taken to be on the chosen host when Pi's name for that machine is the host's name, or the machine in its ssh address. It is then told to find what that machine's own Boxery calls itself (the host whose destination is `local`) and to name it, so Boxery must be set up there too, with `boxery setup local`. On any other machine, that machine's own Boxery must list the host.
 - A host that is this device itself applies only to agents on this device.
 - Editors of a place may change the setting there and see the hosts' names. Agents only read it.
-- When Tailscale SSH wants you to sign in again, the list links to its sign-in page.
+- The **Reconnect** page belongs to one `ssh` that waits for you, for 15 minutes at most, also while the page is closed. When that `ssh` ends, the link goes, and **Try again** gets a new one. It never outlives the plugin or the server.
 - "Using" is a best guess from the agent's last 100 transcript entries: `boxery run demo …`, `ssh demo.boxery`, or a `vm_*` tool given a `vm`. It misses subagents.
 - "Last used by" reads the same calls as agents make them, on the device that runs Pi Roam. It keeps the VM's name, its host, the session and the time, never the command. A call that was blocked doesn't count, nor does a `new` that failed.
 - For a shell command that has `boxery` and then `new` or `fork` in it, the plugin sets `BOXERY_AGENT` and `BOXERY_SESSION`, so that Boxery records the session's id, never its name. `vm_manage` calls and `ssh HOST boxery new` don't get them.
