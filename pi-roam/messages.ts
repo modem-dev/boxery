@@ -144,7 +144,7 @@ export const messages = boxeryPlugin.messages({
 			seconds === 0 ? "Don't wait" : seconds === 60 ? "1 minute" : `${Math.round(seconds / 60)} minutes`,
 		deleteAfter: "Delete stopped VMs after",
 		deleteNote:
-			"Deletion is only for VMs that agents make from now on, and takes any work left on them. A running VM is never deleted. Needs Boxery 0.13.0 or newer on this device and the host.",
+			"Deletion is only for VMs that agents make from now on, and takes any work left on them. A running VM is never deleted. Needs Boxery 0.14.0 or newer on this device and the host.",
 		deleteDays: (days: number) => (days === 0 ? "Never" : days === 1 ? "1 day" : `${days} days`),
 		overrideNote: "A project or session that overrides this replaces the whole page, not single rows.",
 		vmHostUnknown: (host: string) => `Couldn't check whether ${host} has a pool. Agents check it themselves.`,

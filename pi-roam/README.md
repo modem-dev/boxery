@@ -21,9 +21,9 @@ Some parts need a recent boxery, on this machine and on the VM's host ([upgradin
 
 | For | boxery |
 |---|---|
-| Who made a VM, by person and machine, and when it was last connected to | 0.13.0 or newer |
-| Which session made a VM | newer than 0.13.0 |
-| Deleting stopped VMs, and a host's free capacity in agents' advice | 0.13.0 or newer |
+| Who made a VM, by person and machine, and when it was last connected to | 0.14.0 or newer |
+| Which session made a VM | 0.14.0 or newer |
+| Deleting stopped VMs, and a host's free capacity in agents' advice | 0.14.0 or newer |
 
 ## Send heavy work to one host
 
