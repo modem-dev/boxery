@@ -39,7 +39,7 @@ import { SYNC_OUTPUT, syncTool } from "./sync.mjs";
  *   clear()                no current VM (the session's host stays)
  *   selectHost(host)       make `host` the session's host, with no current VM
  *   removing?(name, host)  before vm_manage rm of the current VM (may throw to refuse); it is cleared after
- * client: the agent client's name (MCP clientInfo), recorded as who made the VMs it makes (core/profile.mjs creatorLabel).
+ * client: the agent client's name (MCP clientInfo), recorded as who made the VMs it makes (core/profile.mjs makerAgent).
  * @typedef {{ host: HostProfile, current: string | null, currentHost: HostProfile | null, keeper: core.LeaseKeeper,
  *   adopt: (name: string, host: HostProfile) => void, clear: () => void, selectHost: (host: HostProfile) => void,
  *   removing?: (name: string, host: HostProfile) => Promise<void> | void, client?: string }} Session
@@ -57,7 +57,7 @@ const SHOT = { screenshot: { type: "boolean", description: "Return a screenshot 
 const obj = (properties, required = []) => ({ type: "object", properties: { ...properties, vm: VM_PARAM, host: HOST_PARAM }, required });
 
 export const LEASE_ACTIONS = ["acquire", "renew", "release", "list"];
-export const MANAGE_ACTIONS = ["new", "fork", "rm", "start", "stop", "auto-delete", "resize", "snap", "snap-rm", "revert", "use", "none", "build-base", "host", "host_add", "host_rm"];
+export const MANAGE_ACTIONS = ["new", "fork", "rm", "start", "stop", "auto-delete", "set-agent", "resize", "snap", "snap-rm", "revert", "use", "none", "build-base", "host", "host_add", "host_rm"];
 const BACKENDS = Object.keys(BACKEND_DECLARATIONS).join(" | ");
 const SIZE = (/** @type {string} */ unit, /** @type {number} */ min) => ({ type: "integer", minimum: min, description: `for new/fork/resize: ${unit}; overrides the shape's value` });
 export const INFO_ACTIONS = ["list", "shapes", "grants", "snaps", "images", "version", "hosts", "capabilities", "host_stats"];
@@ -289,6 +289,7 @@ export const TOOLS = [
 			"`fork` copies VM `vm` (running or not, ~10 s) into new VMs `to` (name or list; default one generated name) on the same host; each copy has the disk (not running processes) and its own identity. " +
 			"`resize` changes an existing VM's cpus/mem/disk (disk only grows); a running VM restarts, so its processes and jobs end. `start`/`stop` power a VM on/off; disk state is kept. " +
 			"VMs are kept until someone removes them. For a throwaway VM, pass `autoDelete:true` to `new`: the host deletes it, disk included, once it has been stopped for 7 days, unpushed work included (using it starts the time over), so `stop` it when you're done (or `rm` it if nothing in it is needed). `auto-delete` sets that for an existing VM (`days`, default 7; 0 keeps it): only for VMs you created, or when the user asks you to auto-delete that VM. " +
+			"Who made a VM is recorded by itself. `set-agent` says it for a VM without it (`agent`, `session`) or changes its `label`: only for VMs you made, or when the user asks. " +
 			"`snap` snapshots VM `vm` (as `snapshot`, optional); `revert` restores snapshot `snapshot` and `snap-rm` deletes it (see vm_info snaps). " +
 			"`use` makes `vm` the current VM (default for all vm_* tools; created if missing); `none` clears it. " +
 			"`build-base` builds the host's desktop base image (~3 min), which desktop VMs are created from; a new host needs it once (headless VMs don't). The host refuses while VMs depend on the current base. " +
@@ -308,6 +309,10 @@ export const TOOLS = [
 				headless: { type: "boolean", description: "for new: no desktop (default false: XFCE desktop, Chrome, computer use)" },
 				autoDelete: { type: "boolean", description: "for new: delete the VM once it has been stopped for 7 days (default false: keep it)" },
 				days: { type: "integer", minimum: 0, maximum: 365, description: "for auto-delete: days stopped before the VM is deleted (default 7; 0 = never)" },
+				agent: { type: "string", description: "for new/fork/set-agent: the agent making the VM (default: this client)" },
+				session: { type: "string", description: "for new/fork/set-agent: that agent's session id, if you know it for certain" },
+				label: { type: "string", description: "for new/fork/set-agent: a few words on what the VM is for; everyone who can list the host's VMs sees them" },
+				replace: { type: "boolean", description: "for set-agent: change an agent or session that is recorded already" },
 				to: { anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }], description: "for fork: new VM name(s)" },
 				use: { type: "boolean", description: "for new: also make it the current VM" },
 				shape: { type: "string", description: "for new/fork: VM size by name (see vm_info shapes); default: the host's default shape (fork: the source's size)" },

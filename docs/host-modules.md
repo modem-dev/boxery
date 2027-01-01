@@ -15,6 +15,7 @@ The host runs in Node. Bash remains where it fits: the entry point (`host/boxery
 | `host/setup.mjs` | `init` (state directory, `host.env`, proxy/reaper/runner-manager services), `build-base`, `add-key` | VM lifecycle |
 | `host/runners.mjs` | `runners`: GitHub Actions runner configuration, the GitHub token file, the REST client (JIT configs, registrations), the runner manager (host runners): one lease per runner, through `boxery-host acquire/renew/release`, and `runners __once` (local runners: the same slot served once, with the JIT config from the controller on stdin) ([GitHub runners](github-runners.md)) | Lease transitions, locks or resets (it is an ordinary lease holder) |
 | `host/stats.mjs` | `stats`: how busy this machine is now (CPU, memory, VM disk space), read from the kernel when asked | VM inventory, history, refusing work |
+| `host/vm-agent.mjs` | Which agent and session made a VM: what is accepted, and the `set-agent` command | Finding it out (`core/profile.mjs`), the row (`vm-records.mjs`) |
 | `host/auto-delete.mjs` | Which stopped VMs the reaper deletes, and the `auto-delete` command | Removal itself (`vms.mjs`), locking |
 | `host/vms.mjs`, `host/images.mjs`, `host/pool.mjs` | VM, image and pool-membership commands; edge routes | Locking (the supervisor holds locks around them) |
 | `host/seed.mjs` | Per-VM cloud-config: keys, proxy token, agent configs | Delivering it to the guest (backends) |
@@ -26,7 +27,7 @@ The host runs in Node. Bash remains where it fits: the entry point (`host/boxery
 | `host/backend.sh` + `host/backend.mjs` | Running one allowlisted backend function per process (argv only), parsing its metadata | Any decision about what to run |
 | `host/guest.mjs` | ssh into a VM with the host's management key: commands, readiness, `authorized_keys` | Which keys a VM should accept |
 | `host/hostkeys.mjs` | Each VM's pinned ssh host key: generation for the seed, the `host-keys/NAME` record, `known-hosts`/`pin`, pinning through trusted channels | Delivering the key to the guest (seed, backends) |
-| `host/vm-records.mjs` | Each VM's record, one `vm_records` row in the store: kind, guest OS, size, and when and by whom it was made (`BOXERY_BY`). Written by `new`/`fork`, `resize` and `ls` (a size it reads from the backend), deleted by `rm` and recovery; kind and OS inherited from an image's source VM. Also reads when a VM was last connected to (`last-connected/NAME`, which `connect` writes) | What a guest OS contains (`guests/`), the store's schema (`boxery-leases.mjs`) |
+| `host/vm-records.mjs` | Each VM's record, one `vm_records` row in the store: kind, guest OS, size, and when and by whom it was made (`BOXERY_BY`, `vm-agent.mjs`). Written by `new`/`fork`, `resize` and `ls` (a size it reads from the backend), deleted by `rm` and recovery; kind and OS inherited from an image's source VM. Also reads when a VM was last connected to (`last-connected/NAME`, which `connect` writes) | What a guest OS contains (`guests/`), the store's schema (`boxery-leases.mjs`) |
 | `host/runtime.mjs`, `host/config.mjs`, `host/shapes.mjs`, `host/util.mjs` | Per-command context (store, backend, journal, held locks), configuration, shapes, shared helpers | Side effects of their own |
 | `host/backends/*.sh` | Hypervisor-specific effects and idempotent recovery hooks | Pool ownership or lease transitions |
 

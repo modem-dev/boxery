@@ -45,7 +45,7 @@ export function resources(command, args) {
 		if (["add", "rm"].includes(args[0])) names = [assertName(args[1])];
 	} else if (command === "pin") names = [assertName(args.find((a) => !a.startsWith("-")) ?? "")];
 	else if (command === "patch") names = [assertName(args.find((a, i) => !a.startsWith("-") && args[i - 1] !== "--wait") ?? "")];
-	else if (["start", "stop", "resize", "rm", "delete", "snap", "snap-rm", "revert", "edge-set", "auto-delete"].includes(command)) names = [assertName(args[0])];
+	else if (["start", "stop", "resize", "rm", "delete", "snap", "snap-rm", "revert", "edge-set", "auto-delete", "set-agent"].includes(command)) names = [assertName(args[0])];
 	return [...new Set(names)].sort();
 }
 

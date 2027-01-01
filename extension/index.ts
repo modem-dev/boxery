@@ -8,7 +8,7 @@
  *   vm_jobs                                                 background command jobs (start / list / logs / wait / kill)
  *   vm_screenshot  vm_click  vm_type  vm_key  vm_scroll    computer use on the VM desktop
  *   vm_browser                                              Playwright → Chrome on the VM desktop
- *   vm_manage                                               new / fork / rm / start / stop / auto-delete / resize / snap / snap-rm / revert / use / none / build-base
+ *   vm_manage                                               new / fork / rm / start / stop / auto-delete / set-agent / resize / snap / snap-rm / revert / use / none / build-base
  *                                                           host / host_add / host_rm
  *   vm_info                                                 read-only list / shapes / grants / snaps / images / version / hosts
  *   vm_lease                                                acquire / renew / release / list pool leases
@@ -82,7 +82,7 @@ function toPi(r: { text?: string; image?: { data: string; mimeType: string }; is
 // ---------------------------------------------------------------- extension
 
 export default function (pi: ExtensionAPI) {
-	setClient("pi"); // VMs made here are recorded as made "via pi" (ls: created_by)
+	setClient("pi"); // VMs made here are recorded as made by pi, and from session_start on in which session (ls: created_by, agent)
 	pi.registerFlag("vm", {
 		description: 'boxery: current VM NAME (created if missing), "new" for a throwaway VM, or "pool" to lease one from the shared pool',
 		type: "string",
@@ -310,6 +310,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (event, ctx) => {
 		uiCtx = ctx;
+		setClient("pi", ctx.sessionManager?.getSessionId?.());
 		const flag = pi.getFlag("vm") as string | undefined;
 		try {
 			// --vm is a process-level choice: apply it at startup only. /new, /resume, reload and fork get a

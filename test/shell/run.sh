@@ -12,6 +12,8 @@
 # This script itself runs under bash 3.2 on macOS, so no wait -n: it polls for finished tests.
 set -euo pipefail
 cd "$(dirname "$0")"
+# An agent running these tests sets its own: the VMs they make are recorded as made by it (docs/cli.md#who-made-a-vm).
+unset PI_SESSION_ID PI_CODING_AGENT CLAUDE_CODE_SESSION_ID CLAUDECODE CODEX_THREAD_ID CODEX_CI BOXERY_AGENT BOXERY_SESSION BOXERY_LABEL
 B=${BASH_UNDER_TEST:-bash}
 JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}
 [ "$JOBS" -ge 1 ] || JOBS=1

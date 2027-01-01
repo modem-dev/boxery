@@ -9,6 +9,7 @@ import { deleteHostKey } from "./hostkeys.mjs";
 import { issueToken, writeSeed } from "./seed.mjs";
 import { shapeSize } from "./shapes.mjs";
 import { fail, hint, log, print, sleep, stamp, validImage, validName, validNum } from "./util.mjs";
+import { makerFromEnv } from "./vm-agent.mjs";
 import { createVmRecord, creator, deleteLastConnected, deleteVmRecord, inheritedType, setVmSize, vmRecord } from "./vm-records.mjs";
 import { hostUsage } from "./help.mjs";
 /** @import { BuildRecord } from "./build-info.mjs" */
@@ -154,7 +155,7 @@ export async function createVm(rt, { name, shape, cpus, mem, disk, from, headles
 	const userdata = rt.backend === "openshell" ? "" : await step("seed", () => writeSeed(rt, name, provision));
 	await step("backend-new", () => rt.vms.call("backend_new", [name, cpus, mem, disk, userdata, src]));
 	createVmRecord(rt.db(), name, { kind, os, size: rt.backend === "openshell" ? null : await step("size", () => sizeGot(rt, name, { shape: label, cpus, mem, disk })),
-		created_by: creator(rt.env?.BOXERY_BY), auto_delete_days: autoDelete ? AUTO_DELETE_DAYS : null });
+		created_by: creator(rt.env?.BOXERY_BY), agent: makerFromEnv(rt.env), auto_delete_days: autoDelete ? AUTO_DELETE_DAYS : null });
 	let ep = await step("endpoint", () => rt.vms.waitEndpoint(name));
 	log(rt.backend === "openshell" ? `${name}: waiting for restricted gateway SSH` : `${name} reachable at ${ep.host}:${ep.port}; waiting for ssh + cloud-init${provision ? ` (installing ${provision})` : ""}`);
 	await step("ssh", () => rt.waitSsh(name, ep));

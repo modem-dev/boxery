@@ -215,7 +215,7 @@ async function oldStore(v, files) {
 }
 const rows = () => db.prepare("SELECT * FROM vm_records ORDER BY name").all().map((r) => ({ ...r }));
 /** @param {string} name @param {string} kind @param {string} os @param {string | null} [shape] @param {number | null} [cpus] @param {number | null} [mem] @param {number | null} [disk] */
-const rec = (name, kind, os, shape = null, cpus = null, mem = null, disk = null) => ({ name, kind, os, shape, cpus, mem, disk, created_at: null, created_by: null, auto_delete_days: null, stopped_since: null, stopped_seen: null });
+const rec = (name, kind, os, shape = null, cpus = null, mem = null, disk = null) => ({ name, kind, os, shape, cpus, mem, disk, created_at: null, created_by: null, agent: null, auto_delete_days: null, stopped_since: null, stopped_seen: null });
 
 it("v1 → v2 imports the record files, with defaults for the records a VM lacks, and retires them", async () => {
 	const c = L.claim(db, "h", 600, KEY);
@@ -303,6 +303,16 @@ it("v3 → v4 adds auto-delete, off for the VMs it has", async () => {
 	db = L.open(file);
 	assert.equal(L.schemaVersion(db), L.SCHEMA_VERSION);
 	assert.deepEqual(rows(), [rec("a", "headless", "linux")]);
+});
+
+it("v4 → v5 adds the agent that made a VM, none for the VMs it has", async () => {
+	db.close();
+	const d = await raw(file);
+	d.exec("ALTER TABLE vm_records DROP COLUMN agent; INSERT INTO vm_records (name, kind, os, created_at, created_by) VALUES ('a', 'headless', 'linux', 5, 'ben@mac'); PRAGMA user_version = 4");
+	d.close();
+	db = L.open(file);
+	assert.equal(L.schemaVersion(db), L.SCHEMA_VERSION);
+	assert.deepEqual(rows(), [{ ...rec("a", "headless", "linux"), created_at: 5, created_by: "ben@mac" }]);
 });
 
 it("a store newer than the code is refused with a clear error and left as it is", async () => {

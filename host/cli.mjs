@@ -25,6 +25,7 @@ import { stats } from "./stats.mjs";
 import { addKey, buildBase, init, profiles } from "./setup.mjs";
 import { fail, hint, jsonArray, log, print, readFd, table, validName } from "./util.mjs";
 import { HOST_COMMANDS, hostCommandHelp, hostHelp, hostResolve, hostUnknown, hostUsage } from "./help.mjs";
+import { setAgent } from "./vm-agent.mjs";
 import { addVmSize, autoDeleteAt, clearStopped, lastConnected, vmRecords } from "./vm-records.mjs";
 import { fork, newVm, resize, rm, start, stop } from "./vms.mjs";
 /** @import { LeaseListEntry } from "./boxery-leases.mjs" */
@@ -82,7 +83,7 @@ async function lsJson(rt, refresh = false) {
 		return { name: vm.name, state: nz(vm.state), ssh_addr: nz(vm.ssh), disk_size: gib(vm.diskBytes) ?? sz?.disk ?? null, disk_used: gib(vm.diskUsedBytes),
 			tunnel: nz(vm.tunnel), lease: lease[vm.name] ?? null, shape: sz ? (sz.shape ?? "custom") : null, cpus: sz?.cpus ?? null, mem: sz?.mem ?? null,
 			desktop: records[vm.name]?.kind !== "headless", os: records[vm.name]?.os ?? DEFAULT_OS, guest: guest(buildRecord(rt.conf, vm.name)),
-			created_at: records[vm.name]?.created_at ?? null, created_by: records[vm.name]?.created_by ?? null,
+			created_at: records[vm.name]?.created_at ?? null, created_by: records[vm.name]?.created_by ?? null, agent: records[vm.name]?.agent ?? null,
 			last_connected_at: lastConnected(rt.conf, vm.name, records[vm.name]?.created_at), auto_delete: autoDeleteInfo(records[vm.name]) };
 	});
 }
@@ -179,7 +180,7 @@ const COMMANDS = {
 // Run in a supervised worker holding the VMs named by boxery-operations.mjs resources().
 /** @type {Record<string, Command>} */
 const MUTATING = {
-	new: newVm, fork, "auto-delete": autoDelete, start, stop, resize, rm, delete: rm, snap, "snap-rm": snapRm, revert, "edge-set": edgeSet, pin, patch: patchVm,
+	new: newVm, fork, "auto-delete": autoDelete, "set-agent": setAgent, start, stop, resize, rm, delete: rm, snap, "snap-rm": snapRm, revert, "edge-set": edgeSet, pin, patch: patchVm,
 	pool: (rt, [sub, ...args]) => (sub === "add" ? poolAdd(rt, args) : sub === "rm" ? poolRm(rt, args) : fail(POOL_USAGE())),
 };
 // Held-lock callbacks: the lease runtime and drift repair run these under a VM's lock (`__call`).

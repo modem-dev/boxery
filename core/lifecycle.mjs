@@ -8,9 +8,9 @@ import { existsSync, rmSync } from "node:fs";
 import path from "node:path";
 import { VALID_NAME, assertImage, assertName, assertSnap, currentHost } from "./boxery-core.mjs";
 import { addGrants, listGrants, reapplyPushed } from "./grant-operations.mjs";
-import { closeMaster, hostRun, profileConfig, writeSshConfig } from "./profile.mjs";
+import { checkMaker, closeMaster, hostRun, profileConfig, withMaker, writeSshConfig } from "./profile.mjs";
 /** @import { GrantSpec } from "./boxery-core.mjs" */
-/** @import { HostRunOpts } from "./profile.mjs" */
+/** @import { HostRunOpts, MakerSpec } from "./profile.mjs" */
 
 /** What the CLI and the tools pass down. log: diagnostics for a person (warnings, the boxery: lines of a
  *  grant re-apply). say: results beside the host's (what granting or re-applying grants did; default: log).
@@ -84,16 +84,16 @@ async function forgetStaleGrants(names, opts) {
 }
 
 /**
- * Create VM NAME. grants: approved specs, saved and applied once it exists.
+ * Create VM NAME. grants: approved specs, saved and applied once it exists. maker: the agent making it, where the caller was told.
  * @param {string} name @param {{ shape?: string | null, cpus?: number | string | null, mem?: number | string | null, disk?: number | string | null,
- *   from?: string | null, headless?: boolean, layers?: string | null, autoDelete?: boolean, grants?: GrantSpec[] }} [spec] @param {LifecycleOpts} [opts]
+ *   from?: string | null, headless?: boolean, layers?: string | null, autoDelete?: boolean, maker?: MakerSpec, grants?: GrantSpec[] }} [spec] @param {LifecycleOpts} [opts]
  */
-export async function newVm(name, { from, headless, layers, autoDelete, grants = [], ...size } = {}, opts = {}) {
+export async function newVm(name, { from, headless, layers, autoDelete, maker = {}, grants = [], ...size } = {}, opts = {}) {
 	assertName(name);
 	if (from != null) assertImage(from);
 	if (layers != null && !/^[a-z0-9,-]+$/.test(layers)) throw new Error(`invalid layer list: ${layers}`);
 	await forgetStaleGrants([name], opts);
-	const out = await host(["new", name, ...(headless ? ["--headless"] : []), ...(layers != null ? ["--layers", layers] : []), ...sizeArgs(size), ...(from ? ["--from", from] : []), ...(autoDelete ? ["--auto-delete"] : [])], opts);
+	const out = await withMaker(maker, () => host(["new", name, ...(headless ? ["--headless"] : []), ...(layers != null ? ["--layers", layers] : []), ...sizeArgs(size), ...(from ? ["--from", from] : []), ...(autoDelete ? ["--auto-delete"] : [])], opts));
 	if (grants.length) sayer(opts)?.(await addGrants(name, grants, { interactiveCommands: opts.stdin === "inherit" }));
 	return out;
 }
@@ -102,16 +102,16 @@ export async function newVm(name, { from, headless, layers, autoDelete, grants =
  * Copy SRC into new VMs DSTS. grants: approved specs (SRC's, for --grants) given to each fork.
  * The forks that were made keep them even if another fork failed; then this throws the host's error.
  * @param {string} src @param {string[]} dsts @param {{ shape?: string | null, cpus?: number | string | null, mem?: number | string | null, disk?: number | string | null,
- *   grants?: GrantSpec[] }} [spec] @param {LifecycleOpts} [opts]
+ *   maker?: MakerSpec, grants?: GrantSpec[] }} [spec] @param {LifecycleOpts} [opts]
  */
-export async function forkVm(src, dsts, { grants = [], ...size } = {}, opts = {}) {
+export async function forkVm(src, dsts, { maker = {}, grants = [], ...size } = {}, opts = {}) {
 	assertName(src);
 	if (!dsts.length) throw new Error("fork needs at least one destination");
 	dsts.forEach(assertName);
 	await forgetStaleGrants(dsts, opts);
 	/** @type {unknown} */
 	let failure, out = "";
-	try { out = await host(["fork", src, ...dsts, ...sizeArgs(size)], opts); } catch (e) { failure = e; }
+	try { out = await withMaker(maker, () => host(["fork", src, ...dsts, ...sizeArgs(size)], opts)); } catch (e) { failure = e; }
 	if (grants.length) for (const d of dsts) {
 		try { sayer(opts)?.(await addGrants(d, grants, { interactiveCommands: opts.stdin === "inherit" })); }
 		catch { opts.log?.(`boxery: could not apply grants to ${d}`); }
@@ -143,6 +143,14 @@ export const stopVm = (name, opts = {}) => around(assertName(name), ["stop", nam
 /** Delete NAME once it has been stopped for DAYS (default: the host's, 7); 0 turns that off.
  *  @param {string} name @param {number | null} [days] @param {LifecycleOpts} [opts] */
 export const autoDeleteVm = (name, days, opts = {}) => host(["auto-delete", assertName(name), ...(days == null ? [] : [days === 0 ? "off" : String(days)])], opts);
+
+/** Say which agent and session made NAME, or label it; one recorded already changes only with replace.
+ *  @param {string} name @param {MakerSpec & { replace?: boolean }} maker @param {LifecycleOpts} [opts] */
+export async function setAgent(name, { agent, session, label, replace }, opts = {}) {
+	assertName(name);
+	checkMaker({ agent, session, label });
+	return host(["set-agent", name, ...(agent != null ? ["--agent", agent] : []), ...(session != null ? ["--session", session] : []), ...(label != null ? ["--label", label] : []), ...(replace ? ["--replace"] : [])], opts);
+}
 
 /** Change a VM's size (it restarts if running; disk only grows).
  *  @param {string} name @param {{ cpus?: number | string | null, mem?: number | string | null, disk?: number | string | null }} size @param {LifecycleOpts} [opts] */

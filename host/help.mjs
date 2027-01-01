@@ -14,6 +14,7 @@ const JSON_FLAG = /** @type {[string, string]} */ (["--json", "Print JSON (field
 // Captures differ by backend (#219; backends/index.mjs, diskSnapshots).
 const CAPTURE_NOTE = "Most backends capture a running VM live (libvirt and cloud-hypervisor in about a second, exe.dev in about 12 s); Lima stops it and starts it again (about 10 s on vz), so its processes, tmux sessions and jobs end.";
 const SIZE_FLAGS = /** @type {[string, string][]} */ ([["--shape S", "A size from shapes"], ["--cpus N", "CPUs"], ["--mem MiB", "Memory, in MiB"], ["--disk GiB", "Disk, in GiB"]]);
+const AGENT_FLAGS = /** @type {[string, string][]} */ ([["--agent NAME", "The agent, such as pi, claude-code or codex"], ["--session ID", "Its session's id"], ["--label TEXT", "A few words for people (up to 80 characters)"], ["--replace", "Change an agent or session that is recorded already"]]);
 
 /** @type {Record<string, Entry>} */
 export const HOST_COMMANDS = {
@@ -74,6 +75,12 @@ export const HOST_COMMANDS = {
 		help: {
 			group: "vms", summary: "delete a VM once it has been stopped for DAYS (default 7); off keeps it", usage: ["auto-delete NAME [DAYS|off]"],
 			details: ["Using the VM starts the time over. A VM with snapshots is kept."], docs: "cli.md#auto-delete",
+		},
+	},
+	"set-agent": {
+		help: {
+			group: "vms", summary: "say which agent and session made a VM, or label it", usage: ["set-agent NAME [--agent NAME] [--session ID] [--label TEXT] [--replace]"],
+			flags: AGENT_FLAGS, docs: "cli.md#who-made-a-vm",
 		},
 	},
 	resize: {

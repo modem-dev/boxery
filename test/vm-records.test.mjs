@@ -4,10 +4,11 @@ import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { beforeEach, test } from "node:test";
-let L, R;
+let L, R, A;
 try {
 	L = await import("../host/boxery-leases.mjs");
 	R = await import("../host/vm-records.mjs");
+	A = await import("../host/vm-agent.mjs");
 } catch (e) {
 	if (!String(e?.message).includes("sqlite")) throw e;
 }
@@ -19,7 +20,7 @@ beforeEach(() => {
 });
 const NONE = { kind: "desktop", os: "linux", size: null };
 // A record without when and by whom it was made (most cases here are about kind, OS and size).
-const plain = ({ created_at: _a, created_by: _b, auto_delete_days: _c, stopped_since: _d, ...r }) => r;
+const plain = ({ created_at: _a, created_by: _b, agent: _e, auto_delete_days: _c, stopped_since: _d, ...r }) => r;
 const plainAll = (records) => Object.fromEntries(Object.entries(records).map(([n, r]) => [n, plain(r)]));
 
 it("round trip: a new VM's record reads back with numbers; no row reads as desktop, linux, no size", () => {
@@ -89,8 +90,42 @@ it("a new VM's record says when and by whom it was made; a row from before that 
 	R.createVmRecord(db, "b", { kind: "headless", os: "linux", size: null, created_at: 1000 });
 	assert.deepEqual([R.vmRecord(db, "b").created_at, R.vmRecord(db, "b").created_by], [1000, null]);
 	db.prepare("INSERT INTO vm_records (name, kind, os) VALUES ('old', 'desktop', 'linux')").run(); // made before v3
-	assert.deepEqual(R.vmRecord(db, "old"), { ...NONE, created_at: null, created_by: null, auto_delete_days: null, stopped_since: null });
-	assert.deepEqual(R.vmRecord(db, "never"), { ...NONE, created_at: null, created_by: null, auto_delete_days: null, stopped_since: null });
+	assert.deepEqual(R.vmRecord(db, "old"), { ...NONE, created_at: null, created_by: null, agent: null, auto_delete_days: null, stopped_since: null });
+	assert.deepEqual(R.vmRecord(db, "never"), { ...NONE, created_at: null, created_by: null, agent: null, auto_delete_days: null, stopped_since: null });
+});
+
+it("the agent that made a VM: cleaned and bounded on the way in and out, null without one", () => {
+	const agent = A.makerFromEnv({ BOXERY_AGENT: " pi\u001b[1m ", BOXERY_SESSION: "01a2-b3", BOXERY_LABEL: `login\u202e bug ${"x".repeat(100)}` });
+	assert.deepEqual([agent.name, agent.session, agent.label.length, agent.later], ["pi[1m", "01a2-b3", 80, false]);
+	R.createVmRecord(db, "a", { kind: "headless", os: "linux", size: null, agent });
+	assert.deepEqual(R.vmRecord(db, "a").agent, agent);
+	for (const env of [undefined, {}, { BOXERY_AGENT: "", BOXERY_SESSION: "a b; rm", BOXERY_LABEL: " " }]) assert.equal(A.makerFromEnv(env), null);
+	for (const bad of ["{", "7", "[]", '{"name":7,"session":"../x y"}']) {
+		db.prepare("UPDATE vm_records SET agent = ? WHERE name = 'a'").run(bad);
+		assert.equal(R.vmRecord(db, "a").agent, null, bad);
+	}
+});
+
+it("set-agent: labels any time, names who made a VM once, and changes that only with --replace", async () => {
+	const rt = /** @type {any} */ ({ db: () => db, vms: { exists: async (n) => n !== "gone" } });
+	const set = (...args) => A.setAgent(rt, args);
+	R.createVmRecord(db, "a", { kind: "headless", os: "linux", size: null, created_at: 5, created_by: "ben@mac via pi", agent: A.vmAgent({ name: "pi", session: "s1" }) });
+	await set("a", "--label", "login bug");
+	assert.deepEqual(R.vmRecord(db, "a").agent, { name: "pi", session: "s1", label: "login bug", later: false }, "a label doesn't touch who made it");
+	await assert.rejects(set("a", "--agent", "codex", "--session", "s2"), /recorded as made by pi, session s1.*--replace/);
+	await set("a", "--agent", "pi", "--session", "s1");
+	assert.equal(R.vmRecord(db, "a").agent.later, false, "saying the same again changes nothing");
+	await set("a", "--agent", "codex", "--replace");
+	const a = R.vmRecord(db, "a");
+	assert.deepEqual(a.agent, { name: "codex", session: null, label: "login bug", later: true }, "never half of the old agent");
+	assert.deepEqual([a.created_at, a.created_by], [5, "ben@mac via pi"]);
+	await set("old", "--session", "s3"); // a VM without a record
+	assert.deepEqual(R.vmRecord(db, "old").agent, { name: null, session: "s3", label: null, later: true });
+	await set("a", "--label", "");
+	assert.equal(R.vmRecord(db, "a").agent.label, null);
+	await assert.rejects(set("a", "--session", "x y"), /invalid session id/);
+	await assert.rejects(set("gone", "--label", "x"), /no such vm/);
+	for (const bad of [[], ["a"], ["a", "--replace"], ["a", "--label"], ["a", "--x", "y"]]) await assert.rejects(set(...bad), /usage/i);
 });
 
 it("creator: BOXERY_BY without control characters, at most 100 characters; empty or unset is null", () => {

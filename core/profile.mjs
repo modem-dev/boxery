@@ -78,33 +78,68 @@ export async function stopHostCommands(sig) {
 	await Promise.race([Promise.all(all.map((c) => new Promise((r) => (c.exitCode !== null || c.signalCode !== null ? r(undefined) : c.once("close", r))))), new Promise((r) => setTimeout(r, 5000).unref())]);
 }
 
-// Who makes a VM, as the host records it (created_by in ls): user@machine, and "via CLIENT" when an agent
-// client did (the MCP client's name, or pi). A front-end serving one client says so with setClient; the
-// MCP server, which may serve several sessions, runs each call withClient.
-const clientContext = /** @type {AsyncLocalStorage<string>} */ (new AsyncLocalStorage());
-let processClient = "";
-const cleanClient = (/** @type {unknown} */ name) => (typeof name === "string" ? name.replace(/[\p{Cc}\p{Cf}]/gu, "").trim().slice(0, 40) : "");
-/** The agent client this process serves. @param {unknown} name */
-export function setClient(name) { processClient = cleanClient(name); }
+// Who makes a VM, as the host records it: created_by in ls ("user@machine", and "via NAME" for an agent) and
+// agent ({name, session, label}). The agent and its session come, as one, from the first of: what the caller
+// was told (withMaker: a flag or tool argument), BOXERY_AGENT and BOXERY_SESSION, the front-end's client
+// (setClient for one serving one client; the MCP server, which may serve several, runs each call
+// withClient), and what an agent's shell sets. A label is only ever given: --label, or BOXERY_LABEL.
+/** What a caller was told about who makes a VM. @typedef {{ agent?: string | null, session?: string | null, label?: string | null }} MakerSpec */
+/** @typedef {{ name: string, session: string }} Client */
+const makers = /** @type {AsyncLocalStorage<{ client?: Client, spec?: MakerSpec }>} */ (new AsyncLocalStorage());
+/** @type {Client} */
+let processClient = { name: "", session: "" };
+const cleanText = (/** @type {unknown} */ s, max = 40) => (typeof s === "string" ? s.replace(/[\p{Cc}\p{Cf}]/gu, "").trim().slice(0, max) : "");
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
+const cleanSession = (/** @type {unknown} */ s) => (typeof s === "string" && SESSION_ID.test(s) ? s : "");
+/** The agent client this process serves, and its session where it is known. @param {unknown} name @param {unknown} [session] */
+export function setClient(name, session) { processClient = { name: cleanText(name), session: cleanSession(session) }; }
 /** Run FN with CLIENT as the agent client. @template T @param {unknown} client @param {() => T} fn @returns {T} */
-export const withClient = (client, fn) => clientContext.run(cleanClient(client), fn);
-/** "user@machine", or "user@machine via CLIENT" for an agent client. */
-export function creatorLabel() {
-	const client = clientContext.getStore() || processClient;
-	return `${os.userInfo().username || process.env.USER || "user"}@${os.hostname().split(".")[0]}${client ? ` via ${client}` : ""}`;
+export const withClient = (client, fn) => makers.run({ ...makers.getStore(), client: { name: cleanText(client), session: "" } }, fn);
+/** Throws for a session that isn't an id: told wrong, it is an error, not a guess to drop. @param {MakerSpec} spec */
+export function checkMaker({ session }) {
+	if (session && !cleanSession(session)) throw new Error("invalid session id (letters, digits, and . _ : -, at most 100)");
 }
-// Only commands that make VMs carry the label.
+/** Run FN with SPEC as who makes a VM. @template T @param {MakerSpec} spec @param {() => T} fn @returns {T} */
+export function withMaker(spec, fn) {
+	checkMaker(spec);
+	return makers.run({ ...makers.getStore(), spec }, fn);
+}
+// What agents set for the commands they run: the session's id, or a mark alone. An agent started by another
+// inherits its marks, and nothing says which is the inner one: then neither is recorded.
+const AGENT_ENV = [["pi", "PI_SESSION_ID", "PI_CODING_AGENT"], ["claude-code", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE"], ["codex", "CODEX_THREAD_ID", "CODEX_CI"]];
+/** @param {NodeJS.ProcessEnv} env @returns {Client} */
+function clientFromEnv(env) {
+	const found = AGENT_ENV.filter(([, session, mark]) => env[session] || env[mark]);
+	return found.length === 1 ? { name: found[0][0], session: cleanSession(env[found[0][1]]) } : { name: "", session: "" };
+}
+/** The agent making a VM now, "" for what isn't known. @param {NodeJS.ProcessEnv} [env] */
+export function makerAgent(env = process.env) {
+	const { client = processClient, spec = {} } = makers.getStore() ?? {};
+	const told = [{ name: cleanText(spec.agent), session: cleanSession(spec.session) }, { name: cleanText(env.BOXERY_AGENT), session: cleanSession(env.BOXERY_SESSION) }, client];
+	return { ...(told.find((c) => c.name || c.session) ?? clientFromEnv(env)), label: cleanText(spec.label ?? env.BOXERY_LABEL, 80) };
+}
+/** "user@machine", or "user@machine via NAME" for an agent. */
+export function creatorLabel() {
+	const { name } = makerAgent();
+	return `${os.userInfo().username || process.env.USER || "user"}@${os.hostname().split(".")[0]}${name ? ` via ${name}` : ""}`;
+}
+// Only commands that make VMs carry it.
 const CREATES = ["new", "fork"];
+/** As the host reads it (host/vm-agent.mjs); an older host ignores what it doesn't know. @returns {Record<string, string>} */
+function makerEnv() {
+	const { name, session, label } = makerAgent();
+	return { BOXERY_BY: creatorLabel(), BOXERY_AGENT: name, BOXERY_SESSION: session, BOXERY_LABEL: label };
+}
 
 /** The process that runs boxery-host ARGS on the profile's host: [command, argv, env] (spawn it with env).
  *  Checks the target first. @param {HostProfile} host @param {ProfileConfig} c @param {string[]} args
  *  @returns {[string, string[], NodeJS.ProcessEnv]} */
 export function hostCommand(host, c, args) {
 	needHost(host, c);
-	const by = CREATES.includes(args[0]) ? creatorLabel() : "";
+	const maker = CREATES.includes(args[0]) ? makerEnv() : {};
 	return c.host === "local"
-		? [localHostBin(c.hostBin, c.env.HOME ?? homedir()), [...(c.hostProfile ? ["--profile", c.hostProfile] : []), ...args], by ? { ...c.env, BOXERY_BY: by } : c.env]
-		: ["ssh", ["-o", "LogLevel=ERROR", "--", c.host, remoteCommand(c, args, c.env.BOXERY_CLI, by)], c.env]; // (a local host inherits BOXERY_CLI)
+		? [localHostBin(c.hostBin, c.env.HOME ?? homedir()), [...(c.hostProfile ? ["--profile", c.hostProfile] : []), ...args], { ...c.env, ...maker }]
+		: ["ssh", ["-o", "LogLevel=ERROR", "--", c.host, remoteCommand(c, args, c.env.BOXERY_CLI, maker)], c.env]; // (a local host inherits BOXERY_CLI)
 }
 
 /** raw: stdout as is (default: trimmed). config: the profile's, already loaded. onData: every chunk of

@@ -44,7 +44,7 @@ boxery host rm hornet                       # forget it (VMs stay)
 
 Without `--host`, `ls` lists every host's VMs in sections, default first. An unreachable host shows an error, and the rest are still listed. Read-only commands work the same way (`lease ls`, `pool ls`, `version`, `shapes`, `host capabilities`, `host stats`, `runners status`). `--json` always means one host. See [named hosts](hosts.md).
 
-**Finding unused VMs:** `ls` shows when each VM was last connected to (`CONNECTED`) and who made it (`CREATED BY`, e.g. `ben@mac via claude-code`).
+**Finding unused VMs:** `ls` shows when each VM was last connected to (`CONNECTED`) and [who made it](#who-made-a-vm) (`CREATED BY`, e.g. `ben@mac via claude-code (login bug)`).
 
 ### Backend discovery
 
@@ -93,6 +93,28 @@ boxery pin demo [--from-guest]               # re-pin demo's ssh host key
 **After a host reboot,** libvirt starts the VMs that were on and leaves the ones you stopped off. On Lima and cloud-hypervisor, start them yourself.
 
 **Resize** takes `--cpus`, `--mem` (MiB) and `--disk` (GiB). A running VM restarts, which ends its tmux sessions. Disks only grow.
+
+### Who made a VM
+
+`boxery ls` shows who made each VM. When an agent did, it also names the agent and the session, so you can go back to it:
+
+| Made through | Recorded by itself |
+|---|---|
+| `boxery new` in the shell of pi, Claude Code or Codex | the agent and its session |
+| The [pi extension](pi-extension.md) | `pi` and its session |
+| The [MCP server](mcp.md) | the client's name |
+| Your own terminal | only `user@machine` |
+
+Say it yourself with `--agent`, `--session` and `--label` on `new` and `fork`, or in `BOXERY_AGENT`, `BOXERY_SESSION` and `BOXERY_LABEL`. For a VM that exists:
+
+```bash
+boxery set-agent demo --agent pi --session 0199c0de-1a2b-7c3d-8e4f-5a6b7c8d9ea0
+boxery set-agent demo --label "login bug"    # any time; "" removes it
+```
+
+An agent or session that is recorded already changes only with `--replace`. When the VM was made and by which `user@machine` never changes. Everyone who can list the host's VMs sees all of this, so boxery never sends a session's title.
+
+When one agent runs another, boxery can't tell which of them made the VM and records only `user@machine`. The same goes for `ssh HOST boxery new …`, where the agent's variables don't follow.
 
 ### Auto-delete
 
@@ -265,13 +287,14 @@ Generated from the help `boxery help --all` shows (`controller/cli.mjs`); edit i
 | Command | What it does |
 |---|---|
 | `boxery ls [--json] [--refresh] [--running]` | List VMs: every host's, a section each (--host NAME: one) (also: `list`) [→](#lifecycle) |
-| `boxery new NAME [--shape S] [--cpus N --mem MiB --disk GiB] [--headless [--layers L,...]] [--auto-delete] [--grant SPEC]... [--agent-forward]`<br>`boxery new NAME --from VM@SNAP` | Create a VM [→](#lifecycle) |
+| `boxery new NAME [--shape S] [--cpus N --mem MiB --disk GiB] [--headless [--layers L,...]] [--auto-delete] [--grant SPEC]... [--agent-forward] [--agent NAME] [--session ID] [--label TEXT]`<br>`boxery new NAME --from VM@SNAP` | Create a VM [→](#lifecycle) |
 | `boxery start NAME` | Start a stopped VM (pins its ssh host key where it can) |
 | `boxery stop NAME` | Stop a VM |
 | `boxery rm NAME` | Destroy a VM and its snapshots (revokes its LLM token) |
 | `boxery auto-delete NAME [DAYS\|off]` | Delete a VM once it has been stopped for DAYS (default 7) [→](#auto-delete) |
+| `boxery set-agent NAME [--agent NAME] [--session ID] [--label TEXT] [--replace]` | Say which agent and session made a VM, or label it [→](#who-made-a-vm) |
 | `boxery resize NAME [--cpus N] [--mem MiB] [--disk GiB]` | Change a VM's size (restarts it if running; disk only grows) [→](#lifecycle) |
-| `boxery fork SRC DST... [--grants] [--shape S] [--cpus N --mem MiB --disk GiB]` | Copy a VM (running or not) into new VMs, ~10 s [→](#snapshots-and-forks) |
+| `boxery fork SRC DST... [--grants] [--shape S] [--cpus N --mem MiB --disk GiB] [--agent NAME] [--session ID] [--label TEXT]` | Copy a VM (running or not) into new VMs, ~10 s [→](#snapshots-and-forks) |
 | `boxery patch NAME\|--all [--wait S]` | Update a VM's guest software to the host's image layers [→](#lifecycle) |
 
 **Work in a VM**
@@ -439,6 +462,7 @@ Error messages from the host suggest commands as you'd type them on your laptop 
 | `boxery-host stop NAME` | Stop a VM |
 | `boxery-host rm NAME` | Destroy a VM, its snapshots and its proxy token (also: `delete`) |
 | `boxery-host auto-delete NAME [DAYS\|off]` | Delete a VM once it has been stopped for DAYS (default 7); off keeps it [→](#auto-delete) |
+| `boxery-host set-agent NAME [--agent NAME] [--session ID] [--label TEXT] [--replace]` | Say which agent and session made a VM, or label it [→](#who-made-a-vm) |
 | `boxery-host resize NAME [--cpus N] [--mem MiB] [--disk GiB]` | Change a VM's size; a running VM is restarted. Disk only grows [→](#lifecycle) |
 | `boxery-host patch NAME\|--all [--wait S]` | Update a VM's guest software to this host's image layers [→](#lifecycle) |
 | `boxery-host pin NAME [--from-guest]` | Re-pin running NAME's ssh host key; prints its fingerprint [→](security.md#vm-host-keys) |
@@ -521,6 +545,7 @@ VMs on one host (the default, or `--host NAME`), with this machine's grants for 
 | `os` | string | guest OS, currently always `linux` |
 | `created_at` | number \| null | when `new` or `fork` made it |
 | `created_by` | string \| null | `user@machine`, plus ` via CLIENT` when an agent made it. A label, not a verified identity |
+| `agent` | object \| null | [which agent made it](#who-made-a-vm): `{name, session, label, later}`, each `null` if unknown; `later` is true when `set-agent` said it afterwards |
 | `last_connected_at` | number \| null | last new ssh connection from a user or agent. Reused connections (up to 10 min idle) don't count again |
 | `auto_delete` | object \| null | [auto-delete](#auto-delete): `{days, stopped_since, deletes_at}`, the times `null` until it is seen stopped. `null` for a VM that is kept |
 | `guest` | object | [guest software](#lifecycle): `status` (`current`, `outdated`, `unknown`), `reasons`, `built_at`, `age_days`, `kernel`, `chrome`, `playwright_core`, `reboot_required`, `checked_at` |

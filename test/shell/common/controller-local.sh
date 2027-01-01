@@ -53,6 +53,16 @@ if "$A" new w4 --shape 'x;id' >/dev/null 2>&1; then bad "invalid --shape accepte
 "$A" ls | grep -q '^hc .* headless ' && ok "ls shows KIND" || bad "ls KIND: $("$A" ls)"
 "$A" ls --refresh --json | jq -e 'map(select(.name == "hc"))[0] | .guest.status == "unknown" and (.grants | type) == "array"' >/dev/null && ok "ls --refresh --json: guest status, with grants" || bad "ls --refresh: $("$A" ls --refresh --json 2>&1)"
 "$A" ls --refresh 2>/dev/null | grep -q '^hc .* headless  *-  *[^ ]*@[^ ]*  *-$' && ok "ls --refresh: CONNECTED (- before any connection), CREATED BY, STATUS last, - with nothing to say" || bad "ls --refresh: $("$A" ls --refresh 2>&1)"
+# who made a VM: detected from the agent's shell, told with flags, said later with set-agent
+agent() { "$A" ls --json | jq -r --arg n "$1" '.[] | select(.name == $n) | .agent | if . then "\(.name) \(.session) \(.label) \(.later)" else "none" end'; }
+[ "$(agent hc)" = none ] && ok "a VM made by a person has no agent" || bad "agent: $(agent hc)"
+PI_SESSION_ID=p-1 PI_CODING_AGENT=true "$A" new ag1 --headless >/dev/null 2>&1; [ "$(agent ag1)" = "pi p-1 null false" ] && ok "new in pi's shell records pi and its session" || bad "agent: $(agent ag1)"
+"$A" ls 2>/dev/null | grep -q '^ag1 .*@[^ ]* via pi (p-1) ' && ok "ls names the agent and session in CREATED BY" || bad "ls: $("$A" ls 2>&1)"
+PI_SESSION_ID=p-1 "$A" fork ag1 ag2 --agent codex --session t-1 --label "it's a \$(x)" >/dev/null 2>&1; [ "$(agent ag2)" = "codex t-1 it's a \$(x) false" ] && ok "flags win over what is detected, whole" || bad "agent: $(agent ag2)"
+"$A" set-agent hc --agent pi --session p-2 --label "login bug" >/dev/null 2>&1; [ "$(agent hc)" = "pi p-2 login bug true" ] && ok "set-agent names who made an older VM" || bad "agent: $(agent hc)"
+if "$A" set-agent hc --agent codex >/dev/null 2>&1; then bad "set-agent rewrote who made a VM"; else ok "set-agent needs --replace to change who made a VM"; fi
+"$A" set-agent hc --agent codex --replace >/dev/null 2>&1; [ "$(agent hc)" = "codex null login bug true" ] && ok "set-agent --replace" || bad "agent: $(agent hc)"
+if "$A" new ag3 --session 'x;id' >/dev/null 2>&1; then bad "an invalid --session was accepted"; else ok "an invalid --session is refused"; fi
 if "$A" ls --bogus >/dev/null 2>&1; then bad "ls --bogus accepted"; else ok "ls rejects unknown flags"; fi
 for a in "" "x;id" "--wait"; do
 	# shellcheck disable=SC2086

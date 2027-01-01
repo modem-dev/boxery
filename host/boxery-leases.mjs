@@ -102,7 +102,7 @@ function retryBusy(fn) {
 // The store's schema version (PRAGMA user_version; 0 = a store from before it was recorded). Every
 // schema change bumps it and adds a step to migrate(). Code refuses a store newer than it understands
 // instead of misreading it, e.g. after an upgrade that migrated it was rolled back without its copy.
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 const SCHEMA_V1 = `
 	CREATE TABLE IF NOT EXISTS vms (
 		name TEXT PRIMARY KEY,
@@ -138,6 +138,8 @@ const SCHEMA_V2 = `
 const V3_COLUMNS = [["created_at", "INTEGER"], ["created_by", "TEXT"]];
 // v4: auto-delete (auto-delete.mjs). NULL: keep the VM, as for every VM made before v4.
 const V4_COLUMNS = [["auto_delete_days", "INTEGER"], ["stopped_since", "INTEGER"], ["stopped_seen", "INTEGER"]];
+// v5: which agent made each VM (vm-agent.mjs). NULL for VMs made before v5.
+const V5_COLUMNS = [["agent", "TEXT"]];
 /** @param {DatabaseSync} db @param {string[][]} columns */
 function addColumns(db, columns) {
 	const have = /** @type {{ name: string }[]} */ (db.prepare("PRAGMA table_info(vm_records)").all()).map((c) => c.name);
@@ -200,6 +202,7 @@ function migrate(db, file) {
 	if (v < 2) { db.exec(SCHEMA_V2); importRecordFiles(db, path.dirname(file)); }
 	if (v < 3) addColumns(db, V3_COLUMNS);
 	if (v < 4) addColumns(db, V4_COLUMNS);
+	if (v < 5) addColumns(db, V5_COLUMNS);
 	if (v !== SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 	return v < 2;
 }

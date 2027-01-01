@@ -114,6 +114,15 @@ test("formatVms: CONNECTED and CREATED BY when the host reports them, so an agen
 	assert.match(lines[2], /^old +shut off .* - +- +-$/);
 });
 
+test("madeBy: the agent beside user@machine, with its label or its session's start; older hosts and VMs without one", () => {
+	const agent = (a) => ({ name: null, session: null, label: null, later: false, ...a });
+	assert.equal(core.madeBy({}), "-");
+	assert.equal(core.madeBy({ created_by: "ben@mac" }), "ben@mac");
+	assert.equal(core.madeBy({ created_by: "ben@mac via pi", agent: agent({ name: "pi", session: "0199c0de-1a2b" }) }), "ben@mac via pi (0199c0de)");
+	assert.equal(core.madeBy({ created_by: "ben@mac", agent: agent({ name: "pi", session: "s", label: "login bug", later: true }) }), "ben@mac via pi (login bug)");
+	assert.equal(core.madeBy({ created_by: null, agent: agent({ name: "codex" }) }), "via codex");
+});
+
 test("autoDeleteText: when a VM is due; nothing for one that is kept", () => {
 	const now = 1_000_000, at = (s) => core.autoDeleteText({ days: 7, stopped_since: 1, deletes_at: now + s }, now);
 	assert.equal(core.autoDeleteText(null), "");

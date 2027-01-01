@@ -310,6 +310,11 @@ describe("stdio", () => {
 		assert.match(await out({ action: "auto-delete", vm: "fakevm", days: 0 }), /stub host auto-delete fakevm off$/m);
 		await err({ action: "auto-delete", vm: "fakevm", days: -1 }, /days must be a whole number/);
 		await err({ action: "auto-delete" }, /needs `vm`/);
+		assert.match(await out({ action: "set-agent", vm: "fakevm", agent: "codex", session: "t1", label: "x", replace: true }), /stub host set-agent fakevm --agent codex --session t1 --label x --replace$/m);
+		assert.match(await out({ action: "set-agent", vm: "fakevm", agent: "", session: "", label: "x", replace: false }), /stub host set-agent fakevm --label x$/m, "a client that fills in every parameter");
+		assert.match(await out({ action: "set-agent", vm: "fakevm", agent: "pi", session: "", label: "" }), /stub host set-agent fakevm --agent pi$/m);
+		await err({ action: "set-agent", vm: "fakevm" }, /needs agent, session and\/or label/);
+		await err({ action: "new", vm: "tmp", session: "a b" }, /invalid session id/);
 		await err({ action: "auto-delete", vm: "fakevm", autoDelete: false }, /autoDelete is for new/);
 		await err({ action: "fork", vm: "fakevm", to: "f1", autoDelete: true }, /autoDelete is for new/);
 		await err({ action: "new", vm: "tmp", autoDelete: true, days: 0 }, /days is for action:'auto-delete'/);
