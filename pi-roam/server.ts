@@ -17,6 +17,7 @@ export default defineFacet((host, self) => {
 		await (await ctx.get(UsesStore, {})).forgetSession({ session }, ctx);
 	});
 	const memory: Memory = new Map();
+	const inTailnet = new Set<string>();
 	// Sign-ins waited for outlive the page, not the plugin.
 	contribute(host, boxeryPlugin.id("sign-ins"), (self) => {
 		self.open(async () => memory, forget);
@@ -37,7 +38,9 @@ export default defineFacet((host, self) => {
 							ssh,
 							(now) => status.set(now),
 							memory,
-							tailscale === undefined ? undefined : new Tailscale(runner(tailscale, TAILSCALE_ENV), ssh),
+							tailscale === undefined
+								? undefined
+								: new Tailscale(runner(tailscale, TAILSCALE_ENV), ssh, inTailnet),
 						);
 			self.open(
 				async () => watcher?.start(),

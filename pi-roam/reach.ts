@@ -105,13 +105,16 @@ export class Tailscale {
 	readonly #run: Run;
 	readonly #ssh: Run;
 	readonly #addresses: (name: string) => Promise<readonly string[]>;
-	/** Destinations once seen in the tailnet: signed out, Tailscale no longer lists them. */
-	readonly #seen = new Set<string>();
+	readonly #seen: Set<string>;
 	readonly #learned = new Set<string>();
 	#last: { readonly at: number; readonly answer: Promise<TailscaleStatus | undefined> } | undefined;
 
-	/** `ssh` only reads its configuration (`-G`): which machine a destination means. */
-	constructor(run: Run, ssh: Run, addresses = addressesOf) {
+	/**
+	 * `ssh` only reads its configuration (`-G`): which machine a destination means. `seen` keeps the destinations once
+	 * seen in the tailnet: signed out, Tailscale no longer lists them.
+	 */
+	constructor(run: Run, ssh: Run, seen: Set<string> = new Set(), addresses = addressesOf) {
+		this.#seen = seen;
 		this.#run = run;
 		this.#ssh = ssh;
 		this.#addresses = addresses;

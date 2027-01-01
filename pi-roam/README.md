@@ -112,7 +112,7 @@ Tailscale isn't needed: without it, hosts get the reasons ssh gives.
 - An agent on another machine is taken to be on the chosen host when Pi's name for that machine is the host's name, or the machine in its ssh address. It is then told to find what that machine's own Boxery calls itself (the host whose destination is `local`) and to name it, so Boxery must be set up there too, with `boxery setup local`. On any other machine, that machine's own Boxery must list the host.
 - A host that is this device itself applies only to agents on this device.
 - Editors of a place may change the setting there and see the hosts' names. Agents only read it.
-- The **Reconnect** page belongs to one `ssh` that waits for you, for 15 minutes at most, also while the page is closed. When that `ssh` ends, the link goes, and **Try again** gets a new one.
+- The **Reconnect** page belongs to one `ssh` that waits for you, for 15 minutes at most, also while the page is closed. When that `ssh` ends, the link goes, and **Try again** gets a new one. It never outlives the plugin or the server.
 - "Using" is a best guess from the agent's last 100 transcript entries: `boxery run demo …`, `ssh demo.boxery`, or a `vm_*` tool given a `vm`. It misses subagents.
 - "Last used by" reads the same calls as agents make them, on the device that runs Pi Roam. It keeps the VM's name, its host, the session and the time, never the command. A call that was blocked doesn't count, nor does a `new` that failed.
 - For a shell command that has `boxery` and then `new` or `fork` in it, the plugin sets `BOXERY_AGENT` and `BOXERY_SESSION`, so that Boxery records the session's id, never its name. `vm_manage` calls and `ssh HOST boxery new` don't get them.

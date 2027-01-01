@@ -62,6 +62,21 @@ function runs(file: string): boolean {
 	}
 }
 
+/**
+ * Runs its arguments as a command, and ends its whole process group once the pipe it reads closes: this process is gone,
+ * killed even, and nobody else would end a command that waits.
+ */
+const TIED = `exec 3<&0
+"$@" <&- 3<&- </dev/null &
+ran=$!
+exec >/dev/null 2>&1
+{ read -r _ <&3; kill -KILL 0; } &
+tie=$!
+wait $ran
+code=$?
+kill $tie
+exit $code`;
+
 /** Runs `command` with arguments, its whole process group ended at the limit or once `signal` aborts. */
 export function runner(command: string, env: Readonly<Record<string, string>> = {}): Run {
 	const PATH = [dirname(command), "/opt/homebrew/bin", "/usr/local/bin", process.env.PATH ?? "/usr/bin:/bin"].join(
@@ -70,10 +85,10 @@ export function runner(command: string, env: Readonly<Record<string, string>> = 
 	return (args, limit, signal, waits) =>
 		new Promise((first) => {
 			let done = first;
-			const child = spawn(command, args, {
+			const child = spawn("/bin/sh", ["-c", TIED, "sh", command, ...args], {
 				detached: true,
 				env: { ...process.env, PATH, ...env },
-				stdio: ["ignore", "pipe", "pipe"],
+				stdio: ["pipe", "pipe", "pipe"],
 			});
 			let out = "";
 			let err = "";
@@ -114,6 +129,7 @@ export function runner(command: string, env: Readonly<Record<string, string>> = 
 				err += data;
 				heard();
 			});
+			child.stdin.on("error", () => {});
 			child.on("error", () => end(false));
 			child.on("close", (code) => end(code === 0));
 		});
@@ -207,7 +223,7 @@ type Known = {
 	/** When that was. */
 	readonly at: number;
 	readonly login?: Login | undefined;
-	/** A person just signed in: Boxery can be asked at once. */
+	/** A person just signed in: Boxery can be asked without another login first. */
 	readonly signedIn?: boolean;
 };
 /**
@@ -230,8 +246,18 @@ const BY_TAILSCALE: ReadonlySet<Unknown["why"]> = new Set([
 	"tailscale-off",
 	"tailscale-signed-out",
 ]);
-/** What ssh says of a host that answered: Tailscale can't know better. */
-const ANSWERED: ReadonlySet<Unknown["why"]> = new Set(["sign-in", "refused", "denied", "host-key"]);
+/** What a host that answered said: Tailscale can only know better of what came after. */
+const ANSWERED: ReadonlySet<Unknown["why"]> = new Set([
+	"sign-in",
+	"refused",
+	"denied",
+	"host-key",
+	"no-boxery",
+	"boxery-slow",
+	"boxery-failed",
+]);
+/** What another ssh, as Boxery's own, may not run into. */
+const UNSURE: ReadonlySet<Unknown["why"]> = new Set(["no-answer", "unknown"]);
 /** What another login soon won't change, and may be held against this device. */
 const COSTLY: ReadonlySet<Unknown["why"]> = new Set(["sign-in", "denied", "host-key"]);
 
@@ -331,6 +357,8 @@ export class Watcher {
 		// Checked meanwhile, or being checked.
 		if (this.#known.get(name) !== known || this.#looking.has(name)) return false;
 		if (now === undefined) return BY_TAILSCALE.has(why);
+		// Its word of a host that answered since is old, unless a sign-in still waits, which needs the host.
+		if (known.login === undefined && ANSWERED.has(why) && (now.since ?? 0) <= known.at) return false;
 		const found = { ...now, detail: now.why === why ? detail : null };
 		this.#known.set(name, { ...known, found, login: undefined });
 		known.login?.stop();
@@ -362,8 +390,9 @@ export class Watcher {
 
 	async #lookAt({ name, destination }: HostAt, known: Known | undefined): Promise<void> {
 		const { signal } = this.#closing;
-		const failed = known?.found.kind === "unknown" && known.signedIn !== true;
-		if (failed) await pause(known.at + AGAIN_AFTER - Date.now(), signal);
+		const unchecked = known?.found.kind === "unknown";
+		const failed = unchecked && known.signedIn !== true;
+		if (unchecked) await pause(known.at + AGAIN_AFTER - Date.now(), signal);
 		if (signal.aborted) return;
 		const { found, every, login } = await this.#look(name, destination, failed);
 		// Removed or moved meanwhile.
@@ -389,9 +418,11 @@ export class Watcher {
 		let ran = failed && remote ? undefined : await list();
 		if (destination !== null && (ran === undefined || vmsIn(ran) === undefined) && !signal.aborted) {
 			const asked = await this.#login(name, destination);
-			if (asked !== undefined) return asked;
+			const unsure = asked?.found.kind === "unknown" && UNSURE.has(asked.found.why);
+			if (asked !== undefined && (ran !== undefined || !unsure)) return asked;
 			// Also where it failed before: the host may have come back since.
 			ran = await list();
+			if (asked !== undefined && vmsIn(ran) === undefined) return asked;
 		}
 		const vms = ran && vmsIn(ran);
 		if (ran === undefined || vms === undefined)

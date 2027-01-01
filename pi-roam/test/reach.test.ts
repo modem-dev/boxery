@@ -1,11 +1,15 @@
 // Why a host can't be checked and how it comes back, with stand-ins for the boxery, ssh and tailscale commands.
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/pi-roam/v1";
+import { owner, type TestServer, testServer } from "@earendil-works/pi-roam/v1/testing";
 import { forget, type Memory, type Ran, runner, Watcher } from "../boxery.ts";
-import type { Status, Unknown } from "../contract.ts";
+import { BoxeryStatus, type Host, type Status, type Unknown } from "../contract.ts";
 import { boxeryWhy, sshWhy, Tailscale } from "../reach.ts";
 
 const PAGE = "https://login.tailscale.com/a/ab12cd";
@@ -58,6 +62,7 @@ function asked(status: object | Ran, { addresses = ["100.64.0.1"], config = "hos
 	return new Tailscale(
 		async () => answer,
 		async () => ({ ok: true, out: config, err: "" }),
+		new Set(),
 		async () => addresses,
 	);
 }
@@ -109,6 +114,7 @@ it("remembers a host seen through Tailscale once it is signed out", async () => 
 	const tailscale = new Tailscale(
 		async () => ({ ok: true, out: JSON.stringify(status), err: "" }),
 		async () => ({ ok: true, out: "hostname tower\n", err: "" }),
+		new Set(),
 		async () => addresses,
 	);
 	assert.equal(await tailscale.why("me@tower"), undefined);
@@ -133,10 +139,11 @@ const SCRIPTS = {
 esac`,
 	// Asks for a sign-in, a piece of the address at a time, and waits for it as Tailscale's does.
 	ssh: `case "$*" in
--G*) echo "hostname tower.tail1.ts.net";;
-*) [ -f $D/up ] && exit 0
+-G*) echo "hostname $(cat $D/name)";;
+*) [ -f $D/up ] || [ -f $D/ssh-ok ] && exit 0
 [ -f $D/ssh-says ] && { cat $D/ssh-says >&2; exit 255; }
 printf '# To authenticate, visit: https://login.tailscale.com/a/ab' >&2; sleep 0.1; echo "$(wc -l < $D/asked | tr -d ' ')" >&2
+echo $$ > $D/pid
 while [ ! -f $D/up ] && [ ! -f $D/denied ]; do sleep 0.05; done
 [ -f $D/up ];;
 esac`,
@@ -151,7 +158,8 @@ beforeEach(async () => {
 		await writeFile(join(at, name), `#!/bin/sh\nD="${at}"\necho "${name} $*" >> "$D/asked"\n${script}\n`);
 		await chmod(join(at, name), 0o755);
 	}
-	await writeFile(join(at, "boxery-says"), "");
+	await put("boxery-says");
+	await put("name", "tower.tail1.ts.net");
 });
 afterEach(async () => {
 	watcher?.close();
@@ -171,7 +179,9 @@ function watch(tailscale = true): Watcher {
 			shown.push(now);
 		},
 		memory,
-		tailscale ? new Tailscale(command("tailscale"), command("ssh"), async () => ["100.64.0.1"]) : undefined,
+		tailscale
+			? new Tailscale(command("tailscale"), command("ssh"), new Set(), async () => ["100.64.0.1"])
+			: undefined,
 	);
 	return watcher;
 }
@@ -180,6 +190,12 @@ function why(): Unknown {
 	const now = found();
 	assert.ok(now?.kind === "unknown", JSON.stringify(now));
 	return now;
+}
+/** As if the last check was long enough ago for another. */
+function later(): void {
+	const known = memory.get("tower");
+	assert.ok(known);
+	memory.set("tower", { ...known, at: Date.now() - 11_000 });
 }
 /** How often a login was tried, or what `of` names. */
 const calls = async (of = "ssh -o") =>
@@ -198,6 +214,7 @@ it("offers the sign-in page while ssh waits for it, and lists the VMs by itself 
 	await watching.check(true);
 	await watching.retry("tower");
 	assert.deepEqual([await calls(), why().link], [1, link]);
+	later();
 	await put("up");
 	await until(() => found()?.kind === "vms");
 	assert.equal(await calls(), 1, "no login but that one");
@@ -228,6 +245,7 @@ it("keeps the sign-in over a page closed and opened again, as a phone does", asy
 	watcher?.close();
 	await put("up");
 	await until(() => memory.get("tower")?.signedIn === true);
+	later();
 	await watch().check(false);
 	assert.equal(found()?.kind, "vms");
 	// The plugin's end ends the ssh too.
@@ -253,7 +271,7 @@ it("tries once however often a person presses, and not again at once", async (t)
 	t.mock.timers.tick(10_000);
 	await Promise.all(presses);
 	assert.deepEqual([why().checking, await calls()], [false, 2]);
-	assert.equal(await calls("boxery --host"), 1, "ssh first");
+	assert.equal(await calls("boxery --host"), 2, "Boxery's own ssh may get through");
 });
 
 it("says a host is offline without more logins, and checks it once it is back", async () => {
@@ -270,9 +288,7 @@ it("says a host is offline without more logins, and checks it once it is back", 
 	assert.equal(why().detail, TIMED_OUT.trim());
 	await new Promise((done) => setTimeout(done, 2_100));
 	// Long enough ago for another login.
-	const known = memory.get("tower");
-	assert.ok(known);
-	memory.set("tower", { ...known, at: 0 });
+	later();
 	await status({});
 	await rm(join(at, "ssh-says"));
 	await put("up");
@@ -316,6 +332,28 @@ it("believes a host that answers over what Tailscale says, and works without Tai
 	await put("status", JSON.stringify(running({ Online: false, LastSeen: SEEN })));
 	await watch().check(false);
 	assert.equal(why().why, "refused");
+	for (const [says, reason] of [
+		["ssh: connect to host tower port 22: Connection refused", "refused"],
+		["me@tower: Permission denied (publickey).", "denied"],
+		[undefined, "boxery-failed"],
+	] as const) {
+		memory.clear();
+		if (says !== undefined) await put("ssh-says", says);
+		else await Promise.all([put("ssh-ok"), put("boxery-says", "no backend")]);
+		await put("status", JSON.stringify(running({ Online: false, LastSeen: SEEN })));
+		await watch().check(false);
+		const { detail } = why();
+		const before = await calls();
+		await watch().check(false);
+		assert.deepEqual([why().why, why().detail, await calls()], [reason, detail, before], "its word is the older one");
+		assert.ok(detail);
+		// Seen after the host answered: it went off since.
+		const LastSeen = new Date(Date.now() + 1_000).toISOString();
+		await put("status", JSON.stringify(running({ Online: false, LastSeen })));
+		await watch().check(false);
+		assert.equal(why().why, "offline");
+	}
+	await rm(join(at, "ssh-ok"));
 	memory.clear();
 	await put("ssh-says", TIMED_OUT);
 	await rm(join(at, "status"));
@@ -341,3 +379,152 @@ it("says what Boxery there says where ssh gets through", async () => {
 	assert.equal(why().why, "no-boxery");
 	assert.match(why().detail ?? "", /No such file/);
 });
+
+it("believes Boxery's own ssh where this one fails, as where there is none", async () => {
+	let up = false;
+	let lists = 0;
+	const watching = new Watcher(
+		async (args) => {
+			if (args[0] === "host") return { ok: true, out: HOST, err: "" };
+			lists++;
+			return up ? { ok: true, out: "[]", err: "" } : ran("");
+		},
+		runner("/nowhere/ssh"),
+		(now) => {
+			last = now;
+		},
+		memory,
+	);
+	await watching.check(false);
+	assert.deepEqual([why().why, lists], ["unknown", 1]);
+	later();
+	await watching.retry("tower");
+	assert.deepEqual([why().why, lists], ["unknown", 2]);
+	assert.match(why().detail ?? "", /nowhere.*(?:not found|No such file)/);
+	up = true;
+	later();
+	await watching.retry("tower");
+	watching.close();
+	assert.equal(found()?.kind, "vms");
+});
+
+it("pauses too after a sign-in that changed nothing", async () => {
+	let logins = 0;
+	const watching = new Watcher(
+		async (args) => (args[0] === "host" ? { ok: true, out: HOST, err: "" } : ran("")),
+		async () => {
+			logins++;
+			const rest = new Promise<Ran>((done) => setTimeout(done, 5, { ok: true, out: "", err: "" }));
+			return ran(ASKS, { rest });
+		},
+		(now) => {
+			last = now;
+		},
+		memory,
+	);
+	await watching.check(false);
+	await new Promise((done) => setTimeout(done, 300));
+	watching.close();
+	assert.equal(logins, 1);
+});
+
+const gone = (pid: number) => {
+	try {
+		process.kill(pid, 0);
+		return false;
+	} catch {
+		return true;
+	}
+};
+/** The waiting ssh, once there is another than `before`. */
+async function waiting(before = 0): Promise<number> {
+	for (let tries = 0; tries < 200; tries++) {
+		const pid = Number(await readFile(join(at, "pid"), "utf8").catch(() => ""));
+		if (pid > 0 && pid !== before) return pid;
+		await new Promise((done) => setTimeout(done, 50));
+	}
+	return assert.fail("no ssh waits");
+}
+
+it("leaves no ssh waiting when its process is killed", async () => {
+	const code = `import { runner } from ${JSON.stringify(new URL("../boxery.ts", import.meta.url).href)};
+await runner(${JSON.stringify(join(at, "ssh"))})(["-o"], 60000);`;
+	const server = spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: "ignore" });
+	const pid = await waiting();
+	assert.ok(!gone(pid));
+	server.kill("SIGKILL");
+	await until(() => gone(pid));
+});
+
+it(
+	"on a server: ends the waiting ssh at an apply and a stop, and remembers who is in the tailnet",
+	{ timeout: 60_000 },
+	async () => {
+		const ROOT = fileURLToPath(new URL("../", import.meta.url));
+		const PATH = process.env.PATH;
+		// Not below node_modules: an apply takes nothing there for changed.
+		const copy = join(at, "plugin");
+		await mkdir(copy);
+		let server: TestServer | undefined;
+		try {
+			for (const file of await readdir(ROOT))
+				if (/\.(?:json|tsx?|css)$/.test(file)) await cp(join(ROOT, file), join(copy, file));
+			const facet = (await readFile(join(copy, "server.ts"), "utf8")).replace("/usr/bin/ssh", join(at, "ssh"));
+			await writeFile(join(copy, "server.ts"), facet);
+			process.env.PATH = `${at}:${PATH}`;
+			const t = await testServer({ plugins: [copy] }, context);
+			server = t;
+			/** A page of the owner's that shows the list until `seen`. */
+			const page = async (seen: (now: Host["found"] | undefined) => boolean, refresh = false) => {
+				const client = await t.client(await owner(t, context), context);
+				try {
+					await client.root(async (ctx) => {
+						const held = await ctx.get(BoxeryStatus, {});
+						if (refresh) await held.refresh(ctx);
+						for (let tries = 0; tries < 300; tries++) {
+							last = held.status.value;
+							if (seen(found())) return;
+							await new Promise((done) => setTimeout(done, 50));
+						}
+						assert.fail(JSON.stringify(last));
+					}, context);
+				} finally {
+					await client.close(context);
+				}
+			};
+			const signIn = (now: Host["found"] | undefined) => now?.kind === "unknown" && now.link !== null;
+			await put("name", "100.64.0.1");
+			await put("status", JSON.stringify(running({})));
+			await put("up");
+			await page((now) => now?.kind === "vms");
+			for (let tries = 0; tries < 100 && (await calls("tailscale")) === 0; tries++)
+				await new Promise((done) => setTimeout(done, 50));
+			await put("name", "tower");
+			await put("status", JSON.stringify({ BackendState: "NeedsLogin", Peer: null }));
+			await put("ssh-says", "ssh: Could not resolve hostname tower: not known");
+			await rm(join(at, "up"));
+			await new Promise((done) => setTimeout(done, 2_100));
+			await page((now) => now?.kind === "unknown" && now.why === "tailscale-signed-out", true);
+
+			await rm(join(at, "ssh-says"));
+			await put("status", JSON.stringify(running({})));
+			// Code, as a comment builds the same.
+			await writeFile(join(copy, "server.ts"), `${facet}console.debug("applied");\n`);
+			await t.apply(context);
+			await page(signIn);
+			const first = await waiting();
+			assert.ok(!gone(first), "over the page's end");
+			await writeFile(join(copy, "server.ts"), `${facet}console.debug("applied again");\n`);
+			await t.apply(context);
+			await until(() => gone(first));
+			await page(signIn);
+			const second = await waiting(first);
+			assert.ok(!gone(second));
+			await t.stop(context);
+			await until(() => gone(second));
+		} finally {
+			process.env.PATH = PATH;
+			await server?.close(context);
+		}
+	},
+);
