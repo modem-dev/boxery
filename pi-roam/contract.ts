@@ -1,5 +1,21 @@
 // Boxery's hosts and VMs as the page follows them, for this Pi's owner.
-import { arr, bool, lit, method, nul, num, obj, Server, type Static, str, union } from "@earendil-works/pi-roam/v1";
+import {
+	arr,
+	bool,
+	EpochMs,
+	listOf,
+	lit,
+	method,
+	nul,
+	num,
+	obj,
+	Server,
+	SessionId,
+	type Static,
+	str,
+	union,
+} from "@earendil-works/pi-roam/v1";
+import { MachineId } from "@earendil-works/pi-roam/v1/environments";
 import { boxeryPlugin } from "./plugin.ts";
 
 /**
@@ -8,7 +24,24 @@ import { boxeryPlugin } from "./plugin.ts";
  */
 export const Lease = obj({ state: str(), holder: union([str(), nul()]), until: union([num(), nul()]) });
 
-/** A VM: `lease` is null outside the pool, its size null where the backend doesn't say. */
+/**
+ * The agent that made a VM, as Boxery's host recorded it: text anyone with the host can write. `session` is a session
+ * here only for the agent `PI_ROAM`; `later`: it was said after the VM was made.
+ */
+export const Agent = obj({
+	name: union([str(), nul()]),
+	session: union([str(), nul()]),
+	label: union([str(), nul()]),
+	later: bool(),
+});
+
+/** What this plugin has Boxery call an agent of Pi Roam, whose sessions have names and links here. */
+export const PI_ROAM = "pi-roam";
+
+/**
+ * A VM: `lease` is null outside the pool, the rest null where the host doesn't say. `madeBy` is a label, as
+ * "ann@mac via pi"; `connectedAt` is the last new ssh connection, anyone's. Times are epoch milliseconds.
+ */
 export const Vm = obj({
 	name: str(),
 	running: bool(),
@@ -16,6 +49,10 @@ export const Vm = obj({
 	desktop: bool(),
 	cpus: union([num(), nul()]),
 	memMiB: union([num(), nul()]),
+	madeBy: union([str(), nul()]),
+	agent: union([Agent, nul()]),
+	madeAt: union([num(), nul()]),
+	connectedAt: union([num(), nul()]),
 });
 export type Vm = Static<typeof Vm>;
 
@@ -46,12 +83,33 @@ export const Status = union([
 ]);
 export type Status = Static<typeof Status>;
 
+/**
+ * A VM as a call names it, whether or not there is one. `host` is "" where the call named none: the CLI then means its
+ * default host (`cli`), while ssh and the `vm_*` tools don't say.
+ */
+export const NAMED_VM = { vm: str(), host: str(), cli: bool() };
+const NamedVm = obj(NAMED_VM);
+
+/** The session whose agents last worked in a VM, and when. The page names the session, only to who may open it. */
+export const SessionUse = obj({ ...NAMED_VM, session: SessionId, at: EpochMs });
+export type SessionUse = Static<typeof SessionUse>;
+
 /** Live while a page shows it; `refresh` checks every host now. */
 export const BoxeryStatus = boxeryPlugin.remote("status", {
-	version: 1,
+	version: 2,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
-	state: { status: Status },
+	state: { status: Status, uses: listOf(SessionUse) },
 	methods: { refresh: method() },
+});
+
+/** A session's worker tells which VMs its agents just worked in, from which machine. */
+export const UseReports = boxeryPlugin.remote("use-reports", {
+	version: 1,
+	params: {},
+	hostAddress: () => Server(),
+	admission: obj({ session: SessionId }),
+	state: {},
+	methods: { used: method(obj({ machine: MachineId, vms: arr(NamedVm) })) },
 });

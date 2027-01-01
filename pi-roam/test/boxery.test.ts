@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { findBoxery, hostsOf, type Memory, type Ran, runner, signInOf, vmsOf, Watcher } from "../boxery.ts";
 import type { Host, Status } from "../contract.ts";
-import { lastUse, workIn } from "../last-use.ts";
+import { lastUse, namedIn, workIn } from "../last-use.ts";
 
 const ok = (value: unknown): Ran => ({ ok: true, out: JSON.stringify(value), err: "" });
 const HOSTS = [
@@ -42,6 +42,26 @@ it("keeps a pool VM's lease", () => {
 	const [vm] = vmsOf(JSON.stringify([{ name: "pool1", state: "running", desktop: true, lease }]));
 	assert.deepEqual(vm?.lease, { state: "leased", holder: "sam@mac", until: 1793462400_000 });
 	assert.equal(vm?.desktop, true);
+});
+
+it("keeps who made a VM and when it was last connected to, where the host says", () => {
+	const record = { created_by: "sam@mac via pi", created_at: 1798394606, last_connected_at: 1798395443 };
+	const [told, untold] = vmsOf(
+		JSON.stringify([
+			{ name: "a", state: "running", ...record },
+			{ name: "b", state: null },
+		]),
+	);
+	assert.deepEqual(
+		[told?.madeBy, told?.madeAt, told?.connectedAt],
+		["sam@mac via pi", 1798394606_000, 1798395443_000],
+	);
+	assert.deepEqual([untold?.madeBy, untold?.madeAt, untold?.connectedAt], [null, null, null]);
+	const agents = [undefined, null, { name: 7, session: {} }, { name: "pi", session: "s1", label: "", later: true }];
+	assert.deepEqual(
+		agents.map((agent) => vmsOf(JSON.stringify([{ name: "a", state: null, agent }]))[0]?.agent),
+		[null, null, null, { name: "pi", session: "s1", label: null, later: true }],
+	);
 });
 
 it("ends a stuck command with its children at the limit", async () => {
@@ -247,4 +267,18 @@ it("finds vm_* tools, called directly or from a script", () => {
 
 it("finds Boxery outside the PATH", () => {
 	assert.equal(findBoxery("/nowhere", "/nowhere"), undefined);
+});
+
+it("names the VMs of one call without a listing", () => {
+	const named = (tool: string, args: object) => namedIn(tool, args).map(({ host, vm }) => [host, vm]);
+	assert.deepEqual(named("bash", { command: "boxery run a ls; boxery --host tower run b ls" }), [
+		[undefined, "a"],
+		["tower", "b"],
+	]);
+	assert.deepEqual(named("bash", { command: "boxery new --shape large --headless demo" }), [[undefined, "demo"]]);
+	assert.deepEqual(named("bash", { command: 'boxery run "$vm" ls; boxery ls; boxery rm demo' }), []);
+	assert.deepEqual(named("mcp__boxery__vm_bash", { vm: "demo", host: "tower", command: "boxery run x ls" }), [
+		["tower", "demo"],
+	]);
+	assert.deepEqual(named("codemode", { code: 'await tools.bash({ command: "boxery run demo ls" })' }), []);
 });

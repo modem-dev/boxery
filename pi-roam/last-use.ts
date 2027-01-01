@@ -6,13 +6,20 @@ import type { Host } from "./contract.ts";
 /** `host` is the listed host's name, `at` when the agent made the call. */
 export type Use = { readonly host: string; readonly vm: string; readonly at: number | undefined };
 /** A VM as a call names it. Without a host, the CLI means its default one (`cli`); ssh and `vm_*` tools don't say. */
-type Named = { readonly host: string | undefined; readonly vm: string; readonly cli?: true };
+export type Named = { readonly host: string | undefined; readonly vm: string; readonly cli?: true };
+/** Which names are VMs'. */
+type Known = { has(name: string): boolean };
+
+/** Where the listing isn't at hand: whatever could be a VM's name. */
+const ANY_NAME: Known = { has: (name) => /^[a-z0-9][\w-]*$/i.test(name) };
 
 const WORK = new Set(["ssh", "run", "sync", "desktop", "forward", "attach", "prompt", "start", "new"]);
 const FAMILY: Readonly<Record<string, ReadonlySet<string>>> = {
 	agent: new Set(["attach", "prompt"]),
 	job: new Set(["logs", "wait"]),
 };
+/** `boxery new`'s options that take a value. */
+const NEW_VALUES = new Set(["--shape", "--cpus", "--mem", "--disk", "--layers", "--from", "--grant"]);
 /** Words that run the command after them. */
 const BEFORE = /^(?:\w+=.*|time|exec|env|nohup|command|sudo|if|elif|while|until|do|then|else|!)$/;
 /** `vm_*` tools that look a VM up, or arrange access to it, rather than work in it. */
@@ -22,8 +29,12 @@ const MANAGE_WORK = new Set(["use", "new", "start"]);
 const TEXT_MAX = 50_000;
 
 /** The last of the VMs `known` that the shell text `script` works in. */
-export function workIn(script: string, known: ReadonlySet<string>): Named | undefined {
-	let last: Named | undefined;
+export function workIn(script: string, known: Known): Named | undefined {
+	return allWorkIn(script, known).at(-1);
+}
+
+function allWorkIn(script: string, known: Known): Named[] {
+	const all: Named[] = [];
 	for (const line of commandsOf(script)) {
 		const words = line.split(/\s+/).filter(Boolean);
 		while (words[0] !== undefined && BEFORE.test(words[0])) words.shift();
@@ -34,9 +45,18 @@ export function workIn(script: string, known: ReadonlySet<string>): Named | unde
 		const command = words.shift()?.replace(/^.*\//, "");
 		const found =
 			command === "boxery" ? boxeryWork(words, known) : command === "ssh" ? sshWork(words, known) : undefined;
-		if (found !== undefined) last = found;
+		if (found !== undefined) all.push(found);
 	}
-	return last;
+	return all;
+}
+
+/**
+ * The VMs one tool call works in, listed or not. A script's own calls are told one by one, so its text is not read.
+ */
+export function namedIn(tool: string, args: Arguments): readonly Named[] {
+	const vmTool = vmToolOf(tool);
+	if (vmTool !== undefined) return [toolWork(vmTool, args, ANY_NAME)].filter((each) => each !== undefined);
+	return typeof args.command === "string" ? allWorkIn(args.command, ANY_NAME) : [];
 }
 
 /** The commands of `script`: here-documents, comments and quoted texts taken out, split where the shell starts another. */
@@ -74,7 +94,7 @@ function withoutDocuments(script: string): string {
 	return kept.join("\n");
 }
 
-function boxeryWork(words: string[], known: ReadonlySet<string>): Named | undefined {
+function boxeryWork(words: string[], known: Known): Named | undefined {
 	let host: string | undefined;
 	if (words[0] === "--host") host = words.splice(0, 2)[1];
 	else if (words[0]?.startsWith("--host=")) host = words.shift()?.slice(7);
@@ -87,11 +107,15 @@ function boxeryWork(words: string[], known: ReadonlySet<string>): Named | undefi
 		return words.map((word) => named(word.includes(":") ? word.split(":")[0] : undefined)).find(Boolean);
 	if (!WORK.has(verb) && !FAMILY[verb]?.has(words.shift() ?? "")) return undefined;
 	// `new` takes options with values before the name, and no command after it.
-	if (verb === "new") return words.map(named).find(Boolean);
+	if (verb === "new")
+		return words
+			.filter((_word, at) => !NEW_VALUES.has(words[at - 1] ?? ""))
+			.map(named)
+			.find(Boolean);
 	return named(words.find((word) => !word.startsWith("-")));
 }
 
-function sshWork(words: readonly string[], known: ReadonlySet<string>): Named | undefined {
+function sshWork(words: readonly string[], known: Known): Named | undefined {
 	for (const word of words) {
 		const vm = /^(?:[\w-]+@)?([\w-]+)\.boxery$/.exec(word)?.[1];
 		if (vm !== undefined && known.has(vm)) return { host: undefined, vm };
@@ -116,21 +140,26 @@ export function lastUse(entries: readonly unknown[], hosts: readonly Host[]): Us
 }
 
 /** The listed host a call meant, where that is sure: the one it names, the CLI's default, else the only one with the VM. */
-function hostOf({ host, vm, cli }: Named, hosts: readonly Host[]): string | undefined {
+export function hostOf({ host, vm, cli }: Named, hosts: readonly Host[]): string | undefined {
 	if (host !== undefined) return hosts.find(({ name, aliases }) => name === host || aliases.includes(host))?.name;
 	const having = hosts.filter(({ found }) => found.kind === "vms" && found.vms.some(({ name }) => name === vm));
 	if (cli && hosts.some((each) => each.default)) return having.find((each) => each.default)?.name;
 	return having.length === 1 ? having[0]?.name : undefined;
 }
 
-function callWork(tool: string, args: Arguments, known: ReadonlySet<string>): Named | undefined {
-	const name = /(?:^|_)(vm_[a-z_]+)$/.exec(tool)?.[1];
+function callWork(tool: string, args: Arguments, known: Known): Named | undefined {
+	const name = vmToolOf(tool);
 	if (name !== undefined) return toolWork(name, args, known);
 	if (typeof args.command === "string") return workIn(args.command, known);
 	return typeof args.code === "string" ? codeWork(args.code, known) : undefined;
 }
 
-function toolWork(tool: string, { vm, host, action }: Arguments, known: ReadonlySet<string>): Named | undefined {
+/** The `vm_*` tool a tool's full name (`mcp__boxery__vm_bash`) ends in. */
+function vmToolOf(tool: string): string | undefined {
+	return /(?:^|_)(vm_[a-z_]+)$/.exec(tool)?.[1];
+}
+
+function toolWork(tool: string, { vm, host, action }: Arguments, known: Known): Named | undefined {
 	if (NOT_WORK.has(tool) || (tool === "vm_manage" && !MANAGE_WORK.has(String(action)))) return undefined;
 	return typeof vm === "string" && known.has(vm)
 		? { host: typeof host === "string" ? host : undefined, vm }
@@ -138,7 +167,7 @@ function toolWork(tool: string, { vm, host, action }: Arguments, known: Readonly
 }
 
 /** A script's own calls (Pi Roam gives MCP tools to scripts only): `vm_*` tools, and shell texts given as `command`. */
-function codeWork(code: string, known: ReadonlySet<string>): Named | undefined {
+function codeWork(code: string, known: Known): Named | undefined {
 	const text = code.slice(0, TEXT_MAX);
 	let last: Named | undefined;
 	let tool: string | undefined;
@@ -153,7 +182,7 @@ function codeWork(code: string, known: ReadonlySet<string>): Named | undefined {
 	for (const [, called, key, ...values] of text.matchAll(parts)) {
 		if (key === undefined) {
 			endCall();
-			tool = /(?:^|_)(vm_[a-z_]+)$/.exec(called ?? "")?.[1];
+			tool = vmToolOf(called ?? "");
 			args = {};
 			continue;
 		}
@@ -166,7 +195,7 @@ function codeWork(code: string, known: ReadonlySet<string>): Named | undefined {
 	return last;
 }
 
-type Arguments = { command?: unknown; code?: unknown; vm?: unknown; host?: unknown; action?: unknown };
+export type Arguments = { command?: unknown; code?: unknown; vm?: unknown; host?: unknown; action?: unknown };
 type Message = {
 	role?: string;
 	content?: { type: string; name?: string; arguments?: Arguments }[];
