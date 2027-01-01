@@ -25,8 +25,7 @@ export function lastBy(vm: Vm, host: string, hosts: readonly Host[], uses: reado
 	let last: By | undefined;
 	for (const use of uses) {
 		if (use.vm !== vm.name || use.at <= (last?.at ?? vm.madeAt ?? 0)) continue;
-		const named = { vm: use.vm, host: use.host === "" ? undefined : use.host };
-		if (hostOf(use.cli ? { ...named, cli: true } : named, hosts) === host)
+		if (hostOf({ vm: use.vm, host: use.host === "" ? undefined : use.host }, hosts) === host)
 			last = { session: use.session, at: use.at };
 	}
 	return last;

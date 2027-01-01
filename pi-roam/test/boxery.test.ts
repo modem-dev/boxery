@@ -276,6 +276,12 @@ it("names the VMs of one call without a listing", () => {
 		["tower", "b"],
 	]);
 	assert.deepEqual(named("bash", { command: "boxery new --shape large --headless demo" }), [[undefined, "demo"]]);
+	for (const options of ["--label ci", "--agent codex --session abc123", "--headless --grant ssh-agent"])
+		assert.deepEqual(named("bash", { command: `boxery new ${options} demo` }), [[undefined, "demo"]], options);
+	assert.deepEqual(named("bash", { command: "boxery cp local:./x demo:/tmp/x; boxery cp ./y tower/b:in.zip" }), [
+		[undefined, "demo"],
+		["tower", "b"],
+	]);
 	assert.deepEqual(named("bash", { command: 'boxery run "$vm" ls; boxery ls; boxery rm demo' }), []);
 	assert.deepEqual(named("mcp__boxery__vm_bash", { vm: "demo", host: "tower", command: "boxery run x ls" }), [
 		["tower", "demo"],

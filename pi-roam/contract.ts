@@ -87,11 +87,13 @@ export type Status = Static<typeof Status>;
  * A VM as a call names it, whether or not there is one. `host` is "" where the call named none: the CLI then means its
  * default host (`cli`), while ssh and the `vm_*` tools don't say.
  */
-export const NAMED_VM = { vm: str(), host: str(), cli: bool() };
-const NamedVm = obj(NAMED_VM);
+export const NamedVm = obj({ vm: str(), host: str(), cli: bool() });
 
-/** The session whose agents last worked in a VM, and when. The page names the session, only to who may open it. */
-export const SessionUse = obj({ ...NAMED_VM, session: SessionId, at: EpochMs });
+/**
+ * The session whose agents last worked in a VM, and when. `host` is "" where the call didn't say. The page names the
+ * session, only to who may open it.
+ */
+export const SessionUse = obj({ vm: str(), host: str(), session: SessionId, at: EpochMs });
 export type SessionUse = Static<typeof SessionUse>;
 
 /** Live while a page shows it; `refresh` checks every host now. */

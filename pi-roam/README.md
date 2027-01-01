@@ -58,7 +58,7 @@ Sessions are recorded from when you install this version, for a month. Agents ou
 - It checks only while a page shows the button: this machine every 30 seconds, other hosts every 2 minutes, and another host that failed every 15 minutes. Refresh checks them all now.
 - When Tailscale SSH wants you to sign in again, the list links to its sign-in page.
 - "Using" is a best guess from the agent's last 100 transcript entries: `boxery run demo …`, `ssh demo.boxery`, or a `vm_*` tool given a `vm`. It misses subagents.
-- "Last used by" reads the same calls as agents make them, on the device that runs Pi Roam. It keeps the VM's name, the session and the time, never the command.
+- "Last used by" reads the same calls as agents make them, on the device that runs Pi Roam. It keeps the VM's name, its host, the session and the time, never the command. A call that was blocked doesn't count, nor does a `new` that failed.
 - For a shell command that has `boxery` and then `new` or `fork` in it, the plugin sets `BOXERY_AGENT` and `BOXERY_SESSION`, so that Boxery records the session's id, never its name. `vm_manage` calls and `ssh HOST boxery new` don't get them.
 - Both miss `vm_*` calls that rely on the current VM, and scripts that hide the VM's name.
 - The npm package `boxery-vm` doesn't hold the plugin, so add the git address, not `npm:boxery-vm`.

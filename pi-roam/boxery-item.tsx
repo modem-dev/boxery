@@ -156,7 +156,7 @@ type HostsProps = { readonly hosts: readonly Host[]; readonly use: Use | undefin
 function Hosts({ hosts, use, session }: HostsProps) {
 	const hold = useHeld(BoxeryStatus, {}, USES);
 	const uses = hold.kind === "ready" ? hold.held.data.uses.rows : NO_USES;
-	const used = useUsed(hosts, uses, session, use);
+	const used = useUsed(hosts, uses, session);
 	return hosts.map((host) => <HostPart host={host} key={host.name} use={use} used={used} />);
 }
 

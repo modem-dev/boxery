@@ -1,10 +1,9 @@
 // Who has a VM: a session's name where the reader may open it, and in words all that is known.
-import { epochOf, type SessionId } from "@earendil-works/pi-roam/v1";
+import type { SessionId } from "@earendil-works/pi-roam/v1";
 import { useLinks, useTargetNames } from "@earendil-works/pi-roam/v1/web";
 import { useMemo } from "react";
 import styles from "./boxery.module.css";
 import type { Host, SessionUse, Vm } from "./contract.ts";
-import type { Use } from "./last-use.ts";
 import { ago, type Say, useSay } from "./say.ts";
 import { type By, lastBy, makerOf, usedBy } from "./used-by.ts";
 import type { Tone } from "./vm-row.tsx";
@@ -20,27 +19,15 @@ export type Used = {
 	readonly named: (session: SessionId) => Named;
 };
 
-/** `here` is the session the list is shown in, `own` what its transcript says it used last. */
-export function useUsed(
-	hosts: readonly Host[],
-	uses: readonly SessionUse[],
-	here: SessionId | undefined,
-	own: Use | undefined,
-): Used {
-	const all = useMemo(
-		() =>
-			here === undefined || own?.at === undefined
-				? uses
-				: [...uses, { vm: own.vm, host: own.host, cli: false, session: here, at: epochOf(own.at) }],
-		[uses, here, own],
-	);
+/** `here` is the session the list is shown in. */
+export function useUsed(hosts: readonly Host[], uses: readonly SessionUse[], here: SessionId | undefined): Used {
 	const sessions = useMemo(() => {
 		const makers = hosts.flatMap(({ found }) => (found.kind === "vms" ? found.vms.map(makerOf) : []));
-		return [...new Set([...all.map(({ session }) => session), ...makers])].filter((each) => each !== undefined);
-	}, [all, hosts]);
+		return [...new Set([...uses.map(({ session }) => session), ...makers])].filter((each) => each !== undefined);
+	}, [uses, hosts]);
 	const names = useTargetNames({ workspaces: sessions });
 	return {
-		by: (vm, host) => lastBy(vm, host, hosts, all),
+		by: (vm, host) => lastBy(vm, host, hosts, uses),
 		named: (session) => {
 			if (session === here) return { kind: "here" };
 			const row = names.workspaces.get(session);

@@ -159,7 +159,10 @@ it("tells a running VM from one this session uses", async () => {
 		},
 	];
 	await open();
-	await button("Using shot");
+	await page.user.click(await button("Using shot"));
+	// The transcript doesn't say on which machine: whose VM it is, the server alone says.
+	await page.screen.findByText("Unknown");
+	assert.ok(page.screen.queryByText("This session") === null);
 });
 
 it("shows on a new session's screen", async () => {
@@ -215,7 +218,6 @@ it("names who used a VM last, and tells the rest on hover", async () => {
 	const use = (name: string, by: SessionUse["session"]) => ({
 		vm: name,
 		host: "tower",
-		cli: true,
 		session: by,
 		at: epochPlus(now, -60_000),
 	});

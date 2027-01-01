@@ -1,6 +1,6 @@
 // The worker's reports on a real server, from an agent on a faux model.
 import assert from "node:assert/strict";
-import { cp, mkdtemp, readdir, rm } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { after, afterEach, before, beforeEach, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -22,6 +22,7 @@ import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi
 import { UseReports } from "../contract.ts";
 import { UsesStore } from "../uses.ts";
 
+const PATH = process.env.PATH;
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 /** The plugin without its `node_modules`, whose Pi Roam holds plugins: a server takes none inside another. */
 let copy: string;
@@ -31,8 +32,21 @@ before(async () => {
 	copy = await mkdtemp(join(ROOT, "node_modules/plugin-"));
 	for (const file of await readdir(ROOT))
 		if (/\.(?:json|tsx?|css)$/.test(file)) await cp(join(ROOT, file), join(copy, file));
+	// A stand-in for Boxery: `laptop` is its default host, and making a VM called "taken" fails.
+	const bin = join(copy, "bin");
+	await mkdir(bin);
+	await writeFile(
+		join(bin, "boxery"),
+		`#!/bin/sh\ncase "$*" in\n"host ls --json") echo '[{"name":"laptop","destination":"local","default":true}]';;\n*taken*) exit 1;;\n*slow*) sleep 4;;\nesac\n`,
+	);
+	await writeFile(join(bin, "ssh"), "#!/bin/sh\n");
+	for (const command of ["boxery", "ssh"]) await chmod(join(bin, command), 0o755);
+	process.env.PATH = `${bin}:${PATH}`;
 });
-after(() => rm(copy, { recursive: true, force: true }));
+after(async () => {
+	process.env.PATH = PATH;
+	await rm(copy, { recursive: true, force: true });
+});
 
 let t: TestServer;
 let h: TestHarness;
@@ -101,17 +115,45 @@ it("signs a command that makes a VM with the session, and no other", async () =>
 	assert.deepEqual(h.errors, []);
 });
 
-it("hears of a VM from the agent's own command", async () => {
+/** Runs `calls`, each in a round of its own. */
+async function ask(...calls: Parameters<typeof fauxToolCall>[]) {
 	h.respond([
-		fauxAssistantMessage([fauxToolCall("bash", { command: "true || boxery --host tower run demo ls" })], {
-			stopReason: "toolUse",
-		}),
+		...calls.map((call) => fauxAssistantMessage([fauxToolCall(...call)], { stopReason: "toolUse" })),
 		fauxAssistantMessage([fauxText("Done.")]),
 	]);
 	assert.equal((await h.ask("Use the VM.", context)).status, "done");
-	assert.deepEqual(
-		(await kept()).map(({ vm, host, cli, session }) => ({ vm, host, cli, session })),
-		[{ vm: "demo", host: "tower", cli: true, session: h.session }],
-	);
 	assert.deepEqual(h.errors, []);
+}
+const named = async () => (await kept()).map(({ vm, host }) => `${host}/${vm}`).sort();
+
+it("hears of a VM from the agent's own command, on the host it meant then", async () => {
+	await ask(
+		["bash", { command: "boxery --host tower run demo ls" }],
+		["bash", { command: "boxery run demo ls; ssh demo.boxery" }],
+	);
+	assert.deepEqual(await named(), ["/demo", "laptop/demo", "tower/demo"], "ssh says no host");
+	assert.ok((await kept()).every(({ session }) => session === h.session));
+});
+
+it("counts no call that never ran, and no VM whose making failed", async () => {
+	await ask(
+		["bash", { command: "boxery run never ls", timeout: "soon" }],
+		["vm_bash", { vm: "never", command: "ls" }],
+		["bash", { command: "boxery new taken" }],
+		["bash", { command: "boxery new fresh" }],
+		["bash", { command: "boxery run demo false; false" }],
+	);
+	assert.deepEqual(await named(), ["laptop/demo", "laptop/fresh"]);
+});
+
+it("tells of a long call while it runs", async () => {
+	const asked = ask(["bash", { command: "boxery run slow make" }]);
+	let seen: string[] = [];
+	const over = asked.then(() => "over");
+	while (seen.length === 0 && (await Promise.race([over, new Promise((r) => setTimeout(r, 100))])) !== "over")
+		seen = await named();
+	assert.deepEqual(seen, ["laptop/slow"]);
+	const [{ at } = { at: 0 }] = await kept();
+	await asked;
+	assert.ok(((await kept())[0]?.at ?? 0) > at, "and again at its end");
 });

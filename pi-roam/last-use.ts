@@ -5,8 +5,15 @@ import type { Host } from "./contract.ts";
 
 /** `host` is the listed host's name, `at` when the agent made the call. */
 export type Use = { readonly host: string; readonly vm: string; readonly at: number | undefined };
-/** A VM as a call names it. Without a host, the CLI means its default one (`cli`); ssh and `vm_*` tools don't say. */
-export type Named = { readonly host: string | undefined; readonly vm: string; readonly cli?: true };
+/**
+ * A VM as a call names it. Without a host, the CLI means its default one (`cli`); ssh and `vm_*` tools
+ * don't say. `made`: the call makes it. */
+export type Named = {
+	readonly host: string | undefined;
+	readonly vm: string;
+	readonly cli?: true;
+	readonly made?: true;
+};
 /** Which names are VMs'. */
 type Known = { has(name: string): boolean };
 
@@ -19,7 +26,9 @@ const FAMILY: Readonly<Record<string, ReadonlySet<string>>> = {
 	job: new Set(["logs", "wait"]),
 };
 /** `boxery new`'s options that take a value. */
-const NEW_VALUES = new Set(["--shape", "--cpus", "--mem", "--disk", "--layers", "--from", "--grant"]);
+const NEW_VALUES = new Set(
+	["shape", "cpus", "mem", "disk", "layers", "from", "grant", "agent", "session", "label"].map((each) => `--${each}`),
+);
 /** Words that run the command after them. */
 const BEFORE = /^(?:\w+=.*|time|exec|env|nohup|command|sudo|if|elif|while|until|do|then|else|!)$/;
 /** `vm_*` tools that look a VM up, or arrange access to it, rather than work in it. */
@@ -104,13 +113,20 @@ function boxeryWork(words: string[], known: Known): Named | undefined {
 		return known.has(vm) ? { host: at ?? host, vm, cli: true as const } : undefined;
 	};
 	if (verb === "cp")
-		return words.map((word) => named(word.includes(":") ? word.split(":")[0] : undefined)).find(Boolean);
+		return words
+			.map((word) => {
+				// NAME:PATH or HOST/NAME:PATH; `local:` is this device's own files.
+				const [, at, vm] = /^(?:([\w-]+)\/)?([\w-]+):/.exec(word) ?? [];
+				return at === undefined && vm === "local" ? undefined : named(at === undefined ? vm : `${vm}@${at}`);
+			})
+			.find(Boolean);
 	if (!WORK.has(verb) && !FAMILY[verb]?.has(words.shift() ?? "")) return undefined;
 	// `new` takes options with values before the name, and no command after it.
 	if (verb === "new")
 		return words
 			.filter((_word, at) => !NEW_VALUES.has(words[at - 1] ?? ""))
 			.map(named)
+			.map((found) => found && { ...found, made: true as const })
 			.find(Boolean);
 	return named(words.find((word) => !word.startsWith("-")));
 }
@@ -162,7 +178,7 @@ function vmToolOf(tool: string): string | undefined {
 function toolWork(tool: string, { vm, host, action }: Arguments, known: Known): Named | undefined {
 	if (NOT_WORK.has(tool) || (tool === "vm_manage" && !MANAGE_WORK.has(String(action)))) return undefined;
 	return typeof vm === "string" && known.has(vm)
-		? { host: typeof host === "string" ? host : undefined, vm }
+		? { host: typeof host === "string" ? host : undefined, vm, ...(action === "new" ? { made: true } : {}) }
 		: undefined;
 }
 

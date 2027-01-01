@@ -15,14 +15,18 @@ import {
 	queries,
 	query,
 	SessionId,
+	str,
 } from "@earendil-works/pi-roam/v1";
 import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
 import { OneThing } from "@earendil-works/pi-roam/v1/server";
-import { NAMED_VM, SessionUse, UseReports } from "./contract.ts";
+import { findBoxery, hostsOf, LOCAL_LIMIT, runner } from "./boxery.ts";
+import { SessionUse, UseReports } from "./contract.ts";
 import { boxeryPlugin } from "./plugin.ts";
 
 /** A use this old says nothing about who has the VM now. */
 const KEPT = 30 * 24 * 60 * 60_000;
+/** How long the CLI's default host is taken to stay the same. */
+const DEFAULT_FOR = 30_000;
 
 /** The uses kept: the newest of each VM as calls name it. */
 export const UsesStore = boxeryPlugin.local("uses", {
@@ -30,18 +34,38 @@ export const UsesStore = boxeryPlugin.local("uses", {
 	params: {},
 	members: {
 		uses: queries(SessionUse, { all: obj({}) }),
-		record: method(obj({ ...NAMED_VM, session: SessionId })),
+		record: method(obj({ vm: str(), host: str(), session: SessionId })),
 		forgetSession: method(obj({ session: SessionId })),
 	},
 });
 
-const Uses = boxeryPlugin.table("uses", {
+const Uses = boxeryPlugin.table("vm-uses", {
 	version: 1,
-	columns: { ...NAMED_VM, session: SessionId, at: EpochMs },
+	columns: { vm: str(), host: str(), session: SessionId, at: EpochMs },
 	key: ["vm", "host"],
 });
 
+/** The host a command without `--host` goes to, asked of Boxery now and then; "" where it can't say. */
+function defaultHosts(): () => Promise<string> {
+	let last: { readonly at: number; readonly name: Promise<string> } | undefined;
+	const ask = async () => {
+		const boxery = findBoxery();
+		if (boxery === undefined) return "";
+		try {
+			const { out } = await runner(boxery)(["host", "ls", "--json"], LOCAL_LIMIT);
+			return hostsOf(out).find((each) => each.default)?.name ?? "";
+		} catch {
+			return "";
+		}
+	};
+	return () => {
+		if (last === undefined || last.at + DEFAULT_FOR < Date.now()) last = { at: Date.now(), name: ask() };
+		return last.name;
+	};
+}
+
 export function serveUses(host: FacetHost<PiRoamPrincipal>): void {
+	const defaultHost = defaultHosts();
 	host.serve(UsesStore, (_params, self) => {
 		const uses = self.table(Uses);
 		return {
@@ -74,7 +98,9 @@ export function serveUses(host: FacetHost<PiRoamPrincipal>): void {
 				used: async ({ machine, vms }, ctx) => {
 					// Another machine has Boxery hosts of its own, which may give the same names to other VMs.
 					if (machine !== device.thing.value) return null;
-					for (const vm of vms) await store.record({ ...vm, session }, ctx);
+					// The default now: later it may be another host, with a VM of the same name.
+					for (const { vm, host, cli } of vms)
+						await store.record({ vm, host: host === "" && cli ? await defaultHost() : host, session }, ctx);
 					return null;
 				},
 			};

@@ -31,8 +31,7 @@ const host = (name: string, isDefault: boolean, vms: Vm[]): Host => ({
 });
 const use = (session: SessionUse["session"], ago: number, more: Partial<SessionUse> = {}): SessionUse => ({
 	vm: "demo",
-	host: "",
-	cli: true,
+	host: "local",
 	session,
 	at: epochOf(NOW - ago),
 	...more,
@@ -40,9 +39,13 @@ const use = (session: SessionUse["session"], ago: number, more: Partial<SessionU
 
 it("takes the newest use, on the host the call meant", () => {
 	const hosts = [host("local", true, [vm()]), host("tower", false, [vm()])];
-	const uses = [use(ann, 9 * MINUTE), use(sam, MINUTE, { host: "tower-alias" }), use(ann, 0, { cli: false })];
+	const uses = [use(ann, 9 * MINUTE), use(sam, MINUTE, { host: "tower-alias" }), use(ann, 0, { host: "" })];
 	assert.equal(lastBy(vm(), "local", hosts, uses)?.session, ann);
-	assert.equal(lastBy(vm(), "local", hosts, uses)?.at, NOW - 9 * MINUTE, "ssh named no host, and two have the VM");
+	assert.equal(
+		lastBy(vm(), "local", hosts, uses)?.at,
+		NOW - 9 * MINUTE,
+		"the call named no host, and two have the VM",
+	);
 	assert.equal(lastBy(vm(), "tower", hosts, uses)?.session, sam);
 	assert.equal(lastBy(vm({ name: "other" }), "local", hosts, uses), undefined);
 	const again = vm({ madeAt: NOW - 5 * MINUTE });

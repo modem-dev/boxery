@@ -12,7 +12,7 @@ const REMOTE_EVERY = 2 * 60_000;
 const FAILED_EVERY = 15 * 60_000;
 /** How long past its time a listing is still shown: a page opened again later says it is checking. */
 const STALE_AFTER = 2 * 60_000;
-const LOCAL_LIMIT = 10_000;
+export const LOCAL_LIMIT = 10_000;
 const REMOTE_LIMIT = 15_000;
 const SSH_LIMIT = 8_000;
 
