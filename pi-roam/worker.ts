@@ -94,11 +94,13 @@ export default defineFacet((host) => {
 			};
 			if (namedIn(call.name, call.arguments).length > 0) waiting.set(api.taskId, setTimeout(look, RUNS));
 		};
-		/** `made`: with the VMs the call makes, which are there only once it ended well. */
+		/** `made`: with the VMs the call makes, and may also work in, which are there for sure only once it ended well. */
 		const tell = async (made: boolean, ...[call, api, context]: Watched): Promise<undefined> => {
 			try {
-				const vms = namedIn(call.name, call.arguments)
-					.filter((each) => made || each.made !== true)
+				const all = namedIn(call.name, call.arguments);
+				const making = all.filter((each) => each.made === true);
+				const vms = all
+					.filter(({ vm, host }) => made || !making.some((each) => each.vm === vm && each.host === host))
 					.map(({ vm, host = "", cli = false }) => ({ vm, host, cli }));
 				const machine = machineOf(settings.value, api.conversationId);
 				if (vms.length === 0 || machine === undefined) return;

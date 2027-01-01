@@ -140,6 +140,7 @@ it("counts no call that never ran, and no VM whose making failed", async () => {
 		["bash", { command: "boxery run never ls", timeout: "soon" }],
 		["vm_bash", { vm: "never", command: "ls" }],
 		["bash", { command: "boxery new taken" }],
+		["bash", { command: "boxery new taken && boxery run taken make" }],
 		["bash", { command: "boxery new fresh" }],
 		["bash", { command: "boxery run demo false; false" }],
 	);
