@@ -123,6 +123,7 @@ const poolOf = (seen: Seen | null) => (seen?.kind === "listed" ? seen.pool : "un
 /** What is known of the chosen host, and what that means with `when`, in a line. */
 function seenLine(host: string, seen: Seen, when: When, t: Say): string {
 	if (seen.kind === "checking") return t("vmHostChecking", host);
+	if (seen.kind === "failed") return t("failed");
 	if (seen.kind === "gone") return seen.why === "boxery" ? t("missing") : t("vmHostGone", host);
 	if (when === "always" && seen.pool !== "no") return t("vmHostSkips", host);
 	if (when === "never" && seen.pool === "no") return t("vmHostNoVm", host);
@@ -164,6 +165,7 @@ export function VmHostSettings({ held, readOnly }: SettingsProps) {
 				)}
 			</RowList>
 			<ErrorLine text={action.error ?? others.error} />
+			{host === null && seen.kind === "failed" ? <RowNote>{t("failed")}</RowNote> : null}
 			<RowNote>{host === null ? t("vmHostUnset") : seenLine(host, seen, newVms.when, t)}</RowNote>
 			{host === null ? null : <NewVmsNotes when={newVms.when} />}
 			<RowNote>{t("overrideNote")}</RowNote>

@@ -24,15 +24,16 @@ export function guidance(host: string, seen: Seen, at: At, newVms: NewVms = NEW_
 		const why = seen.why === "boxery" ? "Boxery isn't installed on this device" : "Boxery no longer lists it";
 		return `The default host for heavy work (installs, builds, test suites, browsers) is \`${host}\`, but ${why}. When you have heavy work, tell the person once that this setting needs a look. Don't choose another host in its place yourself.`;
 	}
-	// Names on another machine are its own: a host that is only this device's can't be named there.
-	if (at.kind === "other" && seen.kind === "listed" && !seen.remote) return undefined;
+	// Names on another machine are its own: a host that is only this device's, or may be, can't be named there.
+	if (at.kind === "other" && (seen.kind !== "listed" || !seen.remote)) return undefined;
 	const there = at.kind === "other" && seen.kind === "listed" && isOne(at.name, seen.names);
-	const boxery = there ? "boxery" : `boxery --host ${host}`;
+	// What Boxery there calls its own machine is not known here, and without a name its default may be another host.
+	const boxery = `boxery --host ${there ? "HOST" : host}`;
 	const pool = seen.kind === "listed" ? seen.pool : "unknown";
 	return [
 		`Run heavy work (installs, builds, test suites, browsers) in a VM on the Boxery host \`${host}\`, never directly on this machine. That is the person's default: a machine or host they name wins. Light work (reading, editing, git) stays here, and so does work that needs macOS, this machine's kind of CPU, or files that may not leave it.`,
 		there
-			? "- This machine is that host, so its VMs are here: give `boxery` no `--host`. If it isn't on the PATH, try `bash -lc`."
+			? "- This machine is that host, so its VMs are here. Find its own name once with `boxery host ls`: the host whose destination is `local`. Write that name for HOST below, in every command (the `vm_*` tools: `host`); without it another host may be used. If none is listed, say so and ask the person to run `boxery setup local` on this machine; if several are, ask which to use. If `boxery` isn't on the PATH, try `bash -lc`."
 			: `- Give every command \`--host ${host}\` as below (the \`vm_*\` tools: \`host: "${host}"\`); without it another host may be used.${seen.kind === "listed" && at.kind === "device" ? ` If \`boxery\` isn't on the PATH, it is \`${seen.boxery}\`.` : ""}${at.kind === "other" ? ` If \`boxery host ls\` doesn't list \`${host}\` on this machine, treat it as out of reach.` : ""}`,
 		...vms(boxery, pool, newVms),
 		`- \`${boxery} sync NAME\` puts your checkout in the VM's \`~/project\`, and \`${boxery} run NAME COMMAND ARG...\` runs one command there; for \`cd\`, pipes or \`&&\`, use \`bash -c '...'\`.`,

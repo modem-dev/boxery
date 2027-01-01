@@ -90,7 +90,7 @@ Sessions are recorded from when you install this version, for a month. Agents ou
 - It only reads: `boxery host ls --json`, `boxery --host NAME ls --json` for each host, and `pool ls --json` on the host for heavy work. It never starts, stops or leases a VM.
 - It checks only while a page shows the button: this machine every 30 seconds, other hosts every 2 minutes, and another host that failed every 15 minutes. Refresh checks them all now.
 - Whether the host for heavy work has a pool is checked every 10 minutes while a session or page uses the setting, and 15 minutes after a failure. Until the first answer, agents are told to look for a pool themselves.
-- An agent on another machine is taken to be on the chosen host when Pi's name for that machine is the host's name, or the machine in its ssh address. It then gets commands without `--host`. On any other machine, that machine's own Boxery must list the host.
+- An agent on another machine is taken to be on the chosen host when Pi's name for that machine is the host's name, or the machine in its ssh address. It is then told to find what that machine's own Boxery calls itself (the host whose destination is `local`) and to name it, so Boxery must be set up there too, with `boxery setup local`. On any other machine, that machine's own Boxery must list the host.
 - A host that is this device itself applies only to agents on this device.
 - Editors of a place may change the setting there and see the hosts' names. Agents only read it.
 - When Tailscale SSH wants you to sign in again, the list links to its sign-in page.

@@ -130,3 +130,12 @@ it("offers no choice to a reader, or where it shows from above", async () => {
 		assert.ok(page.screen.queryByRole("combobox") === null);
 	}
 });
+
+it("says that Boxery couldn't list its hosts, chosen or not", async () => {
+	for (const host of ["tower", null]) {
+		await page?.close(context);
+		await open(host, { kind: "failed" });
+		await page.screen.findByText("Boxery couldn't list its hosts.");
+		assert.ok(page.screen.queryByText(/^Checking/) === null);
+	}
+});

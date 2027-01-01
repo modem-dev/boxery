@@ -32,6 +32,8 @@ export const Choice = union([HostName, nul()]);
  */
 export const Seen = union([
 	obj({ kind: lit("checking") }),
+	/** Boxery couldn't list its hosts, and hasn't yet since Pi started. */
+	obj({ kind: lit("failed") }),
 	/** Boxery isn't on this device, or no longer lists the host. */
 	obj({ kind: lit("gone"), why: oneOf("boxery", "host") }),
 	obj({

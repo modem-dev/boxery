@@ -76,7 +76,12 @@ it("gives an agent already on the host commands for that machine", () => {
 	for (const name of ["Tower", "tower.local"]) {
 		const text = told(listed(), { kind: "other", name });
 		assert.match(text, /This machine is that host/);
-		assert.match(text, /`boxery lease acquire/);
+		assert.match(text, /`boxery host ls`: the host whose destination is `local`/);
+		assert.match(text, /`boxery --host HOST lease acquire/);
+		assert.match(text, /`boxery --host HOST sync NAME`/);
+		assert.match(text, /ask the person to run `boxery setup local`/);
+		// Its default may be another host.
+		assert.doesNotMatch(text, /`boxery (?!host ls|setup|--host HOST )/);
 		assert.doesNotMatch(text, /--host tower|\/opt\/bin/);
 	}
 	const elsewhere = told(listed(), { kind: "other", name: "tower-2" });
@@ -101,7 +106,10 @@ it("tells the machine an agent works on by what the agents hold", () => {
 it("names this device's own host only to agents on this device", () => {
 	const own = listed({ remote: false, names: ["local"] });
 	assert.match(told(own, HERE, "local"), /boxery --host local lease acquire/);
-	assert.equal(guidance("local", own, { kind: "other", name: "tower" }), undefined);
+	for (const seen of [own, { kind: "checking" }, { kind: "failed" }] as const) {
+		assert.equal(guidance("local", seen, { kind: "other", name: "tower" }), undefined, "may be this device's own");
+		assert.match(told(seen, HERE, "local"), /--host local/);
+	}
 });
 
 it("sends no work to a host that is gone", () => {
@@ -123,6 +131,7 @@ const HOSTS = [
 it("knows a host by its other names too, and by its machine's", () => {
 	const facts: Facts = {
 		boxery: "/b",
+		failed: false,
 		hosts: [{ name: "lab", aliases: ["big"], destination: "ssh://me@tower.example.com:22" }],
 		pools: [{ host: "big", pool: false }],
 	};
@@ -135,6 +144,8 @@ it("knows a host by its other names too, and by its machine's", () => {
 	});
 	assert.deepEqual(seenOf("old", facts), { kind: "gone", why: "host" });
 	assert.deepEqual(seenOf("big", { ...facts, hosts: null }), { kind: "checking" });
+	assert.deepEqual(seenOf("big", { ...facts, hosts: null, failed: true }), { kind: "failed" });
+	assert.equal(seenOf("big", { ...facts, failed: true }).kind, "listed", "as last listed");
 	assert.deepEqual(seenOf("big", { ...facts, boxery: null }), { kind: "gone", why: "boxery" });
 });
 
@@ -168,4 +179,21 @@ it("keeps what it saw of a host that can't be reached, and leaves it alone for a
 	assert.equal(polled(), 2, "not asked again so soon after a failure");
 	assert.equal(await pool("gone"), "gone");
 	assert.ok(!asked.some((args) => args.includes("--host gone")));
+});
+
+it("says when Boxery can't list its hosts, until it can", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+	let answer = { ok: false, out: "", err: "host lab is not complete" };
+	const looker = new Looker(() => ({ boxery: "/b", run: async () => answer }));
+	const seen = async () => {
+		await looker.look("tower", () => {});
+		return seenOf("tower", looker.facts).kind;
+	};
+	assert.equal(await seen(), "failed");
+	answer = { ok: true, out: "no JSON", err: "" };
+	t.mock.timers.tick(61_000);
+	assert.equal(await seen(), "failed");
+	answer = { ok: true, out: JSON.stringify(HOSTS), err: "" };
+	t.mock.timers.tick(61_000);
+	assert.equal(await seen(), "listed");
 });

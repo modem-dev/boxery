@@ -30,6 +30,8 @@ const Facts = obj({
 	boxery: union([str(), nul()]),
 	/** Null until listed once; as last listed after a failure. */
 	hosts: union([arr(obj({ name: str(), aliases: arr(str()), destination: union([str(), nul()]) })), nul()]),
+	/** Whether the last try to list them failed. */
+	failed: bool(),
 	/** The hosts whose pool was seen, as last seen. */
 	pools: arr(obj({ host: str(), pool: bool() })),
 });
@@ -62,9 +64,9 @@ const changed = (now: NewVms, { when, wait, deleteDays }: Partial<{ [K in keyof 
 });
 
 /** What `facts` says of the chosen `name`. */
-export function seenOf(name: string, { boxery, hosts, pools }: Facts): Seen {
+export function seenOf(name: string, { boxery, hosts, failed, pools }: Facts): Seen {
 	if (boxery === null) return { kind: "gone", why: "boxery" };
-	if (hosts === null) return { kind: "checking" };
+	if (hosts === null) return { kind: failed ? "failed" : "checking" };
 	const host = hosts.find((each) => each.name === name || each.aliases.includes(name));
 	if (host === undefined) return { kind: "gone", why: "host" };
 	const pool = pools.find((each) => each.host === name)?.pool;
@@ -102,7 +104,7 @@ export class Looker {
 
 	constructor(find = found) {
 		this.#find = find;
-		this.#facts = { boxery: find()?.boxery ?? null, hosts: null, pools: [] };
+		this.#facts = { boxery: find()?.boxery ?? null, hosts: null, failed: false, pools: [] };
 	}
 
 	get facts(): Facts {
@@ -116,12 +118,15 @@ export class Looker {
 		if (now === undefined) return show(this.#facts);
 		const { run } = now;
 		await this.#once("", async () => {
-			const { ok, out } = await run(["host", "ls", "--json"], LOCAL_LIMIT);
-			if (ok)
-				this.#facts = {
-					...this.#facts,
-					hosts: hostsOf(out).map(({ name, aliases, destination }) => ({ name, aliases, destination })),
-				};
+			const hosts = await run(["host", "ls", "--json"], LOCAL_LIMIT)
+				.then(({ ok, out }) => (ok ? hostsOf(out) : undefined))
+				.catch(() => undefined);
+			this.#facts = {
+				...this.#facts,
+				failed: hosts === undefined,
+				hosts:
+					hosts?.map(({ name, aliases, destination }) => ({ name, aliases, destination })) ?? this.#facts.hosts,
+			};
 			return LISTED_FOR;
 		});
 		show(this.#facts);
@@ -202,7 +207,10 @@ export function serveVmHost(host: FacetHost<PiRoamPrincipal>): void {
 				seen: () =>
 					self.derive(
 						[chosen.value, known.facts],
-						([{ host }, facts]): Seen => (host === null ? { kind: "checking" } : seenOf(host, facts)),
+						([{ host }, facts]): Seen =>
+							host === null
+								? { kind: facts.hosts === null && facts.failed ? "failed" : "checking" }
+								: seenOf(host, facts),
 					),
 				choices: () => self.derive([known.facts], ([{ hosts }]) => hosts?.map(({ name }) => name) ?? null),
 				newVms: () => newVms.value,
