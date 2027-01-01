@@ -121,6 +121,9 @@ test("madeBy: the agent beside user@machine, with its label or its session's sta
 	assert.equal(core.madeBy({ created_by: "ben@mac via pi", agent: agent({ name: "pi", session: "0199c0de-1a2b" }) }), "ben@mac via pi (0199c0de)");
 	assert.equal(core.madeBy({ created_by: "ben@mac", agent: agent({ name: "pi", session: "s", label: "login bug", later: true }) }), "ben@mac via pi (login bug)");
 	assert.equal(core.madeBy({ created_by: null, agent: agent({ name: "codex" }) }), "via codex");
+	const replaced = { created_by: "ben@mac via pi", agent: agent({ name: "codex", session: "thread-9-x", later: true }) };
+	assert.equal(core.madeBy(replaced), "ben@mac via codex (thread-9)", "set-agent --replace: never the old agent with the new one's session");
+	assert.equal(core.madeBy({ ...replaced, agent: agent({ session: "thread-9-x", later: true }) }), "ben@mac (thread-9)");
 });
 
 test("autoDeleteText: when a VM is due; nothing for one that is kept", () => {

@@ -224,7 +224,8 @@ async function main(argv) {
 		if (command === "__dispatch") {
 			const [cmd, ...rest] = args;
 			if (!Object.hasOwn(MUTATING, cmd)) fail(`not a lifecycle command: ${cmd}`);
-			for (const name of resources(cmd, rest)) clearStopped(rt.db(), name); // in use: its auto-delete time starts over
+			// in use: its auto-delete time starts over (saying who made it is no use)
+			if (cmd !== "set-agent") for (const name of resources(cmd, rest)) clearStopped(rt.db(), name);
 			return await MUTATING[cmd](rt, rest);
 		}
 		if (command === "__call") {

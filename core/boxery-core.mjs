@@ -1202,9 +1202,11 @@ export function autoDeleteText(a, now = Date.now() / 1000) {
 /** Who made a VM, for ls: "ann@mac via pi (login bug)", its label or the start of the session's id in brackets.
  *  @param {Pick<VmInfo, "created_by" | "agent">} vm */
 export function madeBy({ created_by, agent }) {
-	const via = agent?.name && !created_by?.includes(" via ") ? `via ${agent.name}` : "";
+	// The agent's record is the later word: created_by keeps the name it was made with.
+	const by = agent?.name || agent?.later ? created_by?.replace(/ via .*$/, "") : created_by;
+	const via = agent?.name ? `via ${agent.name}` : "";
 	const which = agent?.label ?? agent?.session?.slice(0, 8);
-	return [created_by, via, which && `(${which})`].filter(Boolean).join(" ") || "-";
+	return [by, via, which && `(${which})`].filter(Boolean).join(" ") || "-";
 }
 
 /** Human-readable table for tools and /vm ls. @param {VmInfo[]} vms */
