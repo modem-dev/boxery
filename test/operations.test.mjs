@@ -500,6 +500,10 @@ it("auto-delete: using the VM starts its time over, even when no reaper ran mean
 		await ok(use);
 		assert.equal((await autoDeleteOf("temp")).stopped_since, null, use[0]);
 	}
+	db.prepare("UPDATE vm_records SET stopped_since = 1, stopped_seen = ? WHERE name = 'temp'").run(epoch());
+	await ok(["set-agent", "temp", "--label", "login bug"]);
+	assert.equal((await autoDeleteOf("temp")).stopped_since, 1, "a label is no use of the VM");
+	await ok(["start", "temp"]);
 	await ok(["stop", "temp"]);
 	await ok(["reap"]);
 	assert.ok(vmDir("temp"));

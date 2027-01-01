@@ -39,11 +39,11 @@ export function checkTarget(t) {
 export const localHostBin = (hostBin, home) => (hostBin.startsWith("~/") ? `${home}/${hostBin.slice(2)}` : hostBin);
 const profileArgs = (/** @type {Target} */ t) => (t.hostProfile ? ` --profile ${t.hostProfile}` : "");
 /** The command ssh sends to a remote host for boxery-host ARGS. cli: how the person ran boxery, which the
- *  host's hints name (BOXERY_CLI: controller/lib.mjs invokedAs). by: who is making a VM, which the host
- *  records (BOXERY_BY: core/profile.mjs creatorLabel). A host that predates either ignores it.
- *  @param {Target} t @param {string[]} args @param {string} [cli] @param {string} [by] */
-export const remoteCommand = (t, args, cli, by) => {
-	const env = [cli ? `BOXERY_CLI=${literal(cli)}` : "", by ? `BOXERY_BY=${literal(by)}` : ""].filter(Boolean);
+ *  host's hints name (BOXERY_CLI: controller/lib.mjs invokedAs). maker: who is making a VM, which the
+ *  host records (BOXERY_BY and the rest: core/profile.mjs makerEnv). A host that predates one ignores it.
+ *  @param {Target} t @param {string[]} args @param {string} [cli] @param {Record<string, string>} [maker] */
+export const remoteCommand = (t, args, cli, maker = {}) => {
+	const env = Object.entries({ BOXERY_CLI: cli, ...maker }).flatMap(([k, v]) => (v ? [`${k}=${literal(v)}`] : []));
 	return `exec ${env.length ? `env ${env.join(" ")} ` : ""}${remotePath(t.hostBin)}${profileArgs(t)} ${literalArgs(args)}`;
 };
 

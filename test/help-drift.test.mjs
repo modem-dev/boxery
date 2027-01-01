@@ -135,6 +135,7 @@ const HOST_PARSED_IN = {
 	profiles: [["host/setup.mjs", "profiles"]],
 	new: [["host/vms.mjs", "parseNewArgs"]], fork: [["host/vms.mjs", "fork"]], resize: [["host/vms.mjs", "resize"]],
 	ls: [["host/cli.mjs", "ls"]], shapes: [["host/cli.mjs", "shapes"]], snaps: [["host/cli.mjs", "snaps"]], images: [["host/cli.mjs", "images"]],
+	"set-agent": [["host/vm-agent.mjs", "setAgent"]],
 	patch: [["host/patch.mjs", "parsePatchArgs"]], pin: [["host/hostkeys.mjs", "pin"]],
 	"edge-set": [["host/pool.mjs", "edgeSet"]],
 	pool: [["host/pool.mjs", "poolLs"], ["host/pool.mjs", "poolRm"]],

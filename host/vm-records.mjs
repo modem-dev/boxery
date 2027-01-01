@@ -5,6 +5,7 @@
 // - size: {shape, cpus, mem, disk}, so forks and `ls` know it. shape null = custom (size flags, resize, or a backend that gave other CPUs or memory).
 // - created_at, created_by: when it was made (unix seconds) and by whom (the controller's BOXERY_BY:
 //   user@machine, "via CLIENT" for an agent). null for VMs made before they were recorded.
+// - agent: which agent made it, and in which session (vm-agent.mjs), as JSON.
 // - auto_delete_days: remove the VM once it has been stopped this long (auto-delete.mjs); null = keep it.
 //   stopped_since: since when it counts as stopped (unix seconds), null while it isn't; stopped_seen: when
 //   the reaper last saw it so.
@@ -16,17 +17,19 @@
 import { rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { DEFAULT_OS, guestOs } from "../guests/index.mjs";
+import { parseAgent } from "./vm-agent.mjs";
 /** @import { DatabaseSync } from "node:sqlite" */
 /** @import { ShapeInput, ShapeRecord } from "./shapes.mjs" */
+/** @import { VmAgent } from "./vm-agent.mjs" */
 
 /** @typedef {"desktop" | "headless"} VmKind */
-/** @typedef {{ kind: VmKind, os: string, size: ShapeRecord | null, created_at: number | null, created_by: string | null, auto_delete_days: number | null, stopped_since: number | null }} VmRecord */
-/** @typedef {{ name: string, kind: VmKind, os: string, shape: string | null, cpus: number | null, mem: number | null, disk: number | null, created_at: number | null, created_by: string | null, auto_delete_days: number | null, stopped_since: number | null }} Row */
+/** @typedef {{ kind: VmKind, os: string, size: ShapeRecord | null, created_at: number | null, created_by: string | null, agent: VmAgent | null, auto_delete_days: number | null, stopped_since: number | null }} VmRecord */
+/** @typedef {{ name: string, kind: VmKind, os: string, shape: string | null, cpus: number | null, mem: number | null, disk: number | null, created_at: number | null, created_by: string | null, agent: string | null, auto_delete_days: number | null, stopped_since: number | null }} Row */
 
 /** @param {Row} r @returns {VmRecord} */
 const toRecord = (r) => ({ kind: r.kind, os: r.os,
 	size: r.cpus == null ? null : { shape: r.shape, cpus: r.cpus, mem: /** @type {number} */ (r.mem), disk: /** @type {number} */ (r.disk) },
-	created_at: r.created_at ?? null, created_by: r.created_by ?? null,
+	created_at: r.created_at ?? null, created_by: r.created_by ?? null, agent: parseAgent(r.agent),
 	auto_delete_days: r.auto_delete_days ?? null, stopped_since: r.stopped_since ?? null });
 /** shape, cpus, mem, disk as stored @param {ShapeInput | null} s @returns {[string | null, number | null, number | null, number | null]} */
 const sizeCols = (s) => (s ? [s.shape || null, Number(s.cpus), Number(s.mem), Number(s.disk)] : [null, null, null, null]);
@@ -37,7 +40,7 @@ const UPSERT_SIZE = `INSERT INTO vm_records (name, kind, os, shape, cpus, mem, d
 /** NAME's record (the defaults without one). @param {DatabaseSync} db @param {string} name @returns {VmRecord} */
 export function vmRecord(db, name) {
 	const r = /** @type {Row | undefined} */ (db.prepare("SELECT * FROM vm_records WHERE name = ?").get(name));
-	return r ? toRecord(r) : { kind: "desktop", os: DEFAULT_OS, size: null, created_at: null, created_by: null, auto_delete_days: null, stopped_since: null };
+	return r ? toRecord(r) : { kind: "desktop", os: DEFAULT_OS, size: null, created_at: null, created_by: null, agent: null, auto_delete_days: null, stopped_since: null };
 }
 /** {NAME: record} for VMs with a row (ls). @param {DatabaseSync} db @returns {Record<string, VmRecord>} */
 export function vmRecords(db) {
@@ -52,11 +55,16 @@ export function inheritedType(db, image) {
 }
 /** A new VM's record, replacing any (ls may have recorded a size while the VM was being made).
  *  size null: none (the backend manages it). created_at defaults to now. @param {DatabaseSync} db @param {string} name
- *  @param {{ kind: VmKind, os: string, size: ShapeInput | null, created_at?: number, created_by?: string | null, auto_delete_days?: number | null }} record */
-export function createVmRecord(db, name, { kind, os, size, created_at = Math.floor(Date.now() / 1000), created_by = null, auto_delete_days = null }) {
+ *  @param {{ kind: VmKind, os: string, size: ShapeInput | null, created_at?: number, created_by?: string | null, agent?: VmAgent | null, auto_delete_days?: number | null }} record */
+export function createVmRecord(db, name, { kind, os, size, created_at = Math.floor(Date.now() / 1000), created_by = null, agent = null, auto_delete_days = null }) {
 	guestOs(os);
-	db.prepare("INSERT OR REPLACE INTO vm_records (name, kind, os, shape, cpus, mem, disk, created_at, created_by, auto_delete_days) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-		.run(name, kind, os, ...sizeCols(size), created_at, created_by, auto_delete_days);
+	db.prepare("INSERT OR REPLACE INTO vm_records (name, kind, os, shape, cpus, mem, disk, created_at, created_by, agent, auto_delete_days) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+		.run(name, kind, os, ...sizeCols(size), created_at, created_by, agent && JSON.stringify(agent), auto_delete_days);
+}
+/** Which agent made NAME (set-agent); null: none known. @param {DatabaseSync} db @param {string} name @param {VmAgent | null} agent */
+export function setVmAgent(db, name, agent) {
+	db.prepare(`INSERT INTO vm_records (name, kind, os, agent) VALUES (?, 'desktop', '${DEFAULT_OS}', ?)
+		ON CONFLICT (name) DO UPDATE SET agent = excluded.agent`).run(name, agent && JSON.stringify(agent));
 }
 /** Turn NAME's auto-delete on (DAYS) or off (null). Its time starts over. @param {DatabaseSync} db @param {string} name @param {number | null} days */
 export function setAutoDelete(db, name, days) {

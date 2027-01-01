@@ -22,10 +22,12 @@ exec sh -c "$*"
 chmodSync(path.join(bin, "ssh"), 0o755);
 // boxery-host: records argv (one per line), echoes stdin back, exits with $EXIT.
 const hostbin = path.join(dir, "host bin's");
-writeFileSync(hostbin, `#!/bin/sh\nfor a; do printf 'arg[%s]\\n' "$a"; done >> ${JSON.stringify(calls)}\n[ -z "$STUB_ENV" ] || echo "env $STUB_ENV" >> ${JSON.stringify(calls)}\n[ -z "$BOXERY_BY" ] || echo "by $BOXERY_BY" >> ${JSON.stringify(calls)}\n[ "$1" != --profile ] || shift 2\ncase "$1" in help) echo '  known-hosts NAME' ;; fail) echo 'it broke' >&2; exit 3 ;; sleepy) exec sleep 10 ;; daemon) (sleep 3; :) & echo started ;; slowtail) echo first; (sleep 0.5; echo late) & ;; chatty) echo started; (i=0; while [ $i -lt 50 ]; do echo noise; sleep 0.3; i=$((i + 1)); done) & ;; *) cat ;; esac\n`);
+writeFileSync(hostbin, `#!/bin/sh\nfor a; do printf 'arg[%s]\\n' "$a"; done >> ${JSON.stringify(calls)}\n[ -z "$STUB_ENV" ] || echo "env $STUB_ENV" >> ${JSON.stringify(calls)}\n[ -z "$BOXERY_BY" ] || echo "by $BOXERY_BY" >> ${JSON.stringify(calls)}\n[ -z "$BOXERY_SESSION" ] || echo "agent $BOXERY_AGENT $BOXERY_SESSION $BOXERY_LABEL" >> ${JSON.stringify(calls)}\n[ "$1" != --profile ] || shift 2\ncase "$1" in help) echo '  known-hosts NAME' ;; fail) echo 'it broke' >&2; exit 3 ;; sleepy) exec sleep 10 ;; daemon) (sleep 3; :) & echo started ;; slowtail) echo first; (sleep 0.5; echo late) & ;; chatty) echo started; (i=0; while [ $i -lt 50 ]; do echo noise; sleep 0.3; i=$((i + 1)); done) & ;; *) cat ;; esac\n`);
 chmodSync(hostbin, 0o755);
 process.env.PATH = `${bin}:${process.env.PATH}`;
 process.env.BOXERY_HOME = home;
+// (an agent running these tests sets its own)
+for (const k of Object.keys(process.env)) if (/^(PI_|CLAUDE|CODEX_|BOXERY_(AGENT|SESSION|LABEL)$)/.test(k)) delete process.env[k];
 const core = await import("../core/boxery-core.mjs");
 const P = await import("../core/profile.mjs");
 const host = core.resolveHost("test");
@@ -82,6 +84,9 @@ test("new and fork tell the host who is making the VM: user@machine, via the age
 	await P.hostRun(["ls"], { host, input: "" });
 	assert.deepEqual(log(), ["arg[new]", "arg[a]", `by ${me}`, "arg[ls]"], "only commands that make VMs carry it");
 	rmSync(calls, { force: true });
+	await P.withMaker({ agent: "pi", session: "s1", label: "it's $(x)" }, () => P.hostRun(["new", "a"], { host, input: "" }));
+	assert.deepEqual(log(), ["arg[new]", "arg[a]", `by ${me} via pi`, "agent pi s1 it's $(x)"]);
+	rmSync(calls, { force: true });
 	P.setClient("pi");
 	try {
 		assert.equal(P.creatorLabel(), `${me} via pi`);
@@ -95,8 +100,27 @@ test("new and fork tell the host who is making the VM: user@machine, via the age
 	rmSync(calls, { force: true });
 	const HOME = process.env.HOME;
 	process.env.HOME = path.join(dir, "rhome");
-	try { await P.withClient("codex", () => P.hostRun(["new", "c"], { host, input: "" })); } finally { process.env.HOME = HOME; }
-	assert.deepEqual(log(), ["ssh-dest u@h", "arg[new]", "arg[c]", `by ${me} via codex`]);
+	try { await P.withMaker({ agent: "codex", session: "t1", label: "it's $(x)" }, () => P.hostRun(["new", "c"], { host, input: "" })); } finally { process.env.HOME = HOME; }
+	assert.deepEqual(log(), ["ssh-dest u@h", "arg[new]", "arg[c]", `by ${me} via codex`, "agent codex t1 it's $(x)"]);
+});
+
+test("makerAgent: told, then BOXERY_*, then the client, then what an agent's shell sets; never half of each, never a guess", () => {
+	const who = (env = {}) => { const { name, session, label } = P.makerAgent(env); return [name, session, label]; };
+	assert.deepEqual(who(), ["", "", ""], "a person at a terminal");
+	assert.deepEqual(who({ PI_SESSION_ID: "p1", PI_CODING_AGENT: "true" }), ["pi", "p1", ""]);
+	assert.deepEqual(who({ CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: "c1" }), ["claude-code", "c1", ""]);
+	assert.deepEqual(who({ CODEX_THREAD_ID: "t1" }), ["codex", "t1", ""]);
+	assert.deepEqual(who({ PI_CODING_AGENT: "true" }), ["pi", "", ""], "an older pi: no session");
+	assert.deepEqual(who({ PI_SESSION_ID: "p1", CLAUDECODE: "1" }), ["", "", ""], "one agent started by another: which one can't be told");
+	const env = { PI_SESSION_ID: "p1", BOXERY_AGENT: "pi-roam", BOXERY_SESSION: "r1" };
+	assert.deepEqual(who(env), ["pi-roam", "r1", ""]);
+	assert.deepEqual(P.withMaker({ agent: "mine" }, () => who(env)), ["mine", "", ""], "told: whole, without another's session");
+	assert.deepEqual(P.withMaker({ label: "login bug" }, () => who({ ...env, BOXERY_LABEL: "x" })), ["pi-roam", "r1", "login bug"], "a label alone keeps who was detected");
+	assert.deepEqual(P.withClient("claude-code", () => who({ PI_SESSION_ID: "p1" })), ["claude-code", "", ""], "the client, not who started its server");
+	assert.deepEqual(who({ BOXERY_SESSION: "a b" }), ["", "", ""], "not an id: dropped");
+	assert.throws(() => P.withMaker({ session: "a b" }, () => {}), /invalid session id/);
+	P.setClient("pi", "p2");
+	try { assert.deepEqual(who({ CLAUDECODE: "1" }), ["pi", "p2", ""]); } finally { P.setClient(""); }
 });
 
 test("runTool runs a call as its session's agent client (MCP clientInfo)", async () => {

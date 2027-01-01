@@ -36,9 +36,15 @@ const grants = () => import("./grants.mjs");
 /** @typedef {(s: Selected, args: string[], how: Dispatch) => Promise<unknown>} Command */
 // (Commands are typed one by one below: their returns are void.)
 
+// --agent, --session, --label: which agent makes a VM (new, fork), or made it (set-agent).
+/** Read flag A's value V into MAKER. @param {Record<string, string>} maker @param {string} a @param {string | undefined} v */
+const addMaker = (maker, a, v) => { maker[a.slice(2)] = v ?? die(`${a} needs a value`, USAGE); };
+
 /** new NAME [--shape S] [--cpus N --mem MiB --disk GiB] [--from IMAGE] [--headless [--layers L,...]] [--grant SPEC]... [--agent-forward] @param {Selected} s @param {string[]} args @returns {Promise<void>} */
 async function cmdNew(s, args) {
 	let name = "", from = null, headless = false, layers = null, autoDelete = false;
+	/** @type {Record<string, string>} */
+	const maker = {};
 	/** @type {Record<string, string>} */
 	const size = {};
 	/** @type {string[]} */
@@ -47,6 +53,7 @@ async function cmdNew(s, args) {
 		const a = args[i], v = args[i + 1];
 		if (a === "--from") { if (v == null) die("--from needs a value", USAGE); if (!/^[a-z][a-z0-9-]{0,30}@[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(v ?? "")) die(`invalid image name: ${v ?? ""} (use VM@SNAP)`); from = v; i++; }
 		else if (a === "--grant") { if (v == null) die("--grant needs a value", USAGE); specs.push(v); i++; }
+		else if (["--agent", "--session", "--label"].includes(a)) { addMaker(maker, a, v); i++; }
 		else if (a === "--agent-forward") specs.push("ssh-agent");
 		else if (a === "--headless") headless = true;
 		else if (a === "--auto-delete") autoDelete = true;
@@ -59,12 +66,14 @@ async function cmdNew(s, args) {
 	needVm(name);
 	// Validate and approve the whole batch before creating anything.
 	const approved = specs.length ? await (await grants()).confirm(s, name, specs) : [];
-	await lc(() => lifecycle.newVm(name, { ...size, from, headless, layers, autoDelete, grants: approved }, passthrough()));
+	await lc(() => lifecycle.newVm(name, { ...size, from, headless, layers, autoDelete, maker, grants: approved }, passthrough()));
 }
 
 /** fork SRC DST... [--shape S] [--cpus N --mem MiB --disk GiB] [--grants] @param {Selected} s @param {string[]} args @returns {Promise<void>} */
 async function cmdFork(s, args) {
 	let src = "", copyGrants = false;
+	/** @type {Record<string, string>} */
+	const maker = {};
 	/** @type {string[]} */
 	const dsts = [];
 	/** @type {Record<string, string>} */
@@ -73,6 +82,7 @@ async function cmdFork(s, args) {
 		const a = args[i], v = args[i + 1];
 		if (["--cpus", "--mem", "--disk"].includes(a)) { if (v == null) die(`${a} needs a value`, USAGE); if (!/^[0-9]+$/.test(v)) die(`${a} must be a number`); size[a.slice(2)] = v; i++; }
 		else if (a === "--shape") { if (v == null) die("--shape needs a value", USAGE); if (!VALID_VM.test(v)) die(`invalid shape name: ${v}`); size.shape = v; i++; }
+		else if (["--agent", "--session", "--label"].includes(a)) { addMaker(maker, a, v); i++; }
 		else if (a === "--grants") copyGrants = true;
 		else if (a.startsWith("-")) die(`unknown flag ${a}`, USAGE);
 		else { needVm(a); if (!src) src = a; else dsts.push(a); }
@@ -80,7 +90,7 @@ async function cmdFork(s, args) {
 	if (!src || !dsts.length) usage("fork");
 	const g = await grants();
 	const approved = copyGrants ? await g.confirmCopy(s, src, dsts) : [];
-	await lc(() => lifecycle.forkVm(src, dsts, { ...size, grants: approved }, passthrough()));
+	await lc(() => lifecycle.forkVm(src, dsts, { ...size, maker, grants: approved }, passthrough()));
 }
 
 /** patch NAME|--all [--wait S] @param {Selected} s @param {string[]} args @returns {Promise<void>} */
@@ -345,6 +355,7 @@ const JSON_FLAG = /** @type {[string, string]} */ (["--json", "Print JSON (field
 // Captures differ by backend (#219; backends/index.mjs, diskSnapshots).
 const CAPTURE_NOTE = "Most backends capture a running VM live (libvirt and cloud-hypervisor in about a second, exe.dev in about 12 s); Lima stops it and starts it again (about 10 s on vz), so its processes, tmux sessions and jobs end.";
 const SIZE_FLAGS = /** @type {[string, string][]} */ ([["--shape S", "A size from boxery shapes"], ["--cpus N", "CPUs"], ["--mem MiB", "Memory, in MiB"], ["--disk GiB", "Disk, in GiB"]]);
+const AGENT_FLAGS = /** @type {[string, string][]} */ ([["--agent NAME", "The agent making it, such as pi or codex (default: detected, see boxery set-agent)"], ["--session ID", "Its session's id"], ["--label TEXT", "A few words for people, up to 80 characters; everyone who can list the host's VMs sees them"]]);
 const HOST_MGMT = "--host does not apply to host management";
 const RUN_RULES = "Arguments are passed exactly as given, like docker exec: quotes, $, ~, globs and ; are not re-parsed in the VM. For pipes, &&, ~ or $VAR, run a shell: bash -c '...'.";
 
@@ -404,7 +415,7 @@ export const COMMANDS = {
 	ls: {
 		help: {
 			group: "vms", summary: "list VMs: every host's, a section each (--host NAME: one)", usage: ["ls [--json] [--refresh] [--running]"],
-			details: ["One header for every host's rows. CONNECTED is when a VM last got a new ssh connection and CREATED BY who made it (user@machine, or user@machine via CLIENT for an agent): together they show VMs nobody uses any more. STATUS says what is worth knowing about a VM: its pool lease, when it will be auto-deleted, outdated guest software (see boxery patch) and grants. Notes come after the table, on stderr; a host that can't be reached fails ls once the others are listed. --json lists one host."],
+			details: ["One header for every host's rows. CONNECTED is when a VM last got a new ssh connection and CREATED BY who made it (user@machine, and for an agent via its name, with its label or the start of its session id): together they show VMs nobody uses any more. STATUS says what is worth knowing about a VM: its pool lease, when it will be auto-deleted, outdated guest software (see boxery patch) and grants. Notes come after the table, on stderr; a host that can't be reached fails ls once the others are listed. --json lists one host."],
 			flags: [JSON_FLAG, ["--refresh", "Read the guest software record from each running VM first"], ["--running", "Only running VMs"]],
 			examples: [["Every host's VMs", "boxery ls"], ["One host's running VMs", "boxery --host hornet ls --running"]],
 			seeAlso: ["patch", "host"], docs: "cli.md#lifecycle",
@@ -415,8 +426,8 @@ export const COMMANDS = {
 	list: { alias: "ls" },
 	new: {
 		help: {
-			group: "vms", summary: "create a VM", usage: ["new NAME [--shape S] [--cpus N --mem MiB --disk GiB] [--headless [--layers L,...]] [--auto-delete] [--grant SPEC]... [--agent-forward]", "new NAME --from VM@SNAP"],
-			flags: [...SIZE_FLAGS, ["--headless", "No desktop (shell and agents only); needs no build-base"], ["--layers L,...", "Extra image layers for a headless VM (github-runner)"], ["--from VM@SNAP", "Start from a snapshot (boxery snapshot images lists them)"], ["--auto-delete", "Delete it once it has been stopped for 7 days (default: keep it)"], ["--grant SPEC", "Grant access at creation (asks first; see boxery access grant)"], ["--agent-forward", "Same as --grant ssh-agent"]],
+			group: "vms", summary: "create a VM", usage: ["new NAME [--shape S] [--cpus N --mem MiB --disk GiB] [--headless [--layers L,...]] [--auto-delete] [--grant SPEC]... [--agent-forward] [--agent NAME] [--session ID] [--label TEXT]", "new NAME --from VM@SNAP"],
+			flags: [...SIZE_FLAGS, ["--headless", "No desktop (shell and agents only); needs no build-base"], ["--layers L,...", "Extra image layers for a headless VM (github-runner)"], ["--from VM@SNAP", "Start from a snapshot (boxery snapshot images lists them)"], ["--auto-delete", "Delete it once it has been stopped for 7 days (default: keep it)"], ["--grant SPEC", "Grant access at creation (asks first; see boxery access grant)"], ["--agent-forward", "Same as --grant ssh-agent"], ...AGENT_FLAGS],
 			examples: [["A desktop VM", "boxery new demo"], ["A larger, headless one", "boxery new ci-1 --headless --shape large"], ["A GitHub Actions runner VM", "boxery new runner-1 --headless --layers github-runner"], ["A throwaway one", "boxery new try-1 --headless --auto-delete"]],
 			seeAlso: ["shapes", "fork", "auto-delete", "rm"], docs: "cli.md#lifecycle",
 		},
@@ -451,6 +462,29 @@ export const COMMANDS = {
 			await lc(() => lifecycle.autoDeleteVm(n, days == null ? null : days === "off" ? 0 : Number(days), passthrough()));
 		},
 	},
+	"set-agent": {
+		help: {
+			group: "vms", summary: "say which agent and session made a VM, or label it", usage: ["set-agent NAME [--agent NAME] [--session ID] [--label TEXT] [--replace]"],
+			details: ["new and fork record this by themselves when pi, Claude Code or Codex runs them; use this for a VM made before, or to change its label. An agent or session that is recorded already changes only with --replace. When the VM was made and by which user@machine never changes."],
+			flags: [["--agent NAME", "The agent, such as pi, claude-code or codex"], AGENT_FLAGS[1], AGENT_FLAGS[2], ["--replace", "Change an agent or session that is recorded already"]],
+			examples: [["Name the pi session that made demo", "boxery set-agent demo --agent pi --session 0199c0de-1a2b-7c3d-8e4f-5a6b7c8d9ea0"], ["Say what demo is for", "boxery set-agent demo --label 'login bug'"]],
+			seeAlso: ["ls", "new"], docs: "cli.md#who-made-a-vm",
+		},
+		run: async (s, [n, ...rest]) => {
+			needHost(s); needVm(n);
+			/** @type {Record<string, string>} */
+			const maker = {};
+			let replace = false;
+			for (let i = 0; i < rest.length; i++) {
+				const a = rest[i];
+				if (a === "--replace") replace = true;
+				else if (["--agent", "--session", "--label"].includes(a)) addMaker(maker, a, rest[++i]);
+				else usage("set-agent");
+			}
+			if (!Object.keys(maker).length) usage("set-agent");
+			await lc(() => lifecycle.setAgent(n, { ...maker, replace }, passthrough()));
+		},
+	},
 	resize: {
 		help: {
 			group: "vms", summary: "change a VM's size (restarts it if running; disk only grows)", usage: ["resize NAME [--cpus N] [--mem MiB] [--disk GiB]"],
@@ -473,9 +507,9 @@ export const COMMANDS = {
 	},
 	fork: {
 		help: {
-			group: "vms", summary: "copy a VM (running or not) into new VMs, ~10 s", usage: ["fork SRC DST... [--grants] [--shape S] [--cpus N --mem MiB --disk GiB]"],
+			group: "vms", summary: "copy a VM (running or not) into new VMs, ~10 s", usage: ["fork SRC DST... [--grants] [--shape S] [--cpus N --mem MiB --disk GiB] [--agent NAME] [--session ID] [--label TEXT]"],
 			details: ["Each fork has SRC's disk (not its processes) with its own hostname, LLM token, ssh keys and network identity, and SRC's size unless --shape or size flags say otherwise.", CAPTURE_NOTE],
-			flags: [["--grants", "Give the forks SRC's grants too (asks for each)"], ...SIZE_FLAGS],
+			flags: [["--grants", "Give the forks SRC's grants too (asks for each)"], ...SIZE_FLAGS, ...AGENT_FLAGS],
 			examples: [["Two copies to try two approaches", "boxery fork demo try-a try-b"]], seeAlso: ["snapshot create", "new"], docs: "cli.md#snapshots-and-forks",
 		},
 		status: { vm: true },

@@ -83,6 +83,18 @@ describe("pi extension", { skip: !canLoad && "needs Node >= 22.18 (TypeScript st
 		assert.match(notes.at(-1)[0], /usage: \/vm grant llm:PROVIDER/);
 	});
 
+	it("VMs made here are recorded with pi's session, also after it changes", async () => {
+		const { makerAgent, setClient } = await import("../core/profile.mjs");
+		const { handlers } = await load();
+		try {
+			assert.deepEqual(makerAgent({}), { name: "pi", session: "", label: "" });
+			for (const id of ["01a2-one", "01a2-two"]) {
+				await handlers.get("session_start")({ reason: "resume" }, { ui: {}, sessionManager: { getBranch: () => [], getSessionId: () => id } });
+				assert.deepEqual(makerAgent({}), { name: "pi", session: id, label: "" });
+			}
+		} finally { setClient(""); }
+	});
+
 	it("--vm-grant requires pi's dialog, including in print mode", async () => {
 		for (const answer of [false, true]) {
 			const ext = await load({ vm: "demo", "vm-grant": "ssh-agent" });

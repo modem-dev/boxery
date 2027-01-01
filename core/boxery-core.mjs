@@ -49,7 +49,8 @@ export { q } from "./shell.mjs";
 /** vm_grant arguments. @typedef {{ spec?: unknown, readonly?: boolean, reason?: unknown }} GrantRequestArgs */
 /** @typedef {"accept" | "decline" | "cancel"} ApprovalAnswer */
 /** @typedef {(message: string) => Promise<ApprovalAnswer | string>} Approve */
-/** A VM as `boxery ls --json` lists it (docs/cli.md); `addr` is from hosts before ssh_addr. @typedef {{ name: string, state?: string | null, ssh_addr?: string | null, addr?: string | null, disk_size?: number | null, disk_used?: number | null, tunnel?: string | null, lease?: { state?: string, [k: string]: any } | null, shape?: string | null, cpus?: number | null, mem?: number | null, desktop?: boolean, os?: string, grants?: Grant[], guest?: GuestInfo, created_at?: number | null, created_by?: string | null, last_connected_at?: number | null, auto_delete?: AutoDelete | null }} VmInfo */
+/** A VM as `boxery ls --json` lists it (docs/cli.md); `addr` is from hosts before ssh_addr. @typedef {{ name: string, state?: string | null, ssh_addr?: string | null, addr?: string | null, disk_size?: number | null, disk_used?: number | null, tunnel?: string | null, lease?: { state?: string, [k: string]: any } | null, shape?: string | null, cpus?: number | null, mem?: number | null, desktop?: boolean, os?: string, grants?: Grant[], guest?: GuestInfo, created_at?: number | null, created_by?: string | null, agent?: VmAgent | null, last_connected_at?: number | null, auto_delete?: AutoDelete | null }} VmInfo */
+/** ls --json's agent: which agent made the VM (later: said with set-agent, not recorded then). @typedef {{ name: string | null, session: string | null, label: string | null, later: boolean }} VmAgent */
 /** ls --json's auto_delete: the VM is deleted at deletes_at, null while it isn't stopped. @typedef {{ days: number, stopped_since: number | null, deletes_at: number | null }} AutoDelete */
 /** Guest software status from the host's build records (docs/cli.md, `guest`). @typedef {{ status: string, reasons?: string[], built_at?: string | null, age_days?: number | null, [k: string]: any }} GuestInfo */
 /** @typedef {{ cpus: number, mem: number, disk: number }} Shape */
@@ -58,7 +59,7 @@ export { q } from "./shell.mjs";
 /** @typedef {{ image: string, created?: string | null, size?: string | number | null, age_days?: number | null, guest?: GuestInfo }} ImageInfo */
 /** @typedef {{ version: string, describe?: string }} VersionInfo */
 /** @typedef {{ controller: VersionInfo, host: (VersionInfo & { name: string, install: string }) | null, behind?: boolean }} Versions */
-/** vm_manage arguments. @typedef {{ action?: string, vm?: string | null, snapshot?: string, to?: string | string[], shape?: string | null, from?: string, cpus?: number, mem?: number, disk?: number, headless?: boolean, autoDelete?: boolean, days?: number, [k: string]: unknown }} ManageArgs */
+/** vm_manage arguments. @typedef {{ action?: string, vm?: string | null, snapshot?: string, to?: string | string[], shape?: string | null, from?: string, cpus?: number, mem?: number, disk?: number, headless?: boolean, autoDelete?: boolean, days?: number, agent?: string, session?: string, label?: string, replace?: boolean, [k: string]: unknown }} ManageArgs */
 /** A pool lease held by a LeaseKeeper. @typedef {{ name: string, id: string, ttl: number, host: HostProfile, expiresAt: number, timer: NodeJS.Timeout | null }} Lease */
 /** @typedef {{ alive?: (lease: Lease) => boolean, onLost?: (lease: Lease, error: unknown) => void, everyMs?: (ttl: number) => number }} LeaseKeeperOpts */
 
@@ -1198,11 +1199,21 @@ export function autoDeleteText(a, now = Date.now() / 1000) {
 	return `auto-delete in ${s < 3600 ? `${Math.ceil(s / 60)}m` : s < 172_800 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86_400)}d`}`;
 }
 
+/** Who made a VM, for ls: "ann@mac via pi (login bug)", its label or the start of the session's id in brackets.
+ *  @param {Pick<VmInfo, "created_by" | "agent">} vm */
+export function madeBy({ created_by, agent }) {
+	// The agent's record is the later word: created_by keeps the name it was made with.
+	const by = agent?.name || agent?.later ? created_by?.replace(/ via .*$/, "") : created_by;
+	const via = agent?.name ? `via ${agent.name}` : "";
+	const which = agent?.label ?? agent?.session?.slice(0, 8);
+	return [by, via, which && `(${which})`].filter(Boolean).join(" ") || "-";
+}
+
 /** Human-readable table for tools and /vm ls. @param {VmInfo[]} vms */
 export function formatVms(vms) {
 	if (!vms.length) return "(no VMs)";
 	// Hosts from before created_by/last_connected_at: no columns.
-	const usage = vms.some((v) => "last_connected_at" in v) ? (/** @type {VmInfo} */ v) => [ago(v.last_connected_at), v.created_by ?? "-"] : () => [];
+	const usage = vms.some((v) => "last_connected_at" in v) ? (/** @type {VmInfo} */ v) => [ago(v.last_connected_at), madeBy(v)] : () => [];
 	const kind = (/** @type {VmInfo} */ v) => (v.desktop === false ? "headless" : "desktop"); // no field: a host from before headless VMs
 	const lease = (/** @type {VmInfo} */ v) => v.lease?.state?.toLowerCase() ?? "-"; // hosts from before lowercase lease states
 	const guest = vms.some((v) => v.guest) ? (/** @type {VmInfo} */ v) => [v.guest?.status ?? "-"] : () => []; // hosts from before build records: no column
@@ -1334,7 +1345,9 @@ export function needVm(a) {
 
 /** vm_manage actions that don't touch "current VM" state (callers handle use/none). opts.progress: each line of output as it arrives. @param {ManageArgs} a @param {ProgressOpts} [opts] @returns {Promise<string>} */
 export async function manage(a, opts = {}) {
-	const { action, vm, snapshot, to, shape, from, cpus, mem, disk, headless, autoDelete, days } = a;
+	const { action, vm, snapshot, to, shape, from, cpus, mem, disk, headless, autoDelete, days, agent, session, label, replace } = a;
+	// (an empty agent or session is one not given; so is an empty label beside them: alone it removes the label)
+	const maker = { agent: agent || null, session: session || null, label: label === "" && (agent || session || action !== "set-agent") ? null : label };
 	const need = () => needVm(a);
 	const size = () => {
 		for (const [k, v] of Object.entries({ cpus, mem, disk })) if (v != null && (!Number.isSafeInteger(v) || v < 1)) throw new Error(`${k} must be a positive integer`);
@@ -1350,12 +1363,12 @@ export async function manage(a, opts = {}) {
 			// to: one name or a list; default one fresh name. Returns "NAME ADDR" per fork.
 			const dsts = (Array.isArray(to) ? to : to ? [to] : [newName()]).map((n) => assertName(n));
 			if (dsts.length > 8) throw new Error("fork: at most 8 copies at once");
-			return run((o) => lifecycle.forkVm(need(), dsts, size(), o), 900_000, `fork ${need()}`);
+			return run((o) => lifecycle.forkVm(need(), dsts, { ...size(), maker }, o), 900_000, `fork ${need()}`);
 		}
 		case "new":
 			{
 			const name = vm ? need() : newName();
-			return run((o) => lifecycle.newVm(name, { ...size(), from: from ? assertImage(from) : null, headless: !!headless, autoDelete: !!autoDelete }, o), 300_000, `new ${name}`);
+			return run((o) => lifecycle.newVm(name, { ...size(), from: from ? assertImage(from) : null, headless: !!headless, autoDelete: !!autoDelete, maker }, o), 300_000, `new ${name}`);
 		}
 		case "rm":
 			return run((o) => lifecycle.rmVm(need(), o), 120_000, `rm ${need()}`);
@@ -1366,6 +1379,9 @@ export async function manage(a, opts = {}) {
 		case "auto-delete":
 			if (days != null && (!Number.isSafeInteger(days) || days < 0)) throw new Error("days must be a whole number (0 turns auto-delete off)");
 			return run((o) => lifecycle.autoDeleteVm(need(), days, o), 120_000, `auto-delete ${need()}`);
+		case "set-agent":
+			if (maker.agent == null && maker.session == null && maker.label == null) throw new Error("set-agent needs agent, session and/or label");
+			return run((o) => lifecycle.setAgent(need(), { ...maker, replace }, o), 120_000, `set-agent ${need()}`);
 		case "resize": {
 			const s = size();
 			if (s.cpus == null && s.mem == null && s.disk == null) throw new Error("resize needs cpus, mem and/or disk");
