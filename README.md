@@ -140,7 +140,7 @@ And ask: *"Clone my repo in a VM, start the dev server, and screenshot the homep
 
 ## In Pi Roam
 
-If you use [Pi Roam](https://github.com/earendil-works), the boxery plugin shows your VMs in every session: which are on, which are free, and which session used each one last. Press a session's name to open it. In its settings you can also choose a host for heavy work, where agents then run builds, tests and browsers.
+If you use [Pi Roam](https://pi.dev/roam), the boxery plugin shows your VMs in every session: which are on, which are free, and which session used each one last. Press a session's name to open it. In its settings you can also choose a host for heavy work, and agents are told to run builds, tests and browsers there.
 
 <p align="center">
   <picture>

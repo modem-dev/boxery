@@ -1,15 +1,8 @@
 # Boxery status
 
-See your boxery VMs from any [Pi Roam](https://github.com/earendil-works) session: which are on, which are free to use, and [who used each one last](#who-used-a-vm).
+See your boxery VMs from any [Pi Roam](https://pi.dev/roam) session: which are on, which are free to use, and [who used each one last](#who-used-a-vm).
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../docs/pi-roam-dark.png">
-    <img src="../docs/pi-roam-light.png" alt="The Boxery VMs list in Pi Roam, by host. local: demo, last used by the session “Add dark mode to the settings page”. cloud: no VMs. tower: pool1 is free, pool2 is leased and last used by “Fix the login redirect”, pool3 is leased by sam@desk, and api-tests was made by “Upgrade the database client”." width="680">
-  </picture>
-</p>
-
-A button below the message box sums it up, such as "2 VMs free". Press it for the list above, and press a session's name there to open it. The plugin reads the VMs from the `boxery` command, and notes which ones your agents work in as they go. The gear opens its [settings](#send-heavy-work-to-one-host).
+A button below the message box sums it up, such as "2 VMs free". Press it for the list of every host's VMs, and press a session's name there to open it. [See what it looks like](https://github.com/modem-dev/boxery#in-pi-roam). The plugin reads the VMs from the `boxery` command, and notes which ones your agents work in as they go. The gear opens its [settings](#send-heavy-work-to-one-host).
 
 ## Install
 
