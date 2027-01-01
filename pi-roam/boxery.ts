@@ -12,7 +12,7 @@ const REMOTE_EVERY = 2 * 60_000;
 const FAILED_EVERY = 15 * 60_000;
 /** How long past its time a listing is still shown: a page opened again later says it is checking. */
 const STALE_AFTER = 2 * 60_000;
-const LOCAL_LIMIT = 10_000;
+export const LOCAL_LIMIT = 10_000;
 const REMOTE_LIMIT = 15_000;
 const SSH_LIMIT = 8_000;
 
@@ -100,6 +100,10 @@ type ListedVm = {
 	cpus?: number | null;
 	mem?: number | null;
 	desktop?: boolean;
+	created_by?: string | null;
+	agent?: { [field: string]: unknown } | null;
+	created_at?: number | null;
+	last_connected_at?: number | null;
 	lease?: { state: string; holder?: string | null; expires_at?: number | null } | null;
 };
 
@@ -123,21 +127,39 @@ export function hostsOf(out: string): HostAt[] {
 /** The VMs `ls --json` lists, the free ones first. Some backends call a running VM "idle". */
 export function vmsOf(out: string): Vm[] {
 	return (JSON.parse(out) as ListedVm[])
-		.map(({ name, state, cpus, mem, desktop, lease }) => ({
+		.map(({ name, state, cpus, mem, desktop, lease, ...record }) => ({
 			name,
 			running: state === "running" || state === "idle",
 			lease: lease
 				? {
 						state: lease.state,
 						holder: lease.holder ?? null,
-						until: lease.expires_at ? lease.expires_at * 1000 : null,
+						until: msOf(lease.expires_at),
 					}
 				: null,
 			desktop: desktop ?? false,
 			cpus: cpus ?? null,
 			memMiB: mem ?? null,
+			madeBy: record.created_by ?? null,
+			agent: agentOf(record.agent),
+			madeAt: msOf(record.created_at),
+			connectedAt: msOf(record.last_connected_at),
 		}))
 		.sort((a, b) => rankOf(a) - rankOf(b) || a.name.localeCompare(b.name));
+}
+
+/** Null for a host from before agents, or one that says nothing readable. */
+function agentOf(agent: ListedVm["agent"]): Vm["agent"] {
+	const text = (value: unknown) => (typeof value === "string" && value !== "" ? value.slice(0, 100) : null);
+	const [name, session, label] = [text(agent?.name), text(agent?.session), text(agent?.label)];
+	return name === null && session === null && label === null
+		? null
+		: { name, session, label, later: agent?.later === true };
+}
+
+/** Boxery's times are in seconds. */
+function msOf(seconds: number | null | undefined): number | null {
+	return seconds ? seconds * 1000 : null;
 }
 
 /** Free pool VMs, then the pool's others, then those running outside it, then those off. */

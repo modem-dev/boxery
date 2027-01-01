@@ -4,6 +4,7 @@ import { IconButton } from "@earendil-works/elanor-react";
 import type { SessionId } from "@earendil-works/pi-roam/v1";
 import { AgentConversation } from "@earendil-works/pi-roam/v1/sessions";
 import {
+	ComputerIcon,
 	ErrorLine,
 	ExpandLessIcon,
 	ExpandMoreIcon,
@@ -13,23 +14,26 @@ import {
 	useAction,
 	useHeld,
 	useMe,
-	useMessages,
 	usePopup,
 } from "@earendil-works/pi-roam/v1/web";
 import { useMainConversation } from "@earendil-works/pi-roam/v1/web/sessions";
 import type { ComposerButtonProps } from "@earendil-works/pi-roam/v1/web/transcript";
 import { useEffect, useMemo, useState } from "react";
 import styles from "./boxery.module.css";
-import { BoxeryStatus, type Host, type Status, type Vm } from "./contract.ts";
+import { BoxeryStatus, type Host, type SessionUse, type Status } from "./contract.ts";
 import { lastUse, type Use } from "./last-use.ts";
-import { messages } from "./messages.ts";
+import { type Say, useSay } from "./say.ts";
+import { type Used, useUsed } from "./used-by-cell.tsx";
+import { isHere, StateSign, type Tone, VmRow } from "./vm-row.tsx";
 
 type Conversation = NonNullable<ComposerButtonProps["where"]["conversation"]>;
 
 const STATUS = ["status"] as const;
+const USES = ["uses"] as const;
 const NO_READ = [] as const;
 const NO_HOSTS: readonly Host[] = [];
 const NO_ENTRIES: readonly unknown[] = [];
+const NO_USES: readonly SessionUse[] = [];
 
 export function BoxeryPart({ where }: ComposerButtonProps) {
 	const me = useMe();
@@ -67,7 +71,7 @@ function SessionItem({ session, conversation }: InSession) {
 		return () => clearInterval(timer);
 	}, [read, run]);
 	const use = useMemo(() => lastUse(entries, hosts), [entries, hosts]);
-	return <Item inSession use={use} />;
+	return <Item session={session} use={use} />;
 }
 
 /** The hosts as last checked. */
@@ -77,9 +81,9 @@ function useHosts(): readonly Host[] {
 	return status?.kind === "hosts" ? status.hosts : NO_HOSTS;
 }
 
-type ItemProps = { readonly use: Use | undefined; readonly inSession?: boolean };
+type ItemProps = { readonly use: Use | undefined; readonly session?: SessionId };
 
-function Item({ use, inSession = false }: ItemProps) {
+function Item({ use, session }: ItemProps) {
 	const t = useSay();
 	const popup = usePopup();
 	const [explained, setExplained] = useState(false);
@@ -93,6 +97,7 @@ function Item({ use, inSession = false }: ItemProps) {
 				? { kind: "checking" }
 				: { kind: "failed" };
 	const { tone, label, unknown } = summary(status, use, t);
+	const problem = problemOf(status, t);
 	const full = unknown === undefined ? label : t("offUnknown", unknown);
 	return (
 		<Popover.Root popup={popup}>
@@ -106,37 +111,38 @@ function Item({ use, inSession = false }: ItemProps) {
 				}
 			/>
 			<Popover.Portal>
-				<Popover.Positioner align="center" side="top" sideOffset={8}>
+				<Popover.Positioner align="center" collisionPadding={8} side="top" sideOffset={8}>
 					<Popover.Popup aria-label={t("title")} className={styles.popup}>
 						<header className={styles.head}>
-							<div className={styles.words}>
-								<h2 className={styles.title}>{t("title")}</h2>
-								<p className={styles.quiet}>{line(status, inSession, use, t)}</p>
-							</div>
-							<IconButton
-								aria-expanded={explained}
-								aria-label={t("explain")}
-								hierarchy="tertiary"
-								onClick={() => setExplained(!explained)}
-							>
-								<InfoIcon />
-							</IconButton>
-							{status.kind === "missing" || plain === undefined ? null : (
+							<h2 className={styles.title}>{t("title")}</h2>
+							<span className={styles.column}>{hasVms(status) ? t("usedBy") : null}</span>
+							<span className={styles.actions}>
 								<IconButton
-									aria-label={t("refresh")}
+									aria-expanded={explained}
+									aria-label={t("explain")}
 									hierarchy="tertiary"
-									onClick={() => action.run((ctx) => plain.refresh(ctx))}
-									disabled={action.pending}
+									onClick={() => setExplained(!explained)}
 								>
-									<RefreshIcon />
+									<InfoIcon />
 								</IconButton>
-							)}
+								{status.kind === "missing" || plain === undefined ? null : (
+									<IconButton
+										aria-label={t("refresh")}
+										hierarchy="tertiary"
+										onClick={() => action.run((ctx) => plain.refresh(ctx))}
+										disabled={action.pending}
+									>
+										<RefreshIcon />
+									</IconButton>
+								)}
+							</span>
 						</header>
-						{explained ? <Meanings /> : null}
-						{status.kind === "hosts"
-							? status.hosts.map((host) => <HostPart host={host} key={host.name} use={use} />)
-							: null}
-						<ErrorLine text={action.error} />
+						<div className={styles.list}>
+							{explained ? <Meanings /> : null}
+							{problem === undefined ? null : <p className={styles.note}>{problem}</p>}
+							{status.kind === "hosts" ? <Hosts hosts={status.hosts} session={session} use={use} /> : null}
+							<ErrorLine text={action.error} />
+						</div>
 					</Popover.Popup>
 				</Popover.Positioner>
 			</Popover.Portal>
@@ -144,10 +150,24 @@ function Item({ use, inSession = false }: ItemProps) {
 	);
 }
 
-type HostProps = { readonly host: Host; readonly use: Use | undefined };
+type HostsProps = { readonly hosts: readonly Host[]; readonly use: Use | undefined; readonly session?: SessionId };
 
-/** A host: what it runs and the memory given to that, its running VMs, then those off behind one line. */
-function HostPart({ host: { name, found }, use }: HostProps) {
+/** Every host in Boxery's order, also one without a VM. */
+function Hosts({ hosts, use, session }: HostsProps) {
+	const hold = useHeld(BoxeryStatus, {}, USES);
+	const uses = hold.kind === "ready" ? hold.held.data.uses.rows : NO_USES;
+	const used = useUsed(hosts, uses, session);
+	return hosts.map((host) => <HostPart host={host} key={host.name} use={use} used={used} />);
+}
+
+function hasVms(status: Status): boolean {
+	return status.kind === "hosts" && status.hosts.some(({ found }) => found.kind === "vms" && found.vms.length > 0);
+}
+
+type HostProps = { readonly host: Host; readonly use: Use | undefined; readonly used: Used };
+
+/** A host: what it runs and the memory given to that, its running VMs, and those off once asked for. */
+function HostPart({ host: { name, found }, use, used }: HostProps) {
 	const t = useSay();
 	const [open, setOpen] = useState(false);
 	const vms = found.kind === "vms" ? found.vms : [];
@@ -171,107 +191,52 @@ function HostPart({ host: { name, found }, use }: HostProps) {
 						)}
 					</span>
 				) : null}
+				{off.length > 0 ? (
+					<button
+						aria-expanded={open}
+						className={styles.more}
+						data-boxery-off=""
+						onClick={() => setOpen(!open)}
+						type="button"
+					>
+						{t("offCount", off.length)}
+						{open ? <ExpandLessIcon /> : <ExpandMoreIcon />}
+					</button>
+				) : null}
 			</div>
-			{running.map((vm) => (
-				<VmRow here={isHere(vm, name, use)} key={vm.name} vm={vm} />
+			{(open ? [...running, ...off] : running).map((vm) => (
+				<VmRow host={name} key={vm.name} use={use} used={used} vm={vm} />
 			))}
-			{off.length > 0 ? (
-				<button
-					aria-expanded={open}
-					className={styles.more}
-					data-boxery-off=""
-					onClick={() => setOpen(!open)}
-					type="button"
-				>
-					{open ? <ExpandLessIcon /> : <ExpandMoreIcon />}
-					{t("offCount", off.length)}
-				</button>
-			) : null}
-			{open ? off.map((vm) => <VmRow here={false} key={vm.name} vm={vm} />) : null}
 		</section>
 	);
 }
 
-/** A VM: its name and what kind it is, its state in a word (and whose lease), its size. */
-function VmRow({ vm, here }: { readonly vm: Vm; readonly here: boolean }) {
-	const t = useSay();
-	const { tone, word } = stateOf(vm, here, t);
-	const kind = [vm.lease === null ? undefined : t("pool"), vm.desktop ? t("desktop") : undefined].filter(Boolean);
-	const lease = vm.lease?.state === "leased" ? leaseLine(vm.lease, t) : undefined;
-	return (
-		<div className={styles.vm} data-running={vm.running ? "" : undefined}>
-			<span className={styles.dot} data-tone={tone} />
-			<span className={styles.vmText}>
-				<span className={styles.vmName}>
-					{vm.name}
-					{kind.length === 0 ? null : <span className={styles.kind}> {kind.join(", ")}</span>}
-				</span>
-				{lease === undefined ? null : <span className={styles.quiet}>{lease}</span>}
-			</span>
-			{vm.running ? (
-				<span className={styles.state} data-tone={tone}>
-					{word}
-				</span>
-			) : null}
-			<span className={styles.size}>{sizeOf(vm, t)}</span>
-		</div>
-	);
-}
-
-/** What the list's words mean, opened by the (i): a press, since a hover doesn't show everywhere. */
+/** What the list's signs and words mean, opened by the (i): a press, since a hover doesn't show everywhere. */
 function Meanings() {
 	const t = useSay();
 	const rows = [
-		[t("free"), t("freeHint")],
-		[t("leased"), t("leasedHint")],
-		[t("on"), t("onHint")],
-		[t("here"), t("hereHint")],
-		[t("stopped"), t("offHint")],
-		[t("poolWord"), t("poolHint")],
-		[t("desktopWord"), t("desktopHint")],
-		[t("ram"), t("ramHint")],
+		["free", <StateSign key="" tone="free" />, t("free"), t("freeHint")],
+		["busy", <StateSign key="" tone="busy" />, t("leased"), t("leasedHint")],
+		["on", <StateSign key="" tone="on" />, t("on"), t("onHint")],
+		["here", <StateSign key="" tone="here" />, t("here"), t("hereHint")],
+		["off", <StateSign key="" tone="off" />, t("stopped"), t("offHint")],
+		["desktop", <ComputerIcon aria-hidden="true" key="" />, t("desktopWord"), t("desktopHint")],
+		["size", null, t("sizeShort", 4, 8), t("sizeHint")],
+		["used", null, t("usedBy"), t("usedByHint")],
 	] as const;
 	return (
 		<dl className={styles.meanings}>
-			{rows.map(([word, meaning]) => (
-				<div key={word}>
-					<dt>{word}</dt>
+			{rows.map(([key, sign, word, meaning]) => (
+				<div key={key}>
+					<dt>
+						{sign}
+						{word}
+					</dt>
 					<dd>{meaning}</dd>
 				</div>
 			))}
 		</dl>
 	);
-}
-
-/** The plugin's texts in the reader's language. */
-function useSay() {
-	return useMessages(messages).t;
-}
-
-type Say = ReturnType<typeof useSay>;
-
-type Tone = "here" | "free" | "busy" | "on" | "off";
-
-/** Whether this session's agent last worked in `vm`, still running. */
-function isHere(vm: Vm, host: string, use: Use | undefined): boolean {
-	return vm.running && use?.vm === vm.name && use.host === host;
-}
-
-/** What a VM is up to, as far as Boxery knows: only a pool VM can be said to be free. */
-function stateOf(vm: Vm, here: boolean, t: Say): { tone: Tone; word: string } {
-	if (!vm.running) return { tone: "off", word: t("stopped") };
-	if (here) return { tone: "here", word: t("here") };
-	if (vm.lease === null) return { tone: "on", word: t("on") };
-	if (vm.lease.state === "free") return { tone: "free", word: t("free") };
-	// The pool's own word for a VM it is handing over, cleaning or has given up on.
-	return { tone: "busy", word: vm.lease.state === "leased" ? t("leased") : vm.lease.state };
-}
-
-/** Whose lease and until when, as far as the pool says. */
-function leaseLine({ holder, until }: NonNullable<Vm["lease"]>, t: Say): string | undefined {
-	const time =
-		until === null ? undefined : new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-	return holder === null && time === undefined ? undefined : t("leaseLine", holder ?? undefined, time);
 }
 
 /**
@@ -303,28 +268,8 @@ export function summary(
 	return { tone: "off", label: t("off"), unknown: unknown?.name };
 }
 
-function sizeOf({ cpus, memMiB }: Vm, t: Say): string {
-	return cpus === null || memMiB === null ? "" : t("size", cpus, Math.round(memMiB / 1024));
-}
-
-/** The line under the title: what is wrong, else this session's last use. */
-function line(status: Status, inSession: boolean, use: Use | undefined, t: Say): string {
+/** Why there is no list, where there is none. */
+function problemOf(status: Status, t: Say): string | undefined {
 	if (status.kind !== "hosts") return t(status.kind);
-	if (status.hosts.length === 0) return t("noHostsHint");
-	return inSession ? usedLine(use, t) : t("start");
-}
-
-function usedLine(use: Use | undefined, t: Say): string {
-	if (use === undefined) return t("notUsed");
-	return use.at === undefined ? t("usedSome", use.vm) : t("usedHere", use.vm, ago(use.at));
-}
-
-function ago(at: number): string {
-	const minutes = Math.round((at - Date.now()) / 60_000);
-	const words = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
-	if (minutes > -1) return "just now";
-	if (minutes > -60) return words.format(minutes, "minute");
-	return minutes > -1440
-		? words.format(Math.round(minutes / 60), "hour")
-		: words.format(Math.round(minutes / 1440), "day");
+	return status.hosts.length === 0 ? t("noHostsHint") : undefined;
 }

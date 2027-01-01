@@ -103,6 +103,7 @@ boxery pin demo [--from-guest]               # re-pin demo's ssh host key
 | `boxery new` in the shell of pi, Claude Code or Codex | the agent and its session |
 | The [pi extension](pi-extension.md) | `pi` and its session |
 | The [MCP server](mcp.md) | the client's name |
+| An agent in [Pi Roam](../pi-roam/README.md), with the plugin | `pi-roam` and its session |
 | Your own terminal | only `user@machine` |
 
 Say it yourself with `--agent`, `--session` and `--label` on `new` and `fork`, or in `BOXERY_AGENT`, `BOXERY_SESSION` and `BOXERY_LABEL`. For a VM that exists:

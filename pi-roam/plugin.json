@@ -3,5 +3,5 @@
 	"name": "modem.boxery",
 	"version": "0.1.0",
 	"title": "Boxery status",
-	"description": "Boxery VM status below a session's message box: which VMs are running, and whether this session used one."
+	"description": "Boxery VM status below a session's message box: which VMs are running, and which session used each one last."
 }

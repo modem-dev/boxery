@@ -49,13 +49,19 @@
 .dot[data-tone="on"] {
 	background: var(--semantic-color-text-secondary);
 }
+/*
+ * As tall as the window lets it be before the list scrolls, below a head that stays. The popover's own width limit is
+ * narrower than this list needs.
+ */
 .popup {
 	display: flex;
 	flex-direction: column;
-	inline-size: min(24rem, calc(100vw - 2rem));
-	max-block-size: min(32rem, 75vh);
+	container-type: inline-size;
+	inline-size: min(46rem, var(--available-width));
+	max-inline-size: none;
+	max-block-size: var(--available-height);
 	padding: 0;
-	overflow-y: auto;
+	overflow: hidden;
 	font-size: 0.875rem;
 	line-height: 1.25rem;
 }
@@ -64,125 +70,267 @@
 .popup h3 {
 	margin: 0;
 }
-.head {
-	display: flex;
-	align-items: start;
-	gap: 0.5rem;
-	padding: 0.75rem 0.75rem 0.75rem 1rem;
+/* The head and the VMs share their columns: sign, name, who, size. */
+.head,
+.vm {
+	display: grid;
+	grid-template-columns: 1rem minmax(0, 1fr) minmax(0, 2fr) 4.75rem;
+	column-gap: 0.5rem;
+	align-items: center;
+	padding-inline: 0.75rem;
 }
-.words {
-	flex: 1;
-	min-inline-size: 0;
+.head {
+	flex: none;
+	min-block-size: 2.5rem;
+	border-block-end: 1px solid var(--semantic-color-border-secondary);
 }
 .title {
-	font-size: 1rem;
+	grid-column: 1 / 3;
+	font-size: 0.9375rem;
 	font-weight: 600;
-	line-height: 1.5rem;
 }
-.host {
-	padding: 0.5rem 0.75rem 0.5rem 1rem;
+.column {
+	color: var(--semantic-color-text-secondary);
+	font-size: 0.75rem;
+}
+.actions {
+	display: flex;
+	justify-content: end;
+	margin-inline-end: -0.375rem;
+}
+.list {
+	position: relative;
+	min-block-size: 0;
+	padding-block-end: 0.375rem;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+}
+.note {
+	padding: 0.375rem 0.75rem 0;
+	color: var(--semantic-color-text-secondary);
+}
+.host + .host {
+	margin-block-start: 0.375rem;
 	border-block-start: 1px solid var(--semantic-color-border-secondary);
 }
 .hostHead {
+	position: sticky;
+	inset-block-start: 0;
+	z-index: 1;
 	display: flex;
 	align-items: center;
-	justify-content: space-between;
-	gap: 1rem;
-	min-block-size: 1.75rem;
-	padding-inline-end: 0.25rem;
+	gap: 0.75rem;
+	min-block-size: 1.875rem;
+	padding-inline: 0.75rem;
+	background: var(--semantic-color-background-canvas);
 	color: var(--semantic-color-text-secondary);
+	font-size: 0.8125rem;
+	white-space: nowrap;
 }
 .hostName {
+	flex: 1;
+	min-inline-size: 0;
+	overflow: hidden;
 	font-size: inherit;
 	font-weight: 600;
+	text-overflow: ellipsis;
 }
 .link {
 	margin-inline-start: 0.75rem;
 	color: var(--semantic-color-text-link, var(--semantic-color-text-information));
 }
-.vm {
-	display: flex;
+.more {
+	display: inline-flex;
 	align-items: center;
-	gap: 0.625rem;
-	min-block-size: 2rem;
-	padding-inline-end: 0.25rem;
+	gap: 0.125rem;
+	min-block-size: 1.5rem;
+	margin-inline-end: -0.25rem;
+	padding: 0 0 0 0.25rem;
+	border: 0;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	cursor: pointer;
 }
-.vmText {
-	display: flex;
-	flex: 1;
-	flex-direction: column;
-	min-inline-size: 0;
-}
-.vmName {
-	overflow: hidden;
+.more:hover {
 	color: var(--semantic-color-text-primary);
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-.vm:not([data-running]) .vmName,
-.kind {
-	color: var(--semantic-color-text-secondary);
-}
-.kind {
-	margin-inline-start: 0.375rem;
-}
-.state {
-	flex: none;
-	color: var(--semantic-color-text-primary);
-}
-.state[data-tone="free"] {
-	color: var(--semantic-color-text-positive);
-}
-.state[data-tone="busy"] {
-	color: var(--semantic-color-text-warning);
 }
 .more svg {
 	inline-size: 1rem;
 	block-size: 1rem;
 }
-.meanings {
+.vm {
+	min-block-size: 1.625rem;
+}
+.vm:hover,
+.vm:focus-within {
+	background: var(--semantic-color-background-fill-ghost-hover);
+}
+.sign {
+	display: inline-grid;
+	flex: none;
+	place-items: center;
+	inline-size: 1rem;
+	block-size: 1rem;
+}
+.sign svg,
+.meanings svg,
+.kind {
+	inline-size: 0.9375rem;
+	block-size: 0.9375rem;
+}
+:is(.sign, .usedBy, .usedBy > span)[data-tone="free"] {
+	color: var(--semantic-color-text-positive);
+}
+:is(.sign, .usedBy, .usedBy > span)[data-tone="busy"] {
+	color: var(--semantic-color-text-warning);
+}
+.sign[data-tone="on"] .dot {
+	background: var(--semantic-color-text-secondary);
+}
+.sign[data-tone="here"] .dot {
+	border-color: var(--semantic-color-icon-information);
+	background: var(--semantic-color-icon-information);
+}
+.name {
 	display: flex;
-	flex-direction: column;
+	align-items: center;
 	gap: 0.375rem;
+	min-inline-size: 0;
+	min-block-size: inherit;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	color: var(--semantic-color-text-primary);
+	font: inherit;
+	text-align: start;
+	cursor: pointer;
+}
+.nameText,
+.who {
+	min-inline-size: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.vm:not([data-running]) .name,
+.kind {
+	color: var(--semantic-color-text-secondary);
+}
+.kind {
+	flex: none;
+}
+.usedBy {
+	display: flex;
+	gap: 0.375rem;
+	min-inline-size: 0;
+	white-space: nowrap;
+}
+.usedBy:not([data-tone]) {
+	color: var(--semantic-color-text-secondary);
+}
+.usedBy > :not(.who) {
+	flex: none;
+}
+.who[data-kind="session"],
+a.who {
+	color: var(--semantic-color-text-primary);
+}
+a.who {
+	text-decoration: none;
+}
+a.who:hover {
+	text-decoration: underline;
+}
+.name:focus-visible,
+.more:focus-visible,
+.who:focus-visible {
+	border-radius: 0.125rem;
+	outline: 2px solid var(--semantic-color-border-information);
+	outline-offset: 1px;
+}
+.size {
+	color: var(--semantic-color-text-secondary);
+	font-variant-numeric: tabular-nums;
+	text-align: end;
+	white-space: nowrap;
+}
+/* Read out, not drawn: what a sign or a short form stands for. */
+.unseen {
+	position: absolute;
+	inline-size: 1px;
+	block-size: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+}
+.opened {
+	padding: 0.25rem 0.75rem 0.5rem 2.25rem;
+}
+.details {
+	display: grid;
+	gap: 0.25rem;
+	max-inline-size: 22rem;
 	margin: 0;
-	padding: 0.75rem 1rem;
-	border-block-start: 1px solid var(--semantic-color-border-secondary);
+}
+.details > div {
+	display: grid;
+	grid-template-columns: 6.5rem minmax(0, 1fr);
+	gap: 0.5rem;
+}
+.details dt {
+	opacity: 0.7;
+}
+.details dd {
+	margin: 0;
+	overflow-wrap: anywhere;
+}
+.meanings {
+	display: grid;
+	gap: 0.25rem;
+	margin: 0;
+	padding: 0.5rem 0.75rem;
+	border-block-end: 1px solid var(--semantic-color-border-secondary);
 }
 .meanings > div {
 	display: grid;
-	grid-template-columns: 5rem 1fr;
+	grid-template-columns: 7rem 1fr;
 	gap: 0.5rem;
 }
 .meanings dt {
+	display: flex;
+	align-items: center;
+	align-self: start;
+	gap: 0.375rem;
 	font-weight: 600;
 }
 .meanings dd {
 	margin: 0;
 	color: var(--semantic-color-text-secondary);
 }
-.size {
-	flex: none;
-	min-inline-size: 5.75rem;
-	color: var(--semantic-color-text-secondary);
-	text-align: end;
-	white-space: nowrap;
+/* A phone: the names matter most, and the rest is one press on a VM away. */
+@container (max-width: 29.99rem) {
+	.head,
+	.vm {
+		grid-template-columns: 1rem minmax(0, 1fr) minmax(0, 1.2fr);
+	}
+	.column,
+	.actions {
+		grid-row: 1;
+		grid-column: 3;
+	}
+	.vm .size,
+	.vm .kind {
+		display: none;
+	}
 }
-.more {
-	display: flex;
-	align-items: center;
-	gap: 0.375rem;
-	inline-size: 100%;
-	min-block-size: 2rem;
-	margin-inline-start: -0.25rem;
-	padding: 0;
-	border: 0;
-	background: transparent;
-	color: var(--semantic-color-text-secondary);
-	font: inherit;
-	cursor: pointer;
-}
-.more:hover {
-	color: var(--semantic-color-text-primary);
+@media (pointer: coarse) {
+	.vm {
+		min-block-size: 2.25rem;
+	}
+	.more {
+		min-block-size: 2.25rem;
+	}
 }
 @media (max-width: 47.99rem) {
 	.chip {
