@@ -1,6 +1,7 @@
 // On a session's worker: tells the server which VMs the session's agents work in, its subagents too, from the tools they
-// call, and has Boxery record the session on the VMs they make. A report that fails never touches the call.
-import { contribute, defineFacet } from "@earendil-works/pi-roam/v1";
+// call, and has Boxery record the session on the VMs they make. A report that fails never touches the call. It also tells
+// the agents the host for heavy work (`vm-host.ts`).
+import { contribute, defineFacet, withTicks } from "@earendil-works/pi-roam/v1";
 import { conversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
 	chord,
@@ -11,10 +12,12 @@ import {
 	ToolTask,
 	WorkerRuntime,
 } from "@earendil-works/pi-roam/v1/worker";
-import { HarnessPlugins, SessionSettings } from "@earendil-works/pi-roam/v1/worker/harness";
+import { HarnessPlugins, HeldThings, SessionSettings, thingHarness } from "@earendil-works/pi-roam/v1/worker/harness";
 import { PI_ROAM, UseReports } from "./contract.ts";
+import { atOf, guidance } from "./guidance.ts";
 import { namedIn } from "./last-use.ts";
 import { boxeryPlugin } from "./plugin.ts";
+import { VmHostKind } from "./vm-host.ts";
 
 type Watched = Parameters<NonNullable<Parameters<typeof hook<typeof ToolTask>>[1]["beforeTool"]>>;
 
@@ -34,17 +37,37 @@ const NOT_RUN = new Set([
 	"restart_limit",
 ]);
 
+/** The machine a conversation works on: its own, else the main one's, else the session's. */
+function machineOf(now: SessionSettings | undefined | null, conversation: Watched[1]["conversationId"]) {
+	if (now?.known !== true) return undefined;
+	const own = now.conversations.get(conversationKey(conversation))?.location;
+	const main = now.conversations.get(now.main)?.location;
+	return (own !== undefined ? own : main !== undefined ? main : now.location)?.machine;
+}
+
 export default defineFacet((host) => {
+	contribute(host, boxeryPlugin.id("vm-host-part"), (self) => {
+		const settings = self.registry(SessionSettings);
+		const held = self.registry(HeldThings);
+		thingHarness(self, VmHostKind, (things) => ({
+			prompt: [
+				{
+					key: "vm_host",
+					render: ({ conversationId }) => {
+						// Held nearest last: the nearest applies.
+						const nearest = things.at(-1);
+						const now = nearest === undefined ? undefined : withTicks(nearest.ref, "read");
+						const host = now?.host.value;
+						const where = atOf(held.value?.things, machineOf(settings.value, conversationId));
+						if (now === undefined || typeof host !== "string" || where === undefined) return undefined;
+						return guidance(host, now.seen.value ?? { kind: "checking" }, where, now.newVms.value);
+					},
+				},
+			],
+		}));
+	});
 	contribute(host, boxeryPlugin.id("uses"), (self) => {
 		const settings = self.registry(SessionSettings);
-		/** The machine a conversation works on: its own, else the main one's, else the session's. */
-		const machineOf = (conversation: Watched[1]["conversationId"]) => {
-			const now = settings.value;
-			if (now?.known !== true) return undefined;
-			const own = now.conversations.get(conversationKey(conversation))?.location;
-			const main = now.conversations.get(now.main)?.location;
-			return (own !== undefined ? own : main !== undefined ? main : now.location)?.machine;
-		};
 		const { session } = self.registry(WorkerRuntime).value;
 		/** A command that may make a VM, told who makes it: Boxery reads these, wherever the command runs. */
 		const signed = ({ name, arguments: args }: Watched[0]) =>
@@ -77,7 +100,7 @@ export default defineFacet((host) => {
 				const vms = namedIn(call.name, call.arguments)
 					.filter((each) => made || each.made !== true)
 					.map(({ vm, host = "", cli = false }) => ({ vm, host, cli }));
-				const machine = machineOf(api.conversationId);
+				const machine = machineOf(settings.value, api.conversationId);
 				if (vms.length === 0 || machine === undefined) return;
 				const told = chord(async (ctx) => (await ctx.get(UseReports, {})).used({ machine, vms }, ctx), context);
 				await Promise.race([told, new Promise((done) => setTimeout(done, WAIT))]);

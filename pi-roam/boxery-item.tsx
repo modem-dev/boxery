@@ -1,7 +1,7 @@
 // The button below the message box of a session (or a new one's screen): a dot and a short status, opening the hosts
 // and their VMs above it.
-import { IconButton } from "@earendil-works/elanor-react";
-import type { SessionId } from "@earendil-works/pi-roam/v1";
+import { IconButton, Tooltip } from "@earendil-works/elanor-react";
+import type { SessionId, WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { AgentConversation } from "@earendil-works/pi-roam/v1/sessions";
 import {
 	ComputerIcon,
@@ -11,8 +11,11 @@ import {
 	InfoIcon,
 	Popover,
 	RefreshIcon,
+	SettingsIcon,
 	useAction,
 	useHeld,
+	useLinks,
+	useManagedThings,
 	useMe,
 	usePopup,
 } from "@earendil-works/pi-roam/v1/web";
@@ -24,6 +27,7 @@ import { BoxeryStatus, type Host, type SessionUse, type Status } from "./contrac
 import { lastUse, type Use } from "./last-use.ts";
 import { type Say, useSay } from "./say.ts";
 import { type Used, useUsed } from "./used-by-cell.tsx";
+import { VmHostKind } from "./vm-host.ts";
 import { isHere, StateSign, type Tone, VmRow } from "./vm-row.tsx";
 
 type Conversation = NonNullable<ComposerButtonProps["where"]["conversation"]>;
@@ -38,23 +42,29 @@ const NO_USES: readonly SessionUse[] = [];
 export function BoxeryPart({ where }: ComposerButtonProps) {
 	const me = useMe();
 	if (me?.kind !== "person" || !me.owner) return null;
-	const { session, conversation } = where;
-	if (session === undefined) return <Item use={undefined} />;
-	return conversation === undefined ? null : <InMain conversation={conversation} session={session} />;
+	const { workspace, session, conversation } = where;
+	if (session === undefined) return <Item use={undefined} workspace={workspace} />;
+	return conversation === undefined ? null : (
+		<InMain conversation={conversation} session={session} workspace={workspace} />
+	);
 }
 
-type InSession = { readonly session: SessionId; readonly conversation: Conversation };
+type InSession = {
+	readonly workspace: WorkspaceId;
+	readonly session: SessionId;
+	readonly conversation: Conversation;
+};
 
 /** Once per session: a subagent's composer draws none. */
-function InMain({ session, conversation }: InSession) {
+function InMain({ workspace, session, conversation }: InSession) {
 	const main = useMainConversation(session);
 	return main.kind === "ready" && main.main === conversation ? (
-		<SessionItem conversation={conversation} session={session} />
+		<SessionItem conversation={conversation} session={session} workspace={workspace} />
 	) : null;
 }
 
 /** The item with what this session's agent last used, its transcript read twice a minute. */
-function SessionItem({ session, conversation }: InSession) {
+function SessionItem({ workspace, session, conversation }: InSession) {
 	const hosts = useHosts();
 	const feed = useHeld(AgentConversation, { session, conversation }, NO_READ);
 	const read = feed.kind === "ready" ? feed.held.can.read : undefined;
@@ -71,7 +81,7 @@ function SessionItem({ session, conversation }: InSession) {
 		return () => clearInterval(timer);
 	}, [read, run]);
 	const use = useMemo(() => lastUse(entries, hosts), [entries, hosts]);
-	return <Item session={session} use={use} />;
+	return <Item session={session} use={use} workspace={workspace} />;
 }
 
 /** The hosts as last checked. */
@@ -81,9 +91,14 @@ function useHosts(): readonly Host[] {
 	return status?.kind === "hosts" ? status.hosts : NO_HOSTS;
 }
 
-type ItemProps = { readonly use: Use | undefined; readonly session?: SessionId };
+type ItemProps = {
+	/** Whose settings the gear opens. */
+	readonly workspace: WorkspaceId;
+	readonly use: Use | undefined;
+	readonly session?: SessionId;
+};
 
-function Item({ use, session }: ItemProps) {
+function Item({ workspace, use, session }: ItemProps) {
 	const t = useSay();
 	const popup = usePopup();
 	const [explained, setExplained] = useState(false);
@@ -125,6 +140,7 @@ function Item({ use, session }: ItemProps) {
 								>
 									<InfoIcon />
 								</IconButton>
+								<SettingsButton onOpen={() => popup.onOpenChange(false)} workspace={workspace} />
 								{status.kind === "missing" || plain === undefined ? null : (
 									<IconButton
 										aria-label={t("refresh")}
@@ -147,6 +163,39 @@ function Item({ use, session }: ItemProps) {
 				</Popover.Positioner>
 			</Popover.Portal>
 		</Popover.Root>
+	);
+}
+
+type SettingsButtonProps = { readonly workspace: WorkspaceId; readonly onOpen: () => void };
+
+/** Opens Boxery's settings in effect here, read only where they come from above; those disabled here, where all are. */
+function SettingsButton({ workspace, onOpen }: SettingsButtonProps) {
+	const t = useSay();
+	const links = useLinks();
+	const listed = useManagedThings(workspace, { kind: VmHostKind });
+	// Nearest last.
+	const rows = listed.kind === "ready" ? listed.rows : [];
+	const nearest = rows.findLast(({ hidden }) => !hidden) ?? rows.at(-1);
+	if (nearest === undefined) return null;
+	const open = () => {
+		onOpen();
+		links.open({ kind: "thing", workspace, thing: nearest.thing }, { kind: "settings" });
+	};
+	return (
+		<Tooltip.Root>
+			<Tooltip.Trigger
+				render={
+					<IconButton aria-label={t("settings")} hierarchy="tertiary" onClick={open}>
+						<SettingsIcon />
+					</IconButton>
+				}
+			/>
+			<Tooltip.Portal>
+				<Tooltip.Positioner>
+					<Tooltip.Popup>{t("settings")}</Tooltip.Popup>
+				</Tooltip.Positioner>
+			</Tooltip.Portal>
+		</Tooltip.Root>
 	);
 }
 

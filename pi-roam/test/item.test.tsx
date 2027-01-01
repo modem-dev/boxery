@@ -8,13 +8,16 @@ import {
 	epochPlus,
 	invalid,
 	ordered,
+	type ThingId,
 } from "@earendil-works/pi-roam/v1";
 import { AgentConversation } from "@earendil-works/pi-roam/v1/sessions";
 import { ids } from "@earendil-works/pi-roam/v1/testing";
 import { type PageStandIns, pageStandIns, standInRows, standInValue } from "@earendil-works/pi-roam/v1/testing/page";
 import type { ComposerButtonProps } from "@earendil-works/pi-roam/v1/web/transcript";
+import { waitFor } from "@testing-library/dom";
 import { BoxeryPart } from "../boxery-item.tsx";
 import { BoxeryStatus, SessionUse, type Status, type Vm } from "../contract.ts";
+import { VmHostKind } from "../vm-host.ts";
 import web from "../web.tsx";
 
 type ConversationKey = NonNullable<ComposerButtonProps["where"]["conversation"]>;
@@ -34,6 +37,8 @@ let page: PageStandIns;
 let transcript: unknown[] = [];
 let status: Status;
 let uses: SessionUse[] = [];
+/** Boxery's settings as this session has them: what Global's is there, and one of its own. */
+let settings: { readonly thing: ThingId; readonly hidden?: boolean }[] = [];
 const UseOrder = ordered(SessionUse, { key: ["vm", "host"] });
 const ticks: "read"[] = ["read"];
 
@@ -46,7 +51,12 @@ async function open(conversation: ConversationKey | undefined = MAIN, inSession 
 				kind: ids.kind("pi.things.pi"),
 				name: "Root",
 				children: [
-					{ workspace: session, kind: ids.kind("pi.sessions.session"), name: "Work" },
+					{
+						workspace: session,
+						kind: ids.kind("pi.sessions.session"),
+						name: "Work",
+						things: settings.map((each) => ({ ...each, kind: VmHostKind.name, name: "Boxery", ticks: ["read"] })),
+					},
 					{ workspace: other, kind: ids.kind("pi.sessions.session"), name: "Fix the login page" },
 				],
 			},
@@ -126,6 +136,7 @@ const hosts = (running: boolean): Status => ({
 beforeEach(() => {
 	transcript = [];
 	uses = [];
+	settings = [];
 });
 afterEach(() => page.close(context));
 
@@ -163,6 +174,28 @@ it("tells a running VM from one this session uses", async () => {
 	// The transcript doesn't say on which machine: whose VM it is, the server alone says.
 	await page.screen.findByText("Unknown");
 	assert.ok(page.screen.queryByText("This session") === null);
+});
+
+it("opens Boxery's settings in effect here from its header", async () => {
+	const [far, near] = [
+		ids.thing("0199c0d3-0000-7000-8000-000000000001"),
+		ids.thing("0199c0d3-0000-7000-8000-000000000002"),
+	];
+	for (const [listed, opened] of [
+		[[{ thing: far }, { thing: near }], near],
+		[[{ thing: far, hidden: true }], far],
+	] as const) {
+		await page?.close(context);
+		status = hosts(true);
+		settings = [...listed];
+		await open();
+		await page.user.click(await button("1 VM running"));
+		await page.user.click(await button("Boxery settings"));
+		assert.equal(page.history.url, `/at/w/${session}/t/${opened}/settings`);
+		// The list closes, once its fade is over.
+		await waitFor(() => assert.ok(page.screen.queryByRole("heading", { name: "Boxery VMs" }) === null));
+	}
+	assert.deepEqual(page.errors, []);
 });
 
 it("shows on a new session's screen", async () => {
