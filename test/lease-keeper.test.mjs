@@ -18,6 +18,7 @@ chmodSync(path.join(dir, "bin/ssh"), 0o755);
 process.env.PATH = `${path.join(dir, "bin")}:${process.env.PATH}`;
 process.env.BOXERY_HOME = home;
 const core = await import("../core/boxery-core.mjs");
+const { releaseLease } = await import("../core/leases.mjs");
 
 const log = () => hostCalls(dir).map((l) => l.slice(l.indexOf(": ") + 2)).filter((c) => c !== "help"); // (help: the --json probe)
 const reset = () => rmSync(path.join(dir, "host.calls"), { force: true });
@@ -90,6 +91,33 @@ test("a heartbeat that can't reach the host keeps the lease until it would have 
 	} finally {
 		writeFileSync(ssh, config);
 	}
+});
+
+test("a lease another process here released is lost at the next heartbeat, not when it would have expired", async () => {
+	reset();
+	const lost = [];
+	const k = new core.LeaseKeeper({ everyMs: () => 300, onLost: (l, e) => lost.push([l.name, /** @type {Error} */ (e).message]) });
+	await k.acquire({ ttl: 600 });
+	await core.withHost(core.currentHost(), () => releaseLease("pool-1"));
+	await until(() => lost.length === 1);
+	assert.match(lost[0][1], /no local lease|released meanwhile/);
+	assert.equal(k.find("pool-1"), null);
+});
+
+test("confirm asks the host: a lease it refuses is lost, one it can't be asked about is kept", async () => {
+	reset();
+	const lost = [];
+	const k = new core.LeaseKeeper({ everyMs: () => 60_000, onLost: (l) => lost.push(l.name) });
+	assert.equal(await k.confirm("pool-1"), null, "no lease, nothing to confirm");
+	const l = await k.acquire({ ttl: 600 });
+	assert.equal(await k.confirm("pool-1"), null);
+	const file = path.join(home, "config"), config = readFileSync(file, "utf8");
+	writeFileSync(file, config.replace(/^HOST_BIN=.*$/m, "HOST_BIN='/nonexistent/boxery-host'"));
+	try { assert.ok(await k.confirm("pool-1")); } finally { writeFileSync(file, config); }
+	assert.deepEqual([k.find("pool-1"), lost], [l, []]);
+	writeFileSync(failRenew, "");
+	try { assert.match((await k.confirm("pool-1"))?.message ?? "", /lease expired/); } finally { rmSync(failRenew); }
+	assert.deepEqual([k.find("pool-1"), lost], [null, ["pool-1"]]);
 });
 
 test("renew with a new ttl keeps it; a failed renew loses the lease; releaseAll gives everything back", async () => {

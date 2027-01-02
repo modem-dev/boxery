@@ -909,6 +909,92 @@ describe("stateless clients (2026-07-28)", () => {
 		}
 	});
 
+	/** A client whose server's clock can be moved on (skip: ms), and whose leases are renewed every 50 ms, not 20 s. */
+	const timed = (caps = { elicitation: { form: {} } }) => {
+		const offset = path.join(dir, "clock"), pre = path.join(dir, "clock.mjs");
+		writeFileSync(offset, "0");
+		writeFileSync(pre, `import { readFileSync } from "node:fs";
+const now = Date.now, every = globalThis.setInterval;
+Date.now = () => now() + Number(readFileSync(${JSON.stringify(offset)}, "utf8") || 0);
+globalThis.setInterval = (f, ms, ...a) => every(f, ms >= 20_000 ? 50 : ms, ...a);
+`);
+		const c = client(["--vm", "fakevm"], { NODE_OPTIONS: `--import=${pre}` });
+		const ask = (method, params = {}) => c.call(method, { ...params, _meta: meta(caps) });
+		let at = 0;
+		return Object.assign(c, { ask, run: async (name, args, extra = {}) => (await ask("tools/call", { name, arguments: args, ...extra })).result, skip: (ms) => writeFileSync(offset, String(at += ms)) });
+	};
+	const renewals = () => hostCalls(dir).filter((l) => / renew /.test(l)).length;
+	const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+	/** Whether the server renews its lease now. */
+	const renews = async () => { await pause(300); const n = renewals(); await pause(600); return renewals() > n; };
+	const grant = { vm: "pool-1", spec: "ssh-agent", reason: "git push" };
+	const answered = (ask, action) => ({ requestState: ask.requestState, inputResponses: { approve: { action } } });
+	const poolGrants = () => { try { return readFileSync(path.join(env.BOXERY_HOME, "grants/pool-1"), "utf8"); } catch { return ""; } };
+	const pool = { timeout: 40_000 };
+
+	test("an open vm_grant prompt keeps the lease past its TTL, until it is answered or expires", pool, async () => {
+		const c = timed();
+		try {
+			await c.run("vm_lease", { action: "acquire", ttl: 60 });
+			const first = await c.run("vm_grant", grant);
+			assert.equal(first.resultType, "input_required");
+			c.skip(150_000);
+			assert.equal(await renews(), true, "the user is still being asked");
+			assert.match((await c.run("vm_grant", grant, answered(first, "decline"))).content[0].text, /^The user declined/);
+			c.skip(150_000);
+			assert.equal(await renews(), false, "answered, and idle for longer than the TTL");
+
+			// Dropped by the client without a word: kept for an hour, no longer; and then it can't be approved.
+			const dropped = await c.run("vm_grant", grant);
+			c.skip(59 * 60_000);
+			assert.equal(await renews(), true);
+			c.skip(2 * 60_000);
+			assert.equal(await renews(), false);
+			assert.equal((await c.run("vm_grant", grant, answered(dropped, "accept"))).resultType, "input_required", "an expired prompt is asked again");
+			assert.equal(poolGrants(), "");
+		} finally {
+			c.p.stdin.end(); // a prompt is open: the lease goes back all the same
+			await new Promise((r) => c.p.on("exit", r));
+		}
+		assert.match(hostCalls(dir).at(-1) ?? "", /: release l-/);
+	});
+
+	test("an approval for a VM whose lease ended meanwhile grants nothing", pool, async () => {
+		const fails = path.join(dir, "renew-fails");
+		const ended = (r) => { assert.equal(r.isError, true, JSON.stringify(r)); assert.match(r.content[0].text, /^The lease on pool-1 ended while the user was asked, so nothing was granted/); assert.equal(poolGrants(), ""); };
+		const release = () => { for (const f of readdirSync(path.join(env.BOXERY_HOME, "leases"))) rmSync(path.join(env.BOXERY_HOME, "leases", f)); };
+		const c = timed(), old = client();
+		try {
+			// noticed by a heartbeat before the answer
+			await c.run("vm_lease", { action: "acquire", ttl: 60 });
+			let ask = await c.run("vm_grant", grant);
+			writeFileSync(fails, "");
+			await pause(500);
+			ended(await c.run("vm_grant", grant, answered(ask, "accept")));
+			rmSync(fails);
+			// leased since the prompt: not the lease (here: none) the user was asked about
+			release();
+			ask = await c.run("vm_grant", grant);
+			await c.run("vm_lease", { action: "acquire", ttl: 60 });
+			ended(await c.run("vm_grant", grant, answered(ask, "accept")));
+			// released by another process on this machine
+			ask = await c.run("vm_grant", grant);
+			release();
+			ended(await c.run("vm_grant", grant, answered(ask, "accept")));
+
+			// An older client, its prompt open during the call: nobody noticed yet, so the host is asked.
+			await old.call("initialize", { protocolVersion: "2025-11-25", capabilities: { elicitation: {} }, clientInfo: { name: "t", version: "0" } });
+			await old.tool("vm_lease", { action: "acquire", ttl: 600 });
+			old.onRequest = () => { writeFileSync(fails, ""); return { action: "accept", content: {} }; };
+			ended(await old.tool("vm_grant", grant));
+		} finally {
+			rmSync(fails, { force: true });
+			c.close();
+			old.close();
+			release();
+		}
+	});
+
 	test("job.finished: one event when the job ends; cancelling ends the stream without a reply", jobs, async () => {
 		const c = stateless();
 		try {
@@ -952,7 +1038,7 @@ describe("stateless clients (2026-07-28)", () => {
 			const refused = async (params) => (await c.ask("events/stream", { cursor: null, ...params })).error;
 			const sub = (args) => refused({ name: "job.finished", arguments: args });
 			assert.deepEqual([(await refused({ name: "nope" })).code, (await refused({ name: "nope" })).data], [-32023, { kind: "event" }]);
-			assert.match((await sub({ vm: "fakevm", job: "job-none" })).message, /unknown job: job-none/);
+			assert.match((await sub({ vm: "fakevm", job: "job-none" })).message, /unknown job: VM fakevm has no job-none/);
 			assert.equal((await sub({ vm: "fakevm", job: "job-none" })).code, -32602);
 			for (const bad of [{ vm: "fakevm" }, { job: "job-none" }, { vm: "fakevm", job: "$(id)" }, { vm: "-x", job: "job-none" }, { vm: "fakevm", job: "job-none", host: "nope" }, { vm: "fakevm", job: "job-none", extra: 1 }])
 				assert.equal((await sub(bad)).code, -32602, JSON.stringify(bad));

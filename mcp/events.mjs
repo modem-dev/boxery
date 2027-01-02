@@ -110,7 +110,7 @@ export async function streamEvents({ session, id, params, send, signal, log }) {
 			session.watches.add(watch);
 			await core.withHost(host, async () => {
 				// A wrong job or VM is refused here, while the client still waits for an answer.
-				await core.jobRecord(vm, job, { signal }).catch((e) => { throw e.gone ? invalid(e.message) : e; });
+				await core.jobRecord(vm, job, { signal }).catch((e) => { throw signal.aborted ? e : refusal(e, vm, job, log); });
 				begin();
 				const record = await core.jobFinished(vm, job, {
 					signal,
@@ -128,8 +128,8 @@ export async function streamEvents({ session, id, params, send, signal, log }) {
 		await new Promise((resolve) => (signal.aborted ? resolve(undefined) : signal.addEventListener("abort", resolve, { once: true })));
 	} catch (/** @type {any} */ e) {
 		if (signal.aborted) return;
-		if (!heartbeat) throw e; // like a failed vm_jobs call: the agent is there and asked
-		// Later the agent may be unattended, and the error can quote the VM: log it, and send our own words.
+		if (!heartbeat) throw e; // refused (refusal)
+		// The agent may be unattended, and the error can quote the VM: log it, and send our own words.
 		log(`job.finished ${vm}/${job} ended: ${e.message}`);
 		const { code, message, data } = e.gone ? jobGone(`${job} can't be found any more: VM ${vm}, the lease on it or the job is gone`)
 			: rpcError(-32603, e.unreachable ? `VM ${vm} couldn't be reached for a long time, so ${job} is no longer watched (vm_info shows the VM's state)` : `watching ${job} failed (the MCP server's log says why)`);
@@ -139,6 +139,14 @@ export async function streamEvents({ session, id, params, send, signal, log }) {
 		session.watches.delete(watch);
 	}
 	return { _meta };
+}
+
+/** Why a subscription can't start. A client may subscribe again by itself, so this doesn't quote the VM either: only
+ * what the host's records say (known) is passed on. @param {any} e @param {string} vm @param {string} job @param {(...a: unknown[]) => void} log */
+function refusal(e, vm, job, log) {
+	log(`job.finished ${vm}/${job} refused: ${e.message}`);
+	if (e.gone) return invalid(e.known ? e.message : `unknown job: VM ${vm} has no ${job} (vm_jobs {action:'list'} shows its jobs)`);
+	return rpcError(-32603, e.known ? e.message : `${job} couldn't be read on VM ${vm}: the VM can't be reached, or it failed there (try vm_jobs {action:'list'}; the MCP server's log says more)`);
 }
 
 /** No free text from the VM goes in the event (no command, no output; the core checks the record): the client may

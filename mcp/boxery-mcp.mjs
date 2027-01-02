@@ -28,7 +28,7 @@ import { EVENTS_EXT, listEvents, streamEvents, watched } from "./events.mjs";
  * @typedef {ToolSession & { id: string, inflight: Map<unknown, AbortController>, peer: Peer,
  *   lastActive: number, pending: Map<string, (msg: any) => void>, requestSeq: number,
  *   approve?: (req: { message: string, send: Notify, signal: AbortSignal }) => Promise<string>,
- *   prompts: Map<string, { message: string, expires: number }>, streams: Map<unknown, AbortController>, watches: Set<Watch> }} Session
+ *   prompts: Map<string, { message: string, lease: string, expires: number }>, streams: Map<unknown, AbortController>, watches: Set<Watch> }} Session
  */
 /**
  * What the client speaks and can do: from initialize, or (stateless: 2026-07-28 and later) from each request's _meta.
@@ -179,11 +179,12 @@ function newSession() {
 	// Requests this server sent the client (elicitation), by id, awaiting the client's response.
 	session.pending = new Map();
 	session.requestSeq = 0;
-	// Leases are renewed while the session is in use: a call is running, one ran within the TTL, or the
-	// client waits for a job on that VM to end (an idle agent makes no calls).
+	// Leases are renewed while the session is in use: a call is running, one ran within the TTL, the client
+	// waits for a job on that VM to end (an idle agent makes no calls), or the user has a vm_grant prompt open.
+	// The client may drop a prompt without telling us: it then keeps the leases until it expires.
 	// An abandoned session (HTTP client gone without DELETE) stops renewing, and the host reaper resets the VM.
 	session.keeper = new core.LeaseKeeper({
-		alive: (l) => session.inflight.size > 0 || Date.now() - session.lastActive < l.ttl * 1000 || watched(session.watches, l),
+		alive: (l) => session.inflight.size > 0 || Date.now() - session.lastActive < l.ttl * 1000 || watched(session.watches, l) || openPrompts(session) > 0,
 		/** @param {Lease} l @param {any} e */
 		onLost(l, e) {
 			log(`lost lease on ${l.name} (${e.message})`);
@@ -280,26 +281,34 @@ function clientRequest(session, send, method, params, signal) {
 const NO_FIELDS = { type: "object", properties: {} }; // the prompt is only accept or decline
 const answerOf = (/** @type {any} */ r) => (["accept", "decline"].includes(r?.action) ? r.action : "cancel");
 
+/** How many vm_grant prompts (retryApprover) still wait for an answer; expired ones are dropped. @param {Session} session */
+function openPrompts(session) {
+	for (const [k, p] of session.prompts) if (p.expires <= Date.now()) session.prompts.delete(k);
+	return session.prompts.size;
+}
+
 /**
  * vm_grant's prompt for a stateless client, which takes no requests from us: the call ends with the prompt
  * (ask, an input_required result), and the client repeats it with the user's answer and our requestState.
  * An answer counts once, within PROMPT_TTL_MS, and only for the exact text the user saw: if the same call now
- * means something else (a symlink moved), they are asked again. Several prompts can be open: the client may
- * drop one without telling us.
+ * means something else (a symlink moved), they are asked again. An approval for a VM whose lease ended since is
+ * refused. Several prompts can be open: the client may drop one without telling us.
  * @param {Session} session @param {Peer} peer @param {any} params
  */
 function retryApprover(session, peer, params) {
 	/** @type {object | null} */
 	let ask = null;
-	const approve = async (/** @type {string} */ message) => {
-		const now = Date.now();
-		for (const [k, p] of session.prompts) if (p.expires <= now) session.prompts.delete(k);
-		const shown = session.prompts.get(params.requestState);
+	openPrompts(session); // (drops expired ones)
+	const shown = session.prompts.get(params.requestState);
+	session.prompts.delete(params.requestState); // answered, whatever comes of the call: it keeps no lease any more
+	const approve = async (/** @type {string} */ message, lease = "") => {
 		const answer = params.inputResponses?.approve;
-		if (shown) session.prompts.delete(params.requestState);
-		if (shown?.message === message && answer) return answerOf(answer);
+		const same = shown?.message === message && answer;
+		if (same && answerOf(answer) !== "accept") return answerOf(answer);
+		if (shown && shown.lease !== lease) throw Object.assign(new Error("the lease ended"), { leaseEnded: true });
+		if (same) return answerOf(answer);
 		const requestState = randomUUID();
-		session.prompts.set(requestState, { message, expires: now + PROMPT_TTL_MS });
+		session.prompts.set(requestState, { message, lease, expires: Date.now() + PROMPT_TTL_MS });
 		ask = {
 			resultType: "input_required",
 			inputRequests: { approve: { method: "elicitation/create", params: { mode: "form", message, requestedSchema: NO_FIELDS } } },

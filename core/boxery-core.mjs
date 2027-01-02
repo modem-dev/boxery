@@ -49,7 +49,7 @@ export { q } from "./shell.mjs";
 /** A validated vm_grant request (parseGrantRequest). @typedef {{ kind: "ssh-agent" | "github" | "http" | "env" | "file" | "llm", spec: string, readonly?: boolean, cmd?: string, auth?: string, host?: string, var?: string, provider?: string, local?: string, requested?: string, remote?: string }} GrantSpec */
 /** vm_grant arguments. @typedef {{ spec?: unknown, readonly?: boolean, reason?: unknown }} GrantRequestArgs */
 /** @typedef {"accept" | "decline" | "cancel"} ApprovalAnswer */
-/** @typedef {(message: string) => Promise<ApprovalAnswer | string>} Approve */
+/** lease: which lease the VM has now (leaseMark), for a prompt answered in a later call. @typedef {(message: string, lease?: string) => Promise<ApprovalAnswer | string>} Approve */
 /** A VM as `boxery ls --json` lists it (docs/cli.md); `addr` is from hosts before ssh_addr. @typedef {{ name: string, state?: string | null, ssh_addr?: string | null, addr?: string | null, disk_size?: number | null, disk_used?: number | null, tunnel?: string | null, lease?: { state?: string, [k: string]: any } | null, shape?: string | null, cpus?: number | null, mem?: number | null, desktop?: boolean, os?: string, grants?: Grant[], guest?: GuestInfo, created_at?: number | null, created_by?: string | null, agent?: VmAgent | null, last_connected_at?: number | null, auto_delete?: AutoDelete | null }} VmInfo */
 /** ls --json's agent: which agent made the VM (later: said with set-agent, not recorded then). @typedef {{ name: string | null, session: string | null, label: string | null, later: boolean }} VmAgent */
 /** ls --json's auto_delete: the VM is deleted at deletes_at, null while it isn't stopped. @typedef {{ days: number, stopped_since: number | null, deletes_at: number | null }} AutoDelete */
@@ -406,7 +406,7 @@ export function sshRun(vm, script, opts = {}) {
 			if (code === 255 && stopped) return reject(new Error(said));
 			const result = { code, stdout: Buffer.concat(out), stderr: err };
 			if (code !== 255) return resolve(result);
-			withHost(host, () => vmProblem(vm, { env: opts.env })).then((p) => (p ? reject(Object.assign(new Error(p.message), { gone: !!(p.missing || p.unleased) })) : resolve(result)), () => reject(new Error(said)));
+			withHost(host, () => vmProblem(vm, { env: opts.env })).then((p) => (p ? reject(Object.assign(new Error(p.message), { gone: !!(p.missing || p.unleased), known: p.known })) : resolve(result)), () => reject(new Error(said)));
 		});
 		if (opts.input != null) {
 			child.stdin.on("error", () => {}); // EPIPE if the remote side exits early; the exit code reports it
@@ -1372,9 +1372,9 @@ export function oneAtATime(approve) {
 /**
  * vm_grant: ask the user to grant VM `vm` something, then apply the shared operation in-process.
  * ctx.approve(message) shows the prompt (absent: the front-end can't prompt, so the user gets the command).
- * @param {string} vm @param {GrantRequestArgs} a @param {{ approve?: Approve, localCwd?: string, signal?: AbortSignal }} [ctx] @returns {Promise<ToolResult>}
+ * @param {string} vm @param {GrantRequestArgs} a @param {{ approve?: Approve, localCwd?: string, signal?: AbortSignal, session?: { keeper: LeaseKeeper } }} [ctx] @returns {Promise<ToolResult>}
  */
-export async function grantRequest(vm, a, { approve, localCwd, signal } = {}) {
+export async function grantRequest(vm, a, { approve, localCwd, signal, session } = {}) {
 	const g = parseGrantRequest(a, { localCwd });
 	const host = currentHost().name;
 	const command = grantCommand("grant", vm, host, g);
@@ -1384,18 +1384,33 @@ export async function grantRequest(vm, a, { approve, localCwd, signal } = {}) {
 		return { text: `${vm} already has ${g.spec}; login shells (and vm_bash) have it. If it still fails, the problem is elsewhere: tell the user what you saw.` };
 	const manual = `Ask the user to run this on their machine:\n  ${command}`;
 	if (!approve) return { text: `This client can't show the user an approval prompt, so nothing was granted. ${manual}`, isError: true };
+	// A prompt can stay open for long. If the VM's lease ended meanwhile, its name may be someone else's VM now.
+	const lease = leaseMark(vm, session?.keeper);
+	const ended = { text: `The lease on ${vm} ended while the user was asked, so nothing was granted: the VM may have been reset, or be someone else's now. Tell the user. If the work still needs a VM, lease one (vm_lease acquire) and ask again.`, isError: true };
 	let answer;
 	try {
-		answer = await approve(grantPrompt(vm, host, g, a.reason));
+		answer = await approve(grantPrompt(vm, host, g, a.reason), lease);
 	} catch (e) {
 		if (signal?.aborted) throw e;
+		if (/** @type {{ leaseEnded?: boolean } | undefined} */ (e)?.leaseEnded) return ended;
 		if (/** @type {{ busy?: boolean } | undefined} */ (e)?.busy) return { text: "Another grant request is waiting for the user's answer. Wait for it before asking again.", isError: true };
 		return { text: `The approval prompt failed (${/** @type {Error | undefined} */ (e)?.message ?? e}), so nothing was granted. ${manual}`, isError: true };
 	}
 	if (answer !== "accept")
 		return { text: `The user ${answer === "decline" ? "declined" : "dismissed"} the request; ${vm} did not get ${g.spec}. Don't ask for it again unless the user brings it up, and don't get it into the VM another way (vm_copy, vm_write, vm_bash): carry on without it, or ask them how to proceed.` };
+	if (leaseMark(vm, session?.keeper) !== lease) return ended;
+	const unsure = await session?.keeper.confirm(vm);
+	if (leaseMark(vm, session?.keeper) !== lease) return ended;
+	if (unsure) return { text: `The user approved, but the host couldn't confirm that this session still has its lease on ${vm} (${unsure.message}), so nothing was granted. Ask again once the host answers.`, isError: true };
 	const out = await addGrants(vm, [g], { signal });
 	return { text: `The user approved: ${vm} now has ${g.spec}. New login shells (vm_bash runs one) pick it up.\n${out}` };
+}
+
+/** What tells one lease on `vm` from the next: the session's, and the one recorded on this machine (the CLI's
+ *  too) while it lasts. Empty for a VM without one. @param {string} vm @param {LeaseKeeper} [keeper] */
+function leaseMark(vm, keeper) {
+	const local = findLease(vm);
+	return [keeper?.find(vm)?.id, local && local.expires * 1000 > Date.now() ? local.id : null].filter(Boolean).join(" ");
 }
 
 /** @param {string} name */
@@ -1560,7 +1575,8 @@ function assertSeconds(what, v, min, max) {
  * The pool leases one front-end session holds. Each is renewed at a third of its TTL while
  * alive(lease) says the session is still using it; otherwise it is left to expire on the host. When the
  * host refuses to renew it, it is gone (expired, reaped, host rebooted) and the VM may already belong to
- * someone else, so the lease is forgotten and onLost(lease, error) runs. A heartbeat that can't reach the
+ * someone else, so the lease is forgotten and onLost(lease, error) runs. So it is when another process here
+ * released it (its local record is gone). A heartbeat that can't reach the
  * host is tried again until the lease would have expired. Every lease remembers the host it came from;
  * renew/release run against that host.
  */
@@ -1606,15 +1622,28 @@ export class LeaseKeeper {
 
 	/** @param {Lease} lease */
 	async #heartbeat(lease) {
-		if (!this.leases.has(lease.id) || !this.alive(lease)) return;
+		if (this.leases.has(lease.id) && this.alive(lease)) await this.#tryRenew(lease);
+	}
+
+	/** Renew; on failure, forget the lease if it is gone. Resolves with what went wrong, or null. @param {Lease} lease @returns {Promise<Error | null>} */
+	async #tryRenew(lease) {
 		try {
 			await withHost(lease.host, () => this.#renew(lease, lease.ttl));
+			return null;
 		} catch (e) {
 			const { fromHost, exitCode } = /** @type {{ fromHost?: boolean, exitCode?: number }} */ (e);
-			const refused = fromHost && exitCode === 1; // (255: ssh couldn't connect)
-			if (!refused && Date.now() < lease.expiresAt) return;
-			if (this.#forget(lease)) this.onLost(lease, e);
+			const refused = (fromHost && exitCode === 1) // (255: ssh couldn't connect)
+				|| !withHost(lease.host, () => findLease(lease.id)); // another process here released it
+			if ((refused || Date.now() >= lease.expiresAt) && this.#forget(lease)) this.onLost(lease, e);
+			return /** @type {Error} */ (e);
 		}
+	}
+
+	/** Ask the host whether the session still has its lease on VM `name`, by renewing it; one that is gone is
+	 *  forgotten. Resolves with what went wrong, or null (also without a lease). @param {string} name */
+	async confirm(name) {
+		const lease = this.find(name);
+		return lease ? this.#tryRenew(lease) : null;
 	}
 
 	/** @param {Lease} lease @param {number} ttl */

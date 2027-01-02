@@ -151,7 +151,15 @@ The event says which job ended, its state and its exit code. It leaves out the c
 
 `acquire` waits up to `wait` seconds for a free VM, leases it for `ttl` seconds (default 1800, max 8 hours) and makes it the current VM.
 
-The server renews leases while the session is active, or [waiting to be told a job ended](#be-told-when-a-job-ends), and releases them when it ends. A released VM resets to its clean image, so copy out anything you need first. If an HTTP client vanishes without closing its session, the lease expires and the host resets the VM.
+The server renews leases while the session is in use, and releases them when it ends. In use means that the agent works, [waits to be told a job ended](#be-told-when-a-job-ends), or has asked you for a [grant](grants.md#agents-can-ask) you haven't answered yet. A released VM resets to its clean image, so copy out anything you need first. If an HTTP client vanishes without closing its session, the lease expires and the host resets the VM.
+
+<details>
+<summary>Details</summary>
+
+- A grant prompt can be answered for an hour. If the client drops it without an answer, the session's leases are still kept until that hour is over, or the session ends.
+- If a VM's lease ended while you were asked, your approval does nothing: the VM may be someone else's by then. The agent is told to lease a VM and ask again.
+
+</details>
 
 ## Atomic file edits
 
