@@ -66,7 +66,7 @@ Inside `--copy-root`, `..` and symlinks can't escape. boxery's config, `~/.ssh`,
 
 ## Protocol features
 
-The server supports MCP `2024-11-05` through `2025-11-25`, and uses newer features only with clients that negotiate them:
+The server supports MCP `2024-11-05` through `2026-07-28` over stdio, and through `2025-11-25` over HTTP. It uses newer features only with clients that negotiate them:
 
 | Feature | What you get |
 |---|---|
@@ -74,6 +74,7 @@ The server supports MCP `2024-11-05` through `2025-11-25`, and uses newer featur
 | Progress | Live output from `vm_bash` and long `vm_manage` calls, when the client sends a progress token |
 | Elicitation | `vm_grant` asks you to approve in the client's own dialog. Other clients get the `boxery grant` command to run ([Agents can ask](grants.md#agents-can-ask)) |
 | Structured output | `vm_jobs` and `vm_info` return `structuredContent` too |
+| Events (experimental) | The agent is told [when a background job ends](#be-told-when-a-job-ends). stdio only |
 | MCP Apps | [`vm_view`](#live-desktop-view), the live desktop |
 
 ## Live desktop view
@@ -111,6 +112,32 @@ These are the same jobs as `boxery run --bg` ([CLI](cli.md#background-command-jo
 
 Cancelling a call only stops watching. The job keeps running.
 
+### Be told when a job ends
+
+Instead of waiting, an agent can subscribe to `job.finished` and be woken when the job ends. This uses [MCP Events](https://modelcontextprotocol.io/extensions/events/overview), which is experimental here and in clients, and works only when the server runs over stdio.
+
+In Claude Code (2.1.345 or later, [requirements](https://code.claude.com/docs/en/mcp#mcp-events)), turn events on when you start it:
+
+```bash
+CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude
+```
+
+Then ask for it, and approve the subscription:
+
+> Run the full test suite in the VM as a background job, subscribe to job.finished for it, and tell me what failed when it ends.
+
+The event says which job ended, its state and its exit code. It leaves out the command and its output, since the agent may act on it while you're away; it reads the output with `vm_jobs logs`.
+
+<details>
+<summary>Details</summary>
+
+- Subscription arguments are `vm`, `job` and, for a VM on another host, `host`. There is one event per subscription, sent at once if the job has already ended.
+- A [leased VM](#pool-leases) is kept until the job ends, even if the agent is idle. After that the lease lasts its usual `ttl`. Don't subscribe to a job that never ends, such as a server.
+- If the VM stops or the connection drops, boxery keeps trying for about half an hour, then ends the subscription so a leased VM isn't held for nothing. It also ends if the VM is removed or its lease is lost. Claude Code tells the agent only that the server refused the request, so it has to look up what happened to the VM.
+- If Claude Code lists no events, it may have remembered that an older boxery didn't support them. Start it once with `MCP_PROTOCOL_NEGOTIATION=auto` as well.
+
+</details>
+
 ## Pool leases
 
 `vm_lease` leases VMs from the host's [shared pool](pool.md):
@@ -124,7 +151,15 @@ Cancelling a call only stops watching. The job keeps running.
 
 `acquire` waits up to `wait` seconds for a free VM, leases it for `ttl` seconds (default 1800, max 8 hours) and makes it the current VM.
 
-The server renews leases while the session is active and releases them when it ends. A released VM resets to its clean image, so copy out anything you need first. If an HTTP client vanishes without closing its session, the lease expires and the host resets the VM.
+The server renews leases while the session is in use, and releases them when it ends. In use means that the agent works, [waits to be told a job ended](#be-told-when-a-job-ends), or has asked you for a [grant](grants.md#agents-can-ask) you haven't answered yet. A released VM resets to its clean image, so copy out anything you need first. If an HTTP client vanishes without closing its session, the lease expires and the host resets the VM.
+
+<details>
+<summary>Details</summary>
+
+- A grant prompt can be answered for an hour. If the client drops it without an answer, the session's leases are still kept until that hour is over, or the session ends.
+- If a VM's lease ended while you were asked, your approval does nothing: the VM may be someone else's by then. The agent is told to lease a VM and ask again.
+
+</details>
 
 ## Atomic file edits
 

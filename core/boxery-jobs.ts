@@ -147,7 +147,7 @@ function assertId(id: string | undefined): string {
 function meta(id: string): Meta {
 	const raw = readText(file(id, "json"));
 	if (raw == null) throw new UnknownJob(`unknown job: ${id}`);
-	return JSON.parse(raw) as Meta;
+	return { ...(JSON.parse(raw) as Meta), id }; // the file's name is the id: the job could have rewritten what's in it
 }
 
 /** A recorded process: its pid and, where /proc exists, its start time (to tell it from a reused pid). */

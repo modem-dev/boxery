@@ -15,15 +15,24 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as core from "../core/boxery-core.mjs";
 import { HOST_PARAM, runTool, sameHost, TOOLS as SHARED_TOOLS, VM_PARAM } from "../core/boxery-tools.mjs";
+import { EVENTS_EXT, listEvents, streamEvents, watched } from "./events.mjs";
 /** @import { Lease } from "../core/boxery-core.mjs" */
+/** @import { Watch } from "./events.mjs" */
 /** @import { JsonSchema, ObjectSchema, Session as ToolSession, Tool, ToolContext } from "../core/boxery-tools.mjs" */
 /** Sends one JSON-RPC message to the client. @typedef {(message: object) => unknown} Notify */
 /**
  * One MCP client session: the shared tool session (current VM, host, leases; core/boxery-tools.mjs) plus protocol state.
- * pending: our requests to the client (elicitation) by id; approve: vm_grant's prompt (see elicitApprover).
- * @typedef {ToolSession & { id: string, inflight: Map<unknown, AbortController>, protocolVersion: string,
- *   lastActive: number, pending: Map<string, (msg: any) => void>, requestSeq: number, ui?: boolean, elicit?: boolean,
- *   approve?: (req: { message: string, send: Notify, signal: AbortSignal }) => Promise<string> }} Session
+ * peer: what the client said in initialize. pending: our requests to the client (elicitation) by id; approve:
+ * vm_grant's prompt (see elicitApprover); prompts: the same for stateless clients (see retryApprover).
+ * streams: open events/stream requests by id; watches: the jobs they wait for.
+ * @typedef {ToolSession & { id: string, inflight: Map<unknown, AbortController>, peer: Peer,
+ *   lastActive: number, pending: Map<string, (msg: any) => void>, requestSeq: number,
+ *   approve?: (req: { message: string, send: Notify, signal: AbortSignal }) => Promise<string>,
+ *   prompts: Map<string, { message: string, lease: string, expires: number }>, streams: Map<unknown, AbortController>, watches: Set<Watch> }} Session
+ */
+/**
+ * What the client speaks and can do: from initialize, or (stateless: 2026-07-28 and later) from each request's _meta.
+ * @typedef {{ protocolVersion: string, stateless?: boolean, ui?: boolean, elicit?: boolean, events?: boolean }} Peer
  */
 /** A tool as this server lists and runs it. @typedef {{ name: string, title: string, description: string, inputSchema: ObjectSchema, outputSchema?: JsonSchema, annotations: Tool["annotations"], noVm?: boolean, _meta?: object, run: Tool["run"] }} McpTool */
 
@@ -34,9 +43,15 @@ const VERSION = (() => {
 		return "0.0.0";
 	}
 })();
+// 2026-07-28 has no initialize: every request says its version and the client's capabilities. Over stdio the
+// process is still one client's, so the current VM and leases stay per process. HTTP needs initialize for
+// that (the revision dropped its session id), so it serves only the versions below, and clients fall back.
+const STATELESS_VERSIONS = ["2026-07-28"];
+const META = "io.modelcontextprotocol/";
+const PROMPT_TTL_MS = 60 * 60 * 1000; // how long an approval prompt can be answered (retryApprover)
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 // Fields newer revisions added are sent only to clients that negotiated them (versions are ISO dates).
-const since = (/** @type {Session} */ session, /** @type {string} */ version) => session.protocolVersion >= version;
+const since = (/** @type {Peer} */ peer, /** @type {string} */ version) => peer.protocolVersion >= version;
 const PROGRESS_INTERVAL_MS = 1000; // at most one status line per second per call
 const HEARTBEAT_MS = 5000; // and an elapsed-time line when a call has been quiet this long
 const MAX_BODY = 32 * 1024 * 1024; // HTTP request body limit, in bytes
@@ -155,7 +170,7 @@ const TOOL_MAP = new Map([...TOOLS, ...VIEW_TOOLS].map((t) => [t.name, t]));
 const allSessions = new Set();
 function newSession() {
 	const session = /** @type {Session} */ ({
-		id: randomUUID(), host: DEFAULT_HOST, current: DEFAULT_VM, currentHost: DEFAULT_VM ? DEFAULT_HOST : null, inflight: new Map(), protocolVersion: PROTOCOL_VERSIONS.at(-1), lastActive: Date.now(),
+		id: randomUUID(), host: DEFAULT_HOST, current: DEFAULT_VM, currentHost: DEFAULT_VM ? DEFAULT_HOST : null, inflight: new Map(), peer: { protocolVersion: PROTOCOL_VERSIONS.at(-1) }, prompts: new Map(), streams: new Map(), watches: new Set(), lastActive: Date.now(),
 		// Session hooks for the shared vm_manage / vm_lease (core/boxery-tools.mjs).
 		adopt(name, host) { session.current = name; session.host = session.currentHost = host; },
 		clear() { session.current = null; session.currentHost = null; },
@@ -164,10 +179,12 @@ function newSession() {
 	// Requests this server sent the client (elicitation), by id, awaiting the client's response.
 	session.pending = new Map();
 	session.requestSeq = 0;
-	// Leases are renewed while the session is in use: a call is running, or one ran within the TTL.
+	// Leases are renewed while the session is in use: a call is running, one ran within the TTL, the client
+	// waits for a job on that VM to end (an idle agent makes no calls), or the user has a vm_grant prompt open.
+	// The client may drop a prompt without telling us: it then keeps the leases until it expires.
 	// An abandoned session (HTTP client gone without DELETE) stops renewing, and the host reaper resets the VM.
 	session.keeper = new core.LeaseKeeper({
-		alive: (l) => session.inflight.size > 0 || Date.now() - session.lastActive < l.ttl * 1000,
+		alive: (l) => session.inflight.size > 0 || Date.now() - session.lastActive < l.ttl * 1000 || watched(session.watches, l) || openPrompts(session) > 0,
 		/** @param {Lease} l @param {any} e */
 		onLost(l, e) {
 			log(`lost lease on ${l.name} (${e.message})`);
@@ -178,10 +195,10 @@ function newSession() {
 	return session;
 }
 
-/** tools/list for this session: title/outputSchema only for clients on 2025-06-18 or later; vm_view only for MCP Apps clients. */
-const listTools = (/** @type {Session} */ session) =>
-	[...TOOLS, ...(session.ui ? VIEW_TOOLS : [])].map(({ run: _r, noVm: _n, title, outputSchema, ...t }) =>
-		since(session, "2025-06-18") ? { ...t, title, ...(outputSchema ? { outputSchema } : {}) } : t);
+/** tools/list for this client: title/outputSchema only for clients on 2025-06-18 or later; vm_view only for MCP Apps clients. */
+const listTools = (/** @type {Peer} */ peer) =>
+	[...TOOLS, ...(peer.ui ? VIEW_TOOLS : [])].map(({ run: _r, noVm: _n, title, outputSchema, ...t }) =>
+		since(peer, "2025-06-18") ? { ...t, title, ...(outputSchema ? { outputSchema } : {}) } : t);
 
 /**
  * Progress reporter for one tools/call, or undefined when the client sent no progressToken.
@@ -218,6 +235,7 @@ function progressReporter(token, notify, tool) {
 /** @param {Session} session */
 async function endSession(session) {
 	allSessions.delete(session);
+	for (const ac of session.streams.values()) ac.abort();
 	await session.keeper.releaseAll();
 }
 
@@ -230,12 +248,13 @@ async function shutdown() {
 }
 for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, shutdown);
 
-const instructions = (/** @type {Session} */ s) =>
+const instructions = (/** @type {Session} */ s, /** @type {Peer} */ peer) =>
 	core.guidance(s.current, {
 		host: s.host.name,
 		localToolsNote:
 			"Your other tools (shell, files) act on this machine, not a VM; use them only when you mean to work here.",
-	}) + (LOCAL_COPY_NOTE ? `\nvm_copy: ${LOCAL_COPY_NOTE}` : "") + (LOCAL_SYNC_NOTE ? `\nvm_sync: ${LOCAL_SYNC_NOTE}` : "");
+	}) + (LOCAL_COPY_NOTE ? `\nvm_copy: ${LOCAL_COPY_NOTE}` : "") + (LOCAL_SYNC_NOTE ? `\nvm_sync: ${LOCAL_SYNC_NOTE}` : "") +
+	(peer.events ? "\nFor a job that takes more than a minute or two, subscribe to this server's job.finished event instead of calling vm_jobs wait: you are told when it ends." : "");
 
 /** Send the client a request on this call's channel and resolve with its result. Abort sends notifications/cancelled.
  * @param {Session} session @param {Notify} send @param {string} method @param {object} params @param {AbortSignal} [signal] @returns {Promise<any>} */
@@ -259,98 +278,200 @@ function clientRequest(session, send, method, params, signal) {
 	});
 }
 
+const NO_FIELDS = { type: "object", properties: {} }; // the prompt is only accept or decline
+const answerOf = (/** @type {any} */ r) => (["accept", "decline"].includes(r?.action) ? r.action : "cancel");
+
+/** How many vm_grant prompts (retryApprover) still wait for an answer; expired ones are dropped. @param {Session} session */
+function openPrompts(session) {
+	for (const [k, p] of session.prompts) if (p.expires <= Date.now()) session.prompts.delete(k);
+	return session.prompts.size;
+}
+
+/**
+ * vm_grant's prompt for a stateless client, which takes no requests from us: the call ends with the prompt
+ * (ask, an input_required result), and the client repeats it with the user's answer and our requestState.
+ * An answer counts once, within PROMPT_TTL_MS, and only for the exact text the user saw: if the same call now
+ * means something else (a symlink moved), they are asked again. An approval for a VM whose lease ended since is
+ * refused. Several prompts can be open: the client may drop one without telling us.
+ * @param {Session} session @param {Peer} peer @param {any} params
+ */
+function retryApprover(session, peer, params) {
+	/** @type {object | null} */
+	let ask = null;
+	openPrompts(session); // (drops expired ones)
+	const shown = session.prompts.get(params.requestState);
+	session.prompts.delete(params.requestState); // answered, whatever comes of the call: it keeps no lease any more
+	const approve = async (/** @type {string} */ message, lease = "") => {
+		const answer = params.inputResponses?.approve;
+		const same = shown?.message === message && answer;
+		if (same && answerOf(answer) !== "accept") return answerOf(answer);
+		if (shown && shown.lease !== lease) throw Object.assign(new Error("the lease ended"), { leaseEnded: true });
+		if (same) return answerOf(answer);
+		const requestState = randomUUID();
+		session.prompts.set(requestState, { message, lease, expires: Date.now() + PROMPT_TTL_MS });
+		ask = {
+			resultType: "input_required",
+			inputRequests: { approve: { method: "elicitation/create", params: { mode: "form", message, requestedSchema: NO_FIELDS } } },
+			requestState,
+		};
+		throw new Error("waiting for the user"); // nothing is granted; callTool returns ask instead
+	};
+	return { approve: peer.elicit ? approve : undefined, ask: () => ask };
+}
+
 /**
  * vm_grant's approval prompt: an elicitation the client shows the user, with no fields, only
  * accept/decline. Only for clients that declared form elicitation, on a channel that can carry it.
  * @param {Session} session @param {Notify | undefined} send @param {AbortSignal} signal
  */
 function elicitApprover(session, send, signal) {
-	if (!session.elicit || !send) return undefined;
+	if (!session.peer.elicit || !send) return undefined;
 	session.approve ??= core.oneAtATime(async (/** @type {Parameters<NonNullable<Session["approve"]>>[0]} */ { message, send: s, signal: sig }) => {
-		const params = { ...(since(session, "2025-11-25") ? { mode: "form" } : {}), message, requestedSchema: { type: "object", properties: {} } };
+		const params = { ...(since(session.peer, "2025-11-25") ? { mode: "form" } : {}), message, requestedSchema: NO_FIELDS };
 		const r = await clientRequest(session, s, "elicitation/create", params, sig);
-		return ["accept", "decline"].includes(r?.action) ? r.action : "cancel";
+		return answerOf(r);
 	});
 	return (/** @type {string} */ message) => /** @type {NonNullable<Session["approve"]>} */ (session.approve)({ message, send, signal });
 }
 
-/** @param {Session} session @param {any} params @param {AbortSignal} signal @param {ToolContext["progress"]} [progress] @param {Notify} [send] */
-async function callTool(session, params, signal, progress, send) {
+/** @param {Session} session @param {Peer} peer @param {any} params @param {AbortSignal} signal @param {ToolContext["progress"]} [progress] @param {Notify} [send] */
+async function callTool(session, peer, params, signal, progress, send) {
 	const tool = TOOL_MAP.get(params?.name);
 	if (!tool) throw Object.assign(new Error(`unknown tool ${params?.name}`), { code: -32602 });
 	const args = params.arguments ?? {};
 	try {
-		const approve = tool.name === "vm_grant" ? elicitApprover(session, send, signal) : undefined;
+		const retry = peer.stateless && tool.name === "vm_grant" ? retryApprover(session, peer, params) : undefined;
+		const approve = retry ? retry.approve : tool.name === "vm_grant" ? elicitApprover(session, send, signal) : undefined;
 		const r = await runTool(tool, args, session, { signal, progress, approve, localCopy: LOCAL_COPY });
+		const ask = retry?.ask();
+		if (ask) return ask;
 		/** @type {{ type: string, text?: string, data?: string, mimeType?: string }[]} */
 		const content = [{ type: "text", text: r.text ?? "" }];
 		if (r.image) content.push({ type: "image", data: r.image.data, mimeType: r.image.mimeType });
-		const structured = r.structured !== undefined && since(session, "2025-06-18") ? { structuredContent: r.structured } : {};
+		const structured = r.structured !== undefined && since(peer, "2025-06-18") ? { structuredContent: r.structured } : {};
 		return { content, ...structured, isError: !!r.isError };
 	} catch (/** @type {any} */ e) {
 		return { content: [{ type: "text", text: String(e?.message ?? e) }], isError: true };
 	}
 }
 
+/** @param {any} capabilities @returns {Omit<Peer, "protocolVersion">} */
+function peerCapabilities(capabilities) {
+	// Form elicitation: `elicitation: {}` (2025-06-18; form is implied) or `{form: {}, …}`.
+	const el = capabilities?.elicitation;
+	return {
+		ui: has("--ui") || !!capabilities?.extensions?.[UI_EXT]?.mimeTypes?.includes(UI_MIME),
+		elicit: !!el && typeof el === "object" && (Object.keys(el).length === 0 || !!el.form),
+		events: !!capabilities?.extensions?.[EVENTS_EXT],
+	};
+}
+
+/** The client as this request's _meta describes it. @param {any} meta @returns {Peer} */
+function statelessPeer(meta) {
+	const requested = meta[`${META}protocolVersion`], capabilities = meta[`${META}clientCapabilities`];
+	if (!STATELESS_VERSIONS.includes(requested))
+		throw Object.assign(new Error("Unsupported protocol version"), { code: -32022, data: { supported: [...STATELESS_VERSIONS, ...PROTOCOL_VERSIONS], requested } });
+	if (!capabilities || typeof capabilities !== "object") throw Object.assign(new Error(`_meta needs ${META}clientCapabilities`), { code: -32602 });
+	return { protocolVersion: requested, stateless: true, ...peerCapabilities(capabilities) };
+}
+
+const serverInfo = (/** @type {Peer} */ peer) => ({
+	name: "boxery", title: "boxery VMs", version: VERSION,
+	...(since(peer, "2025-11-25") ? { description: "Self-hosted Ubuntu desktop VMs for coding agents: shell, files, computer use and Chrome.", websiteUrl: "https://github.com/modem-dev/boxery" } : {}),
+});
+
 /**
  * Handle one JSON-RPC message. Returns a response object, or null for notifications.
  * notify(message) sends a server notification tied to this request (progress), when the transport can.
- * @param {Session} session @param {any} msg @param {Notify} [notify] @returns {Promise<object | null>}
+ * stdio: the transport is one client's for the life of the process, which stateless requests need.
+ * @param {Session} session @param {any} msg @param {Notify} [notify] @param {{ stdio?: boolean }} [transport] @returns {Promise<object | null>}
  */
-async function handle(session, msg, notify) {
+async function handle(session, msg, notify, { stdio = false } = {}) {
 	const { id, method, params } = msg ?? {};
 	const isRequest = id !== undefined && id !== null;
 	session.lastActive = Date.now();
-	const reply = (/** @type {unknown} */ result) => (isRequest ? { jsonrpc: "2.0", id, result } : null);
-	const fail = (/** @type {number} */ code, /** @type {string} */ message) => (isRequest ? { jsonrpc: "2.0", id, error: { code, message } } : null);
+	const stateless = stdio && isRequest && params?._meta?.[`${META}protocolVersion`] !== undefined;
+	let peer = session.peer;
+	/** cached: a result the client may keep; ttlMs 0, since the current VM and the install can change. @param {object} result @param {boolean} [cached] */
+	const reply = (result, cached) => {
+		if (!isRequest) return null;
+		if (!stateless) return { jsonrpc: "2.0", id, result };
+		const _meta = { .../** @type {{ _meta?: object }} */ (result)._meta, [`${META}serverInfo`]: serverInfo(peer) };
+		return { jsonrpc: "2.0", id, result: { resultType: "complete", ...(cached ? { ttlMs: 0, cacheScope: "private" } : {}), ...result, _meta } };
+	};
+	const fail = (/** @type {number} */ code, /** @type {string} */ message, /** @type {object | undefined} */ data = undefined) =>
+		(isRequest ? { jsonrpc: "2.0", id, error: { code, message, ...(data ? { data } : {}) } } : null);
 	// The client answering one of our requests (elicitation): never reply to a response.
 	if (method === undefined && isRequest && ("result" in msg || "error" in msg)) {
 		session.pending.get(id)?.(msg);
 		return null;
 	}
 	try {
+		if (stateless) {
+			peer = statelessPeer(params._meta);
+			const name = params._meta[`${META}clientInfo`]?.name;
+			if (typeof name === "string") session.client = name;
+			switch (method) {
+				case "server/discover":
+					return reply({
+						supportedVersions: STATELESS_VERSIONS,
+						capabilities: { tools: {}, ...(peer.ui ? { resources: {} } : {}), extensions: { [EVENTS_EXT]: {} } },
+						instructions: instructions(session, peer),
+					}, true);
+				case "events/list":
+					return reply(listEvents());
+				case "events/stream": {
+					if (!notify) break;
+					const ac = new AbortController();
+					session.streams.set(id, ac);
+					try {
+						const result = await streamEvents({ session, id, params, send: notify, signal: ac.signal, log });
+						return result && !ac.signal.aborted ? reply(result) : null; // nothing follows a cancel
+					} finally {
+						session.streams.delete(id);
+					}
+				}
+				case "initialize": // not in this revision
+				case "ping":
+					return fail(-32601, `method not found: ${method}`);
+			}
+		}
 		switch (method) {
 			case "initialize": {
 				const want = params?.protocolVersion;
-				session.protocolVersion = PROTOCOL_VERSIONS.includes(want) ? want : PROTOCOL_VERSIONS[0];
+				peer = session.peer = { protocolVersion: PROTOCOL_VERSIONS.includes(want) ? want : PROTOCOL_VERSIONS[0], ...peerCapabilities(params?.capabilities), events: false };
 				// Recorded as who made the VMs this session makes (ls: created_by "user@machine via NAME").
 				if (typeof params?.clientInfo?.name === "string") session.client = params.clientInfo.name;
-				session.ui = has("--ui") || !!params?.capabilities?.extensions?.[UI_EXT]?.mimeTypes?.includes(UI_MIME);
-				// Form elicitation: `elicitation: {}` (2025-06-18; form is implied) or `{form: {}, …}`.
-				const el = params?.capabilities?.elicitation;
-				session.elicit = !!el && typeof el === "object" && (Object.keys(el).length === 0 || !!el.form);
-				const serverInfo = { name: "boxery", title: "boxery VMs", version: VERSION };
-				if (since(session, "2025-11-25"))
-					Object.assign(serverInfo, { description: "Self-hosted Ubuntu desktop VMs for coding agents: shell, files, computer use and Chrome.", websiteUrl: "https://github.com/modem-dev/boxery" });
 				return reply({
-					protocolVersion: session.protocolVersion,
-					capabilities: { tools: { listChanged: false }, ...(session.ui ? { resources: {} } : {}) },
-					serverInfo,
-					instructions: instructions(session),
+					protocolVersion: peer.protocolVersion,
+					capabilities: { tools: { listChanged: false }, ...(peer.ui ? { resources: {} } : {}) },
+					serverInfo: serverInfo(peer),
+					instructions: instructions(session, peer),
 				});
 			}
 			case "notifications/initialized":
 				return null;
 			case "notifications/cancelled":
-				session.inflight.get(params?.requestId)?.abort();
+				(session.inflight.get(params?.requestId) ?? session.streams.get(params?.requestId))?.abort();
 				return null;
 			case "ping":
 				return reply({});
 			case "tools/list":
-				return reply({ tools: listTools(session) });
+				return reply({ tools: listTools(peer) }, true);
 			case "resources/list":
-				return reply({ resources: session.ui ? [VIEW_RESOURCE] : [] });
+				return reply({ resources: peer.ui ? [VIEW_RESOURCE] : [] }, true);
 			case "resources/templates/list":
-				return reply({ resourceTemplates: [] });
+				return reply({ resourceTemplates: [] }, true);
 			case "resources/read":
-				if (params?.uri !== VIEW_URI) return fail(-32002, `resource not found: ${params?.uri}`);
-				return reply({ contents: [{ uri: VIEW_URI, mimeType: UI_MIME, text: viewHtml(), _meta: { ui: VIEW_UI } }] });
+				if (params?.uri !== VIEW_URI) return fail(stateless ? -32602 : -32002, `resource not found: ${params?.uri}`);
+				return reply({ contents: [{ uri: VIEW_URI, mimeType: UI_MIME, text: viewHtml(), _meta: { ui: VIEW_UI } }] }, true);
 			case "tools/call": {
 				const ac = new AbortController();
 				if (isRequest) session.inflight.set(id, ac);
 				const reporter = isRequest ? progressReporter(params?._meta?.progressToken, notify, params?.name) : undefined;
 				try {
-					return reply(await callTool(session, params, ac.signal, reporter?.progress, isRequest ? notify : undefined));
+					const result = await callTool(session, peer, params, ac.signal, reporter?.progress, isRequest ? notify : undefined);
+					return stateless && ac.signal.aborted ? null : reply(result); // (2026-07-28: nothing follows a cancel)
 				} finally {
 					reporter?.stop();
 					session.inflight.delete(id);
@@ -360,7 +481,7 @@ async function handle(session, msg, notify) {
 				return method?.startsWith("notifications/") ? null : fail(-32601, `method not found: ${method}`);
 		}
 	} catch (/** @type {any} */ e) {
-		return fail(e.code ?? -32603, String(e?.message ?? e));
+		return fail(Number.isInteger(e.code) ? e.code : -32603, String(e?.message ?? e), e.data);
 	}
 }
 
@@ -386,7 +507,7 @@ function serveStdio() {
 				continue;
 			}
 			// Requests run concurrently (tool calls can be slow); responses are matched by id.
-			for (const m of Array.isArray(msg) ? msg : [msg]) handle(session, m, send).then((r) => r && send(r));
+			for (const m of Array.isArray(msg) ? msg : [msg]) handle(session, m, send, { stdio: true }).then((r) => r && send(r));
 		}
 	});
 	process.stdin.on("end", async () => {
@@ -489,7 +610,7 @@ async function serveHttp(listen) {
 			// Progress and vm_grant's approval prompt need a stream: answer as SSE only when the client accepts
 			// it and asked for progress or may be asked to approve; everything else keeps the plain JSON response.
 			// The client posts its answer to the prompt as a separate request, which gets a 202.
-			const wantsStream = msgs.some((m) => m?.id != null && m.method === "tools/call" && (m.params?._meta?.progressToken != null || (session.elicit && m.params?.name === "vm_grant")));
+			const wantsStream = msgs.some((m) => m?.id != null && m.method === "tools/call" && (m.params?._meta?.progressToken != null || (session.peer.elicit && m.params?.name === "vm_grant")));
 			if (wantsStream && String(req.headers.accept ?? "").includes("text/event-stream")) {
 				res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", ...headers });
 				const event = (/** @type {unknown} */ obj) => !res.writableEnded && res.write(`event: message\ndata: ${JSON.stringify(obj)}\n\n`);

@@ -814,6 +814,242 @@ describe("grant requests (vm_grant)", () => {
 	});
 });
 
+describe("stateless clients (2026-07-28)", () => {
+	const V = "io.modelcontextprotocol/";
+	const meta = (capabilities = {}, version = "2026-07-28") => ({ [`${V}protocolVersion`]: version, [`${V}clientCapabilities`]: capabilities, [`${V}clientInfo`]: { name: "t", version: "0" } });
+	/** A client that sends _meta on each request. */
+	const stateless = (capabilities = {}, args = ["--vm", "fakevm"]) => {
+		const c = client(args);
+		const ask = (method, params = {}, /** @type {object} */ m = meta(capabilities)) => c.call(method, { ...params, _meta: m });
+		return Object.assign(c, { ask, run: async (name, args, extra = {}) => (await ask("tools/call", { name, arguments: args, ...extra })).result });
+	};
+	const until = async (find, what) => {
+		for (const end = Date.now() + 15_000; Date.now() < end; await new Promise((r) => setTimeout(r, 20))) { const v = find(); if (v) return v; }
+		assert.fail(`timed out waiting for ${what}`);
+	};
+	const sent = (c, kind) => c.notifications.filter((n) => n.method === `notifications/events/${kind}`);
+	const jobs = { skip: spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module-typescript", "-e", ""]).status === 0 ? false : "needs Node >= 22.18 (type stripping)", timeout: 40_000 };
+	const start = async (c, command) => (await c.run("vm_jobs", { action: "start", command })).structuredContent.id;
+
+	test("server/discover and tools work without initialize; results carry what the revision requires", async () => {
+		const c = stateless();
+		try {
+			const d = (await c.ask("server/discover")).result;
+			assert.deepEqual(d.supportedVersions, ["2026-07-28"]);
+			assert.deepEqual(d.capabilities, { tools: {}, extensions: { [`${V}events`]: {} } });
+			assert.equal(d.resultType, "complete");
+			assert.equal(d._meta[`${V}serverInfo`].name, "boxery");
+			assert.match(d.instructions, /fakevm/);
+			assert.doesNotMatch(d.instructions, /job\.finished/, "only for clients with events");
+			assert.match((await c.ask("server/discover", {}, meta({ extensions: { [`${V}events`]: {} } }))).result.instructions, /subscribe to this server's job\.finished/);
+			const l = (await c.ask("tools/list")).result;
+			assert.deepEqual([l.resultType, l.ttlMs, l.cacheScope], ["complete", 0, "private"]);
+			const r = await c.run("vm_bash", { command: "echo hi" });
+			assert.equal(r.resultType, "complete");
+			assert.match(r.content[0].text, /hi/);
+			for (const m of ["ping", "initialize", "subscriptions/listen", "events/subscribe"]) assert.equal((await c.ask(m)).error.code, -32601, m);
+			const old = (await c.ask("tools/list", {}, meta({}, "1900-01-01"))).error;
+			assert.equal(old.code, -32022);
+			assert.ok(old.data.supported.includes("2026-07-28"));
+			assert.equal((await c.ask("tools/list", {}, { [`${V}protocolVersion`]: "2026-07-28" })).error.code, -32602);
+		} finally {
+			c.close();
+		}
+	});
+
+	test("clients that initialize see no events, and no new fields", async () => {
+		const c = client(["--vm", "fakevm"]);
+		try {
+			const init = await c.call("initialize", { protocolVersion: "2026-07-28", capabilities: {}, clientInfo: { name: "t", version: "0" } });
+			assert.equal(init.result.protocolVersion, "2025-11-25");
+			assert.equal(init.result.capabilities.extensions, undefined);
+			assert.deepEqual(Object.keys((await c.call("tools/list", {})).result), ["tools"]);
+			for (const m of ["server/discover", "events/list", "events/stream"]) assert.equal((await c.call(m, {})).error.code, -32601, m);
+		} finally {
+			c.close();
+		}
+	});
+
+	test("vm_grant: the call returns the prompt, and repeating it with the answer grants once", async () => {
+		const store = path.join(env.BOXERY_HOME, "grants/fakevm");
+		rmSync(store, { force: true });
+		const c = stateless({ elicitation: { form: {} } });
+		const args = { spec: "ssh-agent", reason: "git push" };
+		const granted = () => existsSync(store) && /^ssh-agent\t/m.test(readFileSync(store, "utf8"));
+		const answer = (ask, action) => ({ requestState: ask.requestState, inputResponses: { approve: { action } } });
+		try {
+			const ask = await c.run("vm_grant", args);
+			assert.equal(ask.resultType, "input_required");
+			assert.equal(ask.inputRequests.approve.method, "elicitation/create");
+			assert.match(ask.inputRequests.approve.params.message, /^Give VM "fakevm" on host "local" access to:\n\nssh-agent: /);
+			assert.equal(c.requests.length, 0, "the server sends no requests of its own");
+			assert.equal(granted(), false);
+
+			assert.match((await c.run("vm_grant", args, answer(ask, "decline"))).content[0].text, /^The user declined/);
+			assert.equal((await c.run("vm_grant", args, answer(ask, "accept"))).resultType, "input_required", "an answered prompt can't be answered again");
+			assert.equal((await c.run("vm_grant", args, { requestState: "made-up", inputResponses: { approve: { action: "accept" } } })).resultType, "input_required");
+			assert.equal((await c.run("vm_grant", args, { inputResponses: { approve: { action: "accept" } } })).resultType, "input_required", "an answer without a prompt");
+			const other = await c.run("vm_grant", { spec: "github", reason: "x" });
+			assert.equal((await c.run("vm_grant", args, answer(other, "accept"))).resultType, "input_required", "approval of one grant isn't approval of another");
+			assert.equal(granted(), false);
+
+			const again = await c.run("vm_grant", args);
+			const r = await c.run("vm_grant", args, answer(again, "accept"));
+			assert.match(r.content[0].text, /^The user approved: fakevm now has ssh-agent/);
+			assert.equal(granted(), true);
+		} finally {
+			c.close();
+			rmSync(store, { force: true });
+		}
+		const plain = stateless();
+		try {
+			assert.match((await plain.run("vm_grant", args)).content[0].text, /can't show the user an approval prompt/);
+		} finally {
+			plain.close();
+		}
+	});
+
+	/** A client whose server's clock can be moved on (skip: ms), and whose leases are renewed every 50 ms, not 20 s. */
+	const timed = (caps = { elicitation: { form: {} } }) => {
+		const offset = path.join(dir, "clock"), pre = path.join(dir, "clock.mjs");
+		writeFileSync(offset, "0");
+		writeFileSync(pre, `import { readFileSync } from "node:fs";
+const now = Date.now, every = globalThis.setInterval;
+Date.now = () => now() + Number(readFileSync(${JSON.stringify(offset)}, "utf8") || 0);
+globalThis.setInterval = (f, ms, ...a) => every(f, ms >= 20_000 ? 50 : ms, ...a);
+`);
+		const c = client(["--vm", "fakevm"], { NODE_OPTIONS: `--import=${pre}` });
+		const ask = (method, params = {}) => c.call(method, { ...params, _meta: meta(caps) });
+		let at = 0;
+		return Object.assign(c, { ask, run: async (name, args, extra = {}) => (await ask("tools/call", { name, arguments: args, ...extra })).result, skip: (ms) => writeFileSync(offset, String(at += ms)) });
+	};
+	const renewals = () => hostCalls(dir).filter((l) => / renew /.test(l)).length;
+	const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+	/** Whether the server renews its lease now. */
+	const renews = async () => { await pause(300); const n = renewals(); await pause(600); return renewals() > n; };
+	const grant = { vm: "pool-1", spec: "ssh-agent", reason: "git push" };
+	const answered = (ask, action) => ({ requestState: ask.requestState, inputResponses: { approve: { action } } });
+	const poolGrants = () => { try { return readFileSync(path.join(env.BOXERY_HOME, "grants/pool-1"), "utf8"); } catch { return ""; } };
+	const pool = { timeout: 40_000 };
+
+	test("an open vm_grant prompt keeps the lease past its TTL, until it is answered or expires", pool, async () => {
+		const c = timed();
+		try {
+			await c.run("vm_lease", { action: "acquire", ttl: 60 });
+			const first = await c.run("vm_grant", grant);
+			assert.equal(first.resultType, "input_required");
+			c.skip(150_000);
+			assert.equal(await renews(), true, "the user is still being asked");
+			assert.match((await c.run("vm_grant", grant, answered(first, "decline"))).content[0].text, /^The user declined/);
+			c.skip(150_000);
+			assert.equal(await renews(), false, "answered, and idle for longer than the TTL");
+
+			// Dropped by the client without a word: kept for an hour, no longer; and then it can't be approved.
+			const dropped = await c.run("vm_grant", grant);
+			c.skip(59 * 60_000);
+			assert.equal(await renews(), true);
+			c.skip(2 * 60_000);
+			assert.equal(await renews(), false);
+			assert.equal((await c.run("vm_grant", grant, answered(dropped, "accept"))).resultType, "input_required", "an expired prompt is asked again");
+			assert.equal(poolGrants(), "");
+		} finally {
+			c.p.stdin.end(); // a prompt is open: the lease goes back all the same
+			await new Promise((r) => c.p.on("exit", r));
+		}
+		assert.match(hostCalls(dir).at(-1) ?? "", /: release l-/);
+	});
+
+	test("an approval for a VM whose lease ended meanwhile grants nothing", pool, async () => {
+		const fails = path.join(dir, "renew-fails");
+		const ended = (r) => { assert.equal(r.isError, true, JSON.stringify(r)); assert.match(r.content[0].text, /^The lease on pool-1 ended while the user was asked, so nothing was granted/); assert.equal(poolGrants(), ""); };
+		const release = () => { for (const f of readdirSync(path.join(env.BOXERY_HOME, "leases"))) rmSync(path.join(env.BOXERY_HOME, "leases", f)); };
+		const c = timed(), old = client();
+		try {
+			// noticed by a heartbeat before the answer
+			await c.run("vm_lease", { action: "acquire", ttl: 60 });
+			let ask = await c.run("vm_grant", grant);
+			writeFileSync(fails, "");
+			await pause(500);
+			ended(await c.run("vm_grant", grant, answered(ask, "accept")));
+			rmSync(fails);
+			// leased since the prompt: not the lease (here: none) the user was asked about
+			release();
+			ask = await c.run("vm_grant", grant);
+			await c.run("vm_lease", { action: "acquire", ttl: 60 });
+			ended(await c.run("vm_grant", grant, answered(ask, "accept")));
+			// released by another process on this machine
+			ask = await c.run("vm_grant", grant);
+			release();
+			ended(await c.run("vm_grant", grant, answered(ask, "accept")));
+
+			// An older client, its prompt open during the call: nobody noticed yet, so the host is asked.
+			await old.call("initialize", { protocolVersion: "2025-11-25", capabilities: { elicitation: {} }, clientInfo: { name: "t", version: "0" } });
+			await old.tool("vm_lease", { action: "acquire", ttl: 600 });
+			old.onRequest = () => { writeFileSync(fails, ""); return { action: "accept", content: {} }; };
+			ended(await old.tool("vm_grant", grant));
+		} finally {
+			rmSync(fails, { force: true });
+			c.close();
+			old.close();
+			release();
+		}
+	});
+
+	test("job.finished: one event when the job ends; cancelling ends the stream without a reply", jobs, async () => {
+		const c = stateless();
+		try {
+			const [type] = (await c.ask("events/list")).result.events;
+			assert.deepEqual([type.name, type.delivery], ["job.finished", ["push"]]);
+			const job = await start(c, "echo SECRET-OUTPUT; sleep 1.5; exit 3");
+			let replied = false;
+			const stream = c.ask("events/stream", { name: "job.finished", arguments: { vm: "fakevm", job }, cursor: null, heartbeatMs: 1 });
+			const id = c.lastId;
+			stream.then(() => (replied = true));
+			const active = (await until(() => sent(c, "active")[0], "active")).params;
+			assert.deepEqual([active.truncated, active.heartbeatMs, active._meta[`${V}subscriptionId`]], [false, 5000, id]);
+			assert.equal(sent(c, "event").length, 0, "still running");
+			const e = (await until(() => sent(c, "event")[0], "the event")).params;
+			assert.equal(e.eventId, `job.finished:local/fakevm/${job}`);
+			assert.equal(e.timestamp, new Date(e.data.ended_at * 1000).toISOString());
+			assert.deepEqual({ ...e.data, started_at: 0, ended_at: 0 }, { host: "local", vm: "fakevm", job, state: "exited", exit_code: 3, killed: false, started_at: 0, ended_at: 0 });
+			assert.doesNotMatch(JSON.stringify(e), /SECRET-OUTPUT|sleep/, "no output or command");
+			c.notify("notifications/cancelled", { requestId: id });
+			await c.ask("tools/list");
+			assert.equal(replied, false);
+
+			// A client that reconnects: without its cursor it gets the event again (same id); with it, nothing.
+			c.ask("events/stream", { name: "job.finished", arguments: { vm: "fakevm", job }, cursor: null });
+			assert.equal((await until(() => sent(c, "event")[1], "the event for a job that has ended")).params.eventId, e.eventId);
+			c.ask("events/stream", { name: "job.finished", arguments: { vm: "fakevm", job }, cursor: e.cursor });
+			await until(() => sent(c, "active")[2], "the third stream");
+			// maxAgeMs bounds what a stale cursor replays: the client hears that it missed something.
+			await new Promise((r) => setTimeout(r, 1100));
+			c.ask("events/stream", { name: "job.finished", arguments: { vm: "fakevm", job }, cursor: active.cursor, maxAgeMs: 0 });
+			await until(() => sent(c, "active").some((n) => n.params.truncated), "truncated");
+			assert.equal(sent(c, "event").length, 2);
+		} finally {
+			c.close();
+		}
+	});
+
+	test("subscriptions that can't work are refused", jobs, async () => {
+		const c = stateless();
+		try {
+			const refused = async (params) => (await c.ask("events/stream", { cursor: null, ...params })).error;
+			const sub = (args) => refused({ name: "job.finished", arguments: args });
+			assert.deepEqual([(await refused({ name: "nope" })).code, (await refused({ name: "nope" })).data], [-32023, { kind: "event" }]);
+			assert.match((await sub({ vm: "fakevm", job: "job-none" })).message, /unknown job: VM fakevm has no job-none/);
+			assert.equal((await sub({ vm: "fakevm", job: "job-none" })).code, -32602);
+			for (const bad of [{ vm: "fakevm" }, { job: "job-none" }, { vm: "fakevm", job: "$(id)" }, { vm: "-x", job: "job-none" }, { vm: "fakevm", job: "job-none", host: "nope" }, { vm: "fakevm", job: "job-none", extra: 1 }])
+				assert.equal((await sub(bad)).code, -32602, JSON.stringify(bad));
+			assert.equal((await refused({ name: "job.finished", arguments: { vm: "fakevm", job: "job-none" }, cursor: "x" })).code, -32602);
+			assert.equal(sent(c, "active").length, 0);
+		} finally {
+			c.close();
+		}
+	});
+});
+
 describe("http", () => {
 	let p, port;
 	const token = "t0ken";

@@ -1,6 +1,6 @@
 // core.LeaseKeeper against a stub host (in-process lease operations, core/leases.mjs): heartbeat renewal, activity gating, lost leases, release.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -18,6 +18,7 @@ chmodSync(path.join(dir, "bin/ssh"), 0o755);
 process.env.PATH = `${path.join(dir, "bin")}:${process.env.PATH}`;
 process.env.BOXERY_HOME = home;
 const core = await import("../core/boxery-core.mjs");
+const { releaseLease } = await import("../core/leases.mjs");
 
 const log = () => hostCalls(dir).map((l) => l.slice(l.indexOf(": ") + 2)).filter((c) => c !== "help"); // (help: the --json probe)
 const reset = () => rmSync(path.join(dir, "host.calls"), { force: true });
@@ -69,6 +70,54 @@ test("a failed heartbeat forgets the lease and reports it lost", async () => {
 	} finally {
 		rmSync(failRenew);
 	}
+});
+
+test("a heartbeat that can't reach the host keeps the lease until it would have expired", async () => {
+	reset();
+	const ssh = path.join(home, "config"), config = readFileSync(ssh, "utf8");
+	const lost = [];
+	const k = new core.LeaseKeeper({ everyMs: () => 30, onLost: (l) => lost.push(l.name) });
+	const l = await k.acquire({ ttl: 600 });
+	const down = path.join(dir, "down"), tried = path.join(dir, "down.calls");
+	writeFileSync(down, `#!/bin/sh\necho x >> '${tried}'\necho "connection timed out" >&2\nexit 255\n`);
+	chmodSync(down, 0o755);
+	writeFileSync(ssh, config.replace(/^HOST_BIN=.*$/m, `HOST_BIN='${down}'`));
+	try {
+		await until(() => existsSync(tried) && readFileSync(tried, "utf8").length >= 4);
+		assert.deepEqual([k.find("pool-1"), lost], [l, []]);
+		l.expiresAt = Date.now();
+		await until(() => lost.length === 1);
+		assert.equal(k.list().length, 0);
+	} finally {
+		writeFileSync(ssh, config);
+	}
+});
+
+test("a lease another process here released is lost at the next heartbeat, not when it would have expired", async () => {
+	reset();
+	const lost = [];
+	const k = new core.LeaseKeeper({ everyMs: () => 300, onLost: (l, e) => lost.push([l.name, /** @type {Error} */ (e).message]) });
+	await k.acquire({ ttl: 600 });
+	await core.withHost(core.currentHost(), () => releaseLease("pool-1"));
+	await until(() => lost.length === 1);
+	assert.match(lost[0][1], /no local lease|released meanwhile/);
+	assert.equal(k.find("pool-1"), null);
+});
+
+test("confirm asks the host: a lease it refuses is lost, one it can't be asked about is kept", async () => {
+	reset();
+	const lost = [];
+	const k = new core.LeaseKeeper({ everyMs: () => 60_000, onLost: (l) => lost.push(l.name) });
+	assert.equal(await k.confirm("pool-1"), null, "no lease, nothing to confirm");
+	const l = await k.acquire({ ttl: 600 });
+	assert.equal(await k.confirm("pool-1"), null);
+	const file = path.join(home, "config"), config = readFileSync(file, "utf8");
+	writeFileSync(file, config.replace(/^HOST_BIN=.*$/m, "HOST_BIN='/nonexistent/boxery-host'"));
+	try { assert.ok(await k.confirm("pool-1")); } finally { writeFileSync(file, config); }
+	assert.deepEqual([k.find("pool-1"), lost], [l, []]);
+	writeFileSync(failRenew, "");
+	try { assert.match((await k.confirm("pool-1"))?.message ?? "", /lease expired/); } finally { rmSync(failRenew); }
+	assert.deepEqual([k.find("pool-1"), lost], [null, ["pool-1"]]);
 });
 
 test("renew with a new ttl keeps it; a failed renew loses the lease; releaseAll gives everything back", async () => {

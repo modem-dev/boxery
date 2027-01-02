@@ -2,12 +2,13 @@
 // Plain ESM, Node >= 18, no dependencies. Talks to VMs over ssh using the selected host profile's
 // ssh_config (written by `boxery setup`), and to the VM host through the `boxery` controller CLI
 // (leases and grants: through the shared operations in leases.mjs and grants.mjs).
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import * as linux from "../guests/linux.mjs";
 import { q } from "./shell.mjs";
 import { streamCopy } from "./copy-stream.mjs";
@@ -48,7 +49,7 @@ export { q } from "./shell.mjs";
 /** A validated vm_grant request (parseGrantRequest). @typedef {{ kind: "ssh-agent" | "github" | "http" | "env" | "file" | "llm", spec: string, readonly?: boolean, cmd?: string, auth?: string, host?: string, var?: string, provider?: string, local?: string, requested?: string, remote?: string }} GrantSpec */
 /** vm_grant arguments. @typedef {{ spec?: unknown, readonly?: boolean, reason?: unknown }} GrantRequestArgs */
 /** @typedef {"accept" | "decline" | "cancel"} ApprovalAnswer */
-/** @typedef {(message: string) => Promise<ApprovalAnswer | string>} Approve */
+/** lease: which lease the VM has now (leaseMark), for a prompt answered in a later call. @typedef {(message: string, lease?: string) => Promise<ApprovalAnswer | string>} Approve */
 /** A VM as `boxery ls --json` lists it (docs/cli.md); `addr` is from hosts before ssh_addr. @typedef {{ name: string, state?: string | null, ssh_addr?: string | null, addr?: string | null, disk_size?: number | null, disk_used?: number | null, tunnel?: string | null, lease?: { state?: string, [k: string]: any } | null, shape?: string | null, cpus?: number | null, mem?: number | null, desktop?: boolean, os?: string, grants?: Grant[], guest?: GuestInfo, created_at?: number | null, created_by?: string | null, agent?: VmAgent | null, last_connected_at?: number | null, auto_delete?: AutoDelete | null }} VmInfo */
 /** ls --json's agent: which agent made the VM (later: said with set-agent, not recorded then). @typedef {{ name: string | null, session: string | null, label: string | null, later: boolean }} VmAgent */
 /** ls --json's auto_delete: the VM is deleted at deletes_at, null while it isn't stopped. @typedef {{ days: number, stopped_since: number | null, deletes_at: number | null }} AutoDelete */
@@ -393,6 +394,9 @@ export function sshRun(vm, script, opts = {}) {
 		opts.signal?.addEventListener("abort", onAbort, { once: true });
 		if (opts.timeoutMs) timer = setTimeout(stop, opts.timeoutMs);
 		child.on("error", reject);
+		// A killed ssh that was still connecting leaves its ProxyCommand behind, which can hold the pipes for good
+		// (see vmProblem). The time is for a guest that cleans up after an abort.
+		child.on("exit", () => { if (stopped) setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); }, 10_000).unref(); });
 		child.on("close", (code) => {
 			if (timer) clearTimeout(timer);
 			opts.signal?.removeEventListener("abort", onAbort);
@@ -402,7 +406,7 @@ export function sshRun(vm, script, opts = {}) {
 			if (code === 255 && stopped) return reject(new Error(said));
 			const result = { code, stdout: Buffer.concat(out), stderr: err };
 			if (code !== 255) return resolve(result);
-			withHost(host, () => vmProblem(vm, { env: opts.env })).then((p) => (p ? reject(new Error(p.message)) : resolve(result)), () => reject(new Error(said)));
+			withHost(host, () => vmProblem(vm, { env: opts.env })).then((p) => (p ? reject(Object.assign(new Error(p.message), { gone: !!(p.missing || p.unleased), known: p.known })) : resolve(result)), () => reject(new Error(said)));
 		});
 		if (opts.input != null) {
 			child.stdin.on("error", () => {}); // EPIPE if the remote side exits early; the exit code reports it
@@ -437,7 +441,16 @@ export const noSuchVm = (vm) => `no such vm: ${vm} on host ${currentHost().name}
 /** A VM's problem, for a person or an agent. known: the host's records explain it (no such VM, not running, a
  *  pool VM without a lease); otherwise message is what ssh said. missing: the host has no such VM, so whatever
  *  a failed connection may have done there is gone with it. (A VM found stopped may have stopped mid-command.)
- *  @typedef {{ message: string, known: boolean, missing?: boolean }} VmProblem */
+ *  unleased: a pool VM this machine holds no live lease on, so it stays out of reach.
+ *  @typedef {{ message: string, known: boolean, missing?: boolean, unleased?: boolean }} VmProblem */
+
+/** Stop what the ssh process `pid` started for its connection (ProxyCommand, KnownHostsCommand): its children in
+ *  its own process group. Without a usable ps nothing is stopped. @param {number | undefined} pid */
+function stopHelpers(pid) {
+	const rows = (spawnSync("ps", ["-A", "-o", "pid=,ppid=,pgid="], { encoding: "utf8", timeout: 5000 }).stdout ?? "").split("\n").map((l) => l.trim().split(/\s+/).map(Number));
+	const group = rows.find(([p]) => p === pid)?.[2];
+	for (const [p, parent, g] of rows) if (group && parent === pid && g === group) try { process.kill(p); } catch {} // (gone already)
+}
 
 /**
  * Why ssh to VM `vm` exited 255, or null when it can be reached after all. 255 is ssh's own failure but also a
@@ -447,19 +460,26 @@ export const noSuchVm = (vm) => `no such vm: ${vm} on host ${currentHost().name}
  * host's VM list says what to do, else what that connection printed. Costs a connection and a host call (each
  * bounded to 20 s), so only failures call it; the fast path (connect, shared masters) is unchanged. env: ssh's
  * environment; signal: stop asking (resolves as unreachable).
- * @param {string} vm @param {{ env?: NodeJS.ProcessEnv, signal?: AbortSignal }} [opts] @returns {Promise<VmProblem | null>}
+ *
+ * A VM that is removed while ssh is connecting leaves the ProxyCommand waiting on a dead address for good. ssh
+ * doesn't take it along when it is killed, and it holds our stderr pipe open, so 'close' would never come.
+ * So: it is stopped first, and once ssh has exited its pipe is given a second, no more.
+ * @param {string} vm @param {{ env?: NodeJS.ProcessEnv, signal?: AbortSignal, timeoutMs?: number }} [opts] @returns {Promise<VmProblem | null>}
  */
-export async function vmProblem(vm, { env, signal } = {}) {
+export async function vmProblem(vm, { env, signal, timeoutMs = 20_000 } = {}) {
 	assertName(vm);
 	const probe = await new Promise((/** @type {(r: { code: number | null, stderr: string }) => void} */ resolve) => {
 		const child = spawn("ssh", ["-F", currentHost().sshConf, "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", `${vm}.boxery`, "true"],
 			{ stdio: ["ignore", "ignore", "pipe"], ...(env ? { env } : {}) });
 		let stderr = "";
 		child.stderr.on("data", (/** @type {Buffer} */ d) => { if (stderr.length < 16 * 1024) stderr += d.toString(); });
-		const stop = () => child.kill();
-		const timer = setTimeout(stop, 20_000);
+		const stop = () => { stopHelpers(child.pid); child.kill(); };
+		const timer = setTimeout(stop, timeoutMs);
+		/** @type {NodeJS.Timeout | undefined} */
+		let rest;
+		child.on("exit", () => { rest = setTimeout(() => child.stderr.destroy(), 1000); }); // ('close' then follows)
 		signal?.addEventListener("abort", stop, { once: true });
-		const done = (/** @type {{ code: number | null, stderr: string }} */ r) => { clearTimeout(timer); signal?.removeEventListener("abort", stop); resolve(r); };
+		const done = (/** @type {{ code: number | null, stderr: string }} */ r) => { clearTimeout(timer); clearTimeout(rest); signal?.removeEventListener("abort", stop); resolve(r); };
 		child.on("error", (e) => done({ code: null, stderr: e.message }));
 		child.on("close", (code) => done({ code, stderr }));
 	});
@@ -474,8 +494,8 @@ export async function vmProblem(vm, { env, signal } = {}) {
 		return { message: /ing$/.test(v.state) ? `VM ${vm} is ${v.state}; try again when it's running (${cliHint("ls")} shows its state)` : `VM ${vm} is ${v.state}; start it: ${cliHint(`start ${vm}`)}`, known: true };
 	if (v.lease) {
 		const mine = findLease(vm);
-		if (!mine) return { message: `VM ${vm} is in the host's shared pool: only the holder of a lease on it can reach it, and this machine holds none (${cliHint("acquire")} leases a pool VM; ${cliHint("leases")} lists yours)`, known: true };
-		if (mine.expires * 1000 < Date.now()) return { message: `your lease on VM ${vm} has expired, so it no longer lets you in (${cliHint("leases")} lists yours; ${cliHint("acquire")} leases a pool VM again)`, known: true };
+		if (!mine) return { message: `VM ${vm} is in the host's shared pool: only the holder of a lease on it can reach it, and this machine holds none (${cliHint("acquire")} leases a pool VM; ${cliHint("leases")} lists yours)`, known: true, unleased: true };
+		if (mine.expires * 1000 < Date.now()) return { message: `your lease on VM ${vm} has expired, so it no longer lets you in (${cliHint("leases")} lists yours; ${cliHint("acquire")} leases a pool VM again)`, known: true, unleased: true };
 	}
 	return { message: `VM "${vm}" unreachable over ssh: ${said || (probe.code == null ? "timed out" : "connection failed")}`, known: false };
 }
@@ -619,11 +639,11 @@ function jobsHelper(vm, args, opts = {}) {
 	return sshRun(vm, `${JOBS_NODE} ${args.join(" ")}`, { ...opts, input: JOBS_SOURCE, closePipes: true });
 }
 const helperError = (/** @type {SshResult} */ r, /** @type {AbortSignal | undefined} */ signal) =>
-	new Error(
+	Object.assign(new Error(
 		signal?.aborted
 			? "aborted (the job itself was not stopped)"
 			: r.stderr.trim().replace(/^boxery jobs: /, "") || (r.code == null ? "timed out waiting for the VM" : `job operation failed (exit ${r.code})`),
-	);
+	), { gone: r.code === 3 }); // (3: the VM has no such job)
 /** Parsed JSON from the VM helper. @param {string} vm @param {string[]} args @param {SshRunOpts} opts @returns {Promise<any>} */
 async function jobsJson(vm, args, opts) {
 	const r = await jobsHelper(vm, args, opts);
@@ -703,6 +723,62 @@ export async function jobsTool(vm, { action, command, cwd, job, lines, stripAnsi
 		}
 		default:
 			throw new Error(`unknown jobs action: ${action} (start | list | logs | wait | kill)`);
+	}
+}
+
+/** A job's record from the VM helper. @typedef {{ id: string, state: "running" | "exited" | "lost", exit_code: number | null, killed: boolean, started_at: number | null, ended_at: number | null }} JobRecord */
+
+/**
+ * The helper's answer about `job`, checked: programs in the VM can write the files behind it, and callers
+ * pass the record on as facts. Nothing in the result is free text.
+ * @param {any} r @param {string} job @returns {JobRecord}
+ */
+function checkedRecord(r, job) {
+	if (!["running", "exited", "lost"].includes(r?.state)) throw new Error(`the VM sent an unreadable record for ${job}`);
+	const time = (/** @type {unknown} */ t) => (typeof t === "number" && t >= 0 && t < 1e11 ? t : null);
+	return { id: job, state: r.state, exit_code: Number.isSafeInteger(r.exit_code) ? r.exit_code : null, killed: r.killed === true, started_at: time(r.started_at), ended_at: time(r.ended_at) };
+}
+
+/** One job's record now. Throws if the VM or the job can't be reached (`gone`: it never will be). @param {string} vm @param {string} job @param {SignalOpts} [opts] @returns {Promise<JobRecord>} */
+export async function jobRecord(vm, job, { signal } = {}) {
+	assertName(vm);
+	if (typeof job !== "string" || !VALID_JOB.test(job)) throw new Error("invalid job ID (see vm_jobs {action:\"list\"})");
+	return checkedRecord(await jobsJson(vm, ["wait", job, "--timeout", "0", "--exit0"], { signal, timeoutMs: 60_000 }), job);
+}
+
+/**
+ * Wait, however long it takes, for a job to end, and return its record. A dropped connection or a stopped VM
+ * is retried with a growing pause: the exit code is on the VM's disk, so nothing is missed meanwhile. Rejects
+ * when aborted, when the job can't come back (error `gone`: no such job or VM, or the lease on it ended), and
+ * after `tries` failures in a row (error `unreachable`; about half an hour), so a dead VM's lease isn't kept
+ * for good. Tries are counted, not time: a laptop that slept for an hour still gets all of them.
+ * held: false once the caller knows the VM is no longer the one it started on.
+ * @param {string} vm @param {string} job
+ * @param {SignalOpts & { held?: () => boolean, onRetry?: (e: Error) => void, retryMs?: number, tries?: number }} [opts] @returns {Promise<JobRecord>}
+ */
+export async function jobFinished(vm, job, { signal, held = () => true, onRetry = () => {}, retryMs = 2000, tries = 32 } = {}) {
+	let failed = 0;
+	for (let pause = retryMs; ; pause = Math.min(pause * 2, 60_000)) {
+		signal?.throwIfAborted();
+		if (!held()) throw Object.assign(new Error(`the lease on VM ${vm} ended, and its jobs with it`), { gone: true });
+		const t0 = Date.now();
+		try {
+			if (failed) { // a quick answer shows the VM is back; the wait itself says nothing until the job ends
+				const now = await jobRecord(vm, job, { signal });
+				if (now.state !== "running") return now;
+				failed = 0;
+			}
+			const r = checkedRecord(await jobsJson(vm, ["wait", job, "--exit0"], { signal }), job);
+			if (r.state === "running") throw new Error(`the wait for ${job} ended early`);
+			return r;
+		} catch (e) {
+			if (signal?.aborted || /** @type {{ gone?: boolean }} */ (e).gone) throw e;
+			if (++failed >= tries) throw Object.assign(new Error(`gave up on ${job}: VM ${vm} can't be reached (${/** @type {Error} */ (e).message})`), { unreachable: true });
+			onRetry(/** @type {Error} */ (e));
+		}
+		const took = Date.now() - t0;
+		if (took > 60_000) pause = retryMs; // it was connected for a while: a new outage
+		await delay(Math.max(retryMs, pause - took), undefined, { signal }); // (a VM that hangs costs each try most of a minute)
 	}
 }
 
@@ -1296,9 +1372,9 @@ export function oneAtATime(approve) {
 /**
  * vm_grant: ask the user to grant VM `vm` something, then apply the shared operation in-process.
  * ctx.approve(message) shows the prompt (absent: the front-end can't prompt, so the user gets the command).
- * @param {string} vm @param {GrantRequestArgs} a @param {{ approve?: Approve, localCwd?: string, signal?: AbortSignal }} [ctx] @returns {Promise<ToolResult>}
+ * @param {string} vm @param {GrantRequestArgs} a @param {{ approve?: Approve, localCwd?: string, signal?: AbortSignal, session?: { keeper: LeaseKeeper } }} [ctx] @returns {Promise<ToolResult>}
  */
-export async function grantRequest(vm, a, { approve, localCwd, signal } = {}) {
+export async function grantRequest(vm, a, { approve, localCwd, signal, session } = {}) {
 	const g = parseGrantRequest(a, { localCwd });
 	const host = currentHost().name;
 	const command = grantCommand("grant", vm, host, g);
@@ -1308,18 +1384,33 @@ export async function grantRequest(vm, a, { approve, localCwd, signal } = {}) {
 		return { text: `${vm} already has ${g.spec}; login shells (and vm_bash) have it. If it still fails, the problem is elsewhere: tell the user what you saw.` };
 	const manual = `Ask the user to run this on their machine:\n  ${command}`;
 	if (!approve) return { text: `This client can't show the user an approval prompt, so nothing was granted. ${manual}`, isError: true };
+	// A prompt can stay open for long. If the VM's lease ended meanwhile, its name may be someone else's VM now.
+	const lease = leaseMark(vm, session?.keeper);
+	const ended = { text: `The lease on ${vm} ended while the user was asked, so nothing was granted: the VM may have been reset, or be someone else's now. Tell the user. If the work still needs a VM, lease one (vm_lease acquire) and ask again.`, isError: true };
 	let answer;
 	try {
-		answer = await approve(grantPrompt(vm, host, g, a.reason));
+		answer = await approve(grantPrompt(vm, host, g, a.reason), lease);
 	} catch (e) {
 		if (signal?.aborted) throw e;
+		if (/** @type {{ leaseEnded?: boolean } | undefined} */ (e)?.leaseEnded) return ended;
 		if (/** @type {{ busy?: boolean } | undefined} */ (e)?.busy) return { text: "Another grant request is waiting for the user's answer. Wait for it before asking again.", isError: true };
 		return { text: `The approval prompt failed (${/** @type {Error | undefined} */ (e)?.message ?? e}), so nothing was granted. ${manual}`, isError: true };
 	}
 	if (answer !== "accept")
 		return { text: `The user ${answer === "decline" ? "declined" : "dismissed"} the request; ${vm} did not get ${g.spec}. Don't ask for it again unless the user brings it up, and don't get it into the VM another way (vm_copy, vm_write, vm_bash): carry on without it, or ask them how to proceed.` };
+	if (leaseMark(vm, session?.keeper) !== lease) return ended;
+	const unsure = await session?.keeper.confirm(vm);
+	if (leaseMark(vm, session?.keeper) !== lease) return ended;
+	if (unsure) return { text: `The user approved, but the host couldn't confirm that this session still has its lease on ${vm} (${unsure.message}), so nothing was granted. Ask again once the host answers.`, isError: true };
 	const out = await addGrants(vm, [g], { signal });
 	return { text: `The user approved: ${vm} now has ${g.spec}. New login shells (vm_bash runs one) pick it up.\n${out}` };
+}
+
+/** What tells one lease on `vm` from the next: the session's, and the one recorded on this machine (the CLI's
+ *  too) while it lasts. Empty for a VM without one. @param {string} vm @param {LeaseKeeper} [keeper] */
+function leaseMark(vm, keeper) {
+	const local = findLease(vm);
+	return [keeper?.find(vm)?.id, local && local.expires * 1000 > Date.now() ? local.id : null].filter(Boolean).join(" ");
 }
 
 /** @param {string} name */
@@ -1482,10 +1573,12 @@ function assertSeconds(what, v, min, max) {
 
 /**
  * The pool leases one front-end session holds. Each is renewed at a third of its TTL while
- * alive(lease) says the session is still using it; otherwise it is left to expire on the host. A
- * failed renewal means the lease is gone (expired, reaped, host rebooted) and the VM may already
- * belong to someone else, so the lease is forgotten and onLost(lease, error) runs. Every lease
- * remembers the host it came from; renew/release run against that host.
+ * alive(lease) says the session is still using it; otherwise it is left to expire on the host. When the
+ * host refuses to renew it, it is gone (expired, reaped, host rebooted) and the VM may already belong to
+ * someone else, so the lease is forgotten and onLost(lease, error) runs. So it is when another process here
+ * released it (its local record is gone). A heartbeat that can't reach the
+ * host is tried again until the lease would have expired. Every lease remembers the host it came from;
+ * renew/release run against that host.
  */
 export class LeaseKeeper {
 	/** @param {LeaseKeeperOpts} [opts] */
@@ -1529,12 +1622,28 @@ export class LeaseKeeper {
 
 	/** @param {Lease} lease */
 	async #heartbeat(lease) {
-		if (!this.leases.has(lease.id) || !this.alive(lease)) return;
+		if (this.leases.has(lease.id) && this.alive(lease)) await this.#tryRenew(lease);
+	}
+
+	/** Renew; on failure, forget the lease if it is gone. Resolves with what went wrong, or null. @param {Lease} lease @returns {Promise<Error | null>} */
+	async #tryRenew(lease) {
 		try {
 			await withHost(lease.host, () => this.#renew(lease, lease.ttl));
+			return null;
 		} catch (e) {
-			if (this.#forget(lease)) this.onLost(lease, e);
+			const { fromHost, exitCode } = /** @type {{ fromHost?: boolean, exitCode?: number }} */ (e);
+			const refused = (fromHost && exitCode === 1) // (255: ssh couldn't connect)
+				|| !withHost(lease.host, () => findLease(lease.id)); // another process here released it
+			if ((refused || Date.now() >= lease.expiresAt) && this.#forget(lease)) this.onLost(lease, e);
+			return /** @type {Error} */ (e);
 		}
+	}
+
+	/** Ask the host whether the session still has its lease on VM `name`, by renewing it; one that is gone is
+	 *  forgotten. Resolves with what went wrong, or null (also without a lease). @param {string} name */
+	async confirm(name) {
+		const lease = this.find(name);
+		return lease ? this.#tryRenew(lease) : null;
 	}
 
 	/** @param {Lease} lease @param {number} ttl */
