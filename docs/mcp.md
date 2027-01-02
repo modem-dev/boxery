@@ -133,7 +133,7 @@ The event says which job ended, its state and its exit code. It leaves out the c
 
 - Subscription arguments are `vm`, `job` and, for a VM on another host, `host`. There is one event per subscription, sent at once if the job has already ended.
 - A [leased VM](#pool-leases) is kept until the job ends, even if the agent is idle. After that the lease lasts its usual `ttl`. Don't subscribe to a job that never ends, such as a server.
-- If the VM stops or the connection drops, boxery keeps trying for about half an hour, then ends the subscription so a leased VM isn't held for nothing. It also ends if the VM is removed or its lease is lost. Claude Code then says only that the server ended it, so the agent looks up what happened to the VM.
+- If the VM stops or the connection drops, boxery keeps trying for about half an hour, then ends the subscription so a leased VM isn't held for nothing. It also ends if the VM is removed or its lease is lost. Claude Code tells the agent only that the server refused the request, so it has to look up what happened to the VM.
 - If Claude Code lists no events, it may have remembered that an older boxery didn't support them. Start it once with `MCP_PROTOCOL_NEGOTIATION=auto` as well.
 
 </details>
