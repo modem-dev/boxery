@@ -1,0 +1,133 @@
+// job.finished (mcp/events.mjs, core.jobFinished) when things go wrong while a client waits: dropped
+// connections, a VM that is gone, a lease that ends. An ssh stub plays the VM; test/mcp.test.mjs covers the
+// protocol with real jobs.
+import assert from "node:assert/strict";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { after, beforeEach, test } from "node:test";
+import { hostTransport, LS_JSON } from "./fixtures/host-transport.mjs";
+import { registerHost } from "./fixtures/register-host.mjs";
+
+const dir = mkdtempSync(path.join(tmpdir(), "boxery-events-"));
+const home = path.join(dir, "home"), bin = path.join(dir, "bin");
+mkdirSync(home);
+mkdirSync(bin);
+writeFileSync(path.join(home, "ssh_config"), "# fake\n");
+registerHost(home, "local");
+hostTransport(dir, [home]);
+// Each ssh call takes the next line of `script`: a job state, or "down" (ssh's own failure). The last line
+// repeats. "running" keeps the call open unless it only checks (--timeout 0). vmProblem's probe fails.
+writeFileSync(path.join(bin, "ssh"), `#!/usr/bin/env bash
+for a; do [ "$a" != -O ] || exit 0; cmd=$a; done
+[ "$cmd" != true ] || { echo "connection refused" >&2; exit 255; }
+cat > /dev/null
+echo call >> "${dir}/calls"
+s=$(head -1 "${dir}/script"); [ "$(wc -l < "${dir}/script")" -le 1 ] || { tail -n +2 "${dir}/script" > "${dir}/script.new"; mv "${dir}/script.new" "${dir}/script"; }
+rec() { echo "{\\"id\\":\\"job-1\\",\\"state\\":\\"$1\\",\\"exit_code\\":$2,\\"killed\\":false,\\"started_at\\":100,\\"ended_at\\":$3}"; }
+case $s in
+down) echo "connection lost" >&2; exit 255 ;;
+unknown) echo "boxery jobs: unknown job: job-1" >&2; exit 3 ;;
+exited) rec exited 0 200 ;;
+lost) rec lost null null ;;
+running) case $cmd in *"--timeout 0"*) rec running null null ;; *) exec sleep 30 ;; esac ;;
+esac
+`);
+chmodSync(path.join(bin, "ssh"), 0o755);
+process.env.PATH = `${bin}:${process.env.PATH}`;
+process.env.BOXERY_HOME = home;
+const core = await import("../core/boxery-core.mjs");
+const { streamEvents, watched } = await import("../mcp/events.mjs");
+const host = core.resolveHost("local");
+after(() => rmSync(dir, { recursive: true, force: true }));
+beforeEach(() => {
+	writeFileSync(path.join(dir, "calls"), "");
+	writeFileSync(path.join(dir, "host.ls.json"), LS_JSON);
+});
+const script = (/** @type {string[]} */ ...lines) => writeFileSync(path.join(dir, "script"), `${lines.join("\n")}\n`);
+const calls = () => readFileSync(path.join(dir, "calls"), "utf8").split("\n").length - 1;
+const wait = (/** @type {object} */ opts = {}) => core.withHost(host, () => core.jobFinished("fakevm", "job-1", { retryMs: 5, ...opts }));
+
+/** A subscription to job-1 on fakevm. @param {any} [lease] the session's lease on it */
+function subscribe(lease = null) {
+	/** @type {any[]} */
+	const sent = [];
+	const ac = new AbortController();
+	const held = { lease };
+	const session = /** @type {any} */ ({ host, watches: new Set(), lastActive: 0, keeper: { find: () => held.lease } });
+	const done = streamEvents({ session, id: 7, params: { name: "job.finished", arguments: { vm: "fakevm", job: "job-1" } }, send: (m) => sent.push(m), signal: ac.signal, log: () => {} });
+	const until = async (/** @type {string} */ kind) => {
+		for (const end = Date.now() + 10_000; Date.now() < end; await new Promise((r) => setTimeout(r, 5))) { const m = sent.find((x) => x.method === `notifications/events/${kind}`); if (m) return m.params; }
+		assert.fail(`no ${kind}: ${JSON.stringify(sent)}`);
+	};
+	return { sent, ac, held, session, done, until };
+}
+
+test("a dropped connection is retried until the job's record is read", async () => {
+	script("down", "down", "exited");
+	/** @type {string[]} */
+	const retries = [];
+	const r = await wait({ onRetry: (/** @type {Error} */ e) => retries.push(e.message) });
+	assert.deepEqual([r.state, r.exit_code, retries.length, calls()], ["exited", 0, 2, 3]);
+	assert.match(retries[0], /unreachable over ssh/);
+});
+
+test("a job, VM or lease that is gone ends the wait instead of retrying forever", async () => {
+	const gone = (/** @type {RegExp} */ re) => (/** @type {any} */ e) => e.gone === true && re.test(e.message);
+	script("unknown");
+	await assert.rejects(wait(), gone(/unknown job/));
+	script("down");
+	await assert.rejects(wait({ held: () => calls() === 0 }), gone(/lease on VM fakevm ended/));
+	writeFileSync(path.join(dir, "host.ls.json"), "[]");
+	await assert.rejects(wait(), gone(/no such vm: fakevm/));
+});
+
+test("aborting stops the wait at once, connected or between retries", async () => {
+	for (const line of ["running", "down"]) {
+		script(line);
+		const ac = new AbortController();
+		const p = wait({ signal: ac.signal, retryMs: 60_000 });
+		setTimeout(() => ac.abort(), 300);
+		const t0 = Date.now();
+		await assert.rejects(p);
+		assert.ok(Date.now() - t0 < 5000, line);
+	}
+});
+
+test("the VM's lease is kept while the job runs, and no longer", async () => {
+	script("running", "running");
+	const lease = { id: "l-1", name: "fakevm", host };
+	const s = subscribe(lease);
+	await s.until("active");
+	assert.equal(watched(s.session.watches, lease), true);
+	assert.equal(watched(s.session.watches, { name: "other", host }), false);
+	s.ac.abort();
+	assert.equal(await s.done, undefined);
+	assert.equal(watched(s.session.watches, lease), false, "cancelled");
+
+	script("running", "lost");
+	const f = subscribe(lease);
+	const e = await f.until("event");
+	assert.deepEqual([e.data.state, e.data.exit_code, e.data.ended_at], ["lost", null, null]);
+	assert.equal(watched(f.session.watches, lease), false, "the job ended, though the stream is open");
+	assert.ok(f.session.lastActive > Date.now() - 5000, "the agent has a full TTL to react");
+	f.ac.abort();
+	await f.done;
+});
+
+test("a lease that ends terminates the subscription; an unreachable VM at the start refuses it", async () => {
+	script("running", "down");
+	const s = subscribe({ id: "l-1" });
+	await s.until("active");
+	s.held.lease = null;
+	const t = await s.until("terminated");
+	assert.deepEqual([t.error.code, t.error.data], [-32023, { kind: "job" }]);
+	assert.match(t.error.message, /lease on VM fakevm ended/);
+	await s.done;
+	assert.equal(s.session.watches.size, 0);
+
+	script("down");
+	const r = subscribe();
+	await assert.rejects(r.done, /unreachable over ssh/);
+	assert.equal(r.sent.length, 0);
+});

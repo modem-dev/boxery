@@ -8,6 +8,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import * as linux from "../guests/linux.mjs";
 import { q } from "./shell.mjs";
 import { streamCopy } from "./copy-stream.mjs";
@@ -402,7 +403,7 @@ export function sshRun(vm, script, opts = {}) {
 			if (code === 255 && stopped) return reject(new Error(said));
 			const result = { code, stdout: Buffer.concat(out), stderr: err };
 			if (code !== 255) return resolve(result);
-			withHost(host, () => vmProblem(vm, { env: opts.env })).then((p) => (p ? reject(new Error(p.message)) : resolve(result)), () => reject(new Error(said)));
+			withHost(host, () => vmProblem(vm, { env: opts.env })).then((p) => (p ? reject(Object.assign(new Error(p.message), { gone: !!(p.missing || p.unleased) })) : resolve(result)), () => reject(new Error(said)));
 		});
 		if (opts.input != null) {
 			child.stdin.on("error", () => {}); // EPIPE if the remote side exits early; the exit code reports it
@@ -437,7 +438,8 @@ export const noSuchVm = (vm) => `no such vm: ${vm} on host ${currentHost().name}
 /** A VM's problem, for a person or an agent. known: the host's records explain it (no such VM, not running, a
  *  pool VM without a lease); otherwise message is what ssh said. missing: the host has no such VM, so whatever
  *  a failed connection may have done there is gone with it. (A VM found stopped may have stopped mid-command.)
- *  @typedef {{ message: string, known: boolean, missing?: boolean }} VmProblem */
+ *  unleased: a pool VM this machine holds no live lease on, so it stays out of reach.
+ *  @typedef {{ message: string, known: boolean, missing?: boolean, unleased?: boolean }} VmProblem */
 
 /**
  * Why ssh to VM `vm` exited 255, or null when it can be reached after all. 255 is ssh's own failure but also a
@@ -474,8 +476,8 @@ export async function vmProblem(vm, { env, signal } = {}) {
 		return { message: /ing$/.test(v.state) ? `VM ${vm} is ${v.state}; try again when it's running (${cliHint("ls")} shows its state)` : `VM ${vm} is ${v.state}; start it: ${cliHint(`start ${vm}`)}`, known: true };
 	if (v.lease) {
 		const mine = findLease(vm);
-		if (!mine) return { message: `VM ${vm} is in the host's shared pool: only the holder of a lease on it can reach it, and this machine holds none (${cliHint("acquire")} leases a pool VM; ${cliHint("leases")} lists yours)`, known: true };
-		if (mine.expires * 1000 < Date.now()) return { message: `your lease on VM ${vm} has expired, so it no longer lets you in (${cliHint("leases")} lists yours; ${cliHint("acquire")} leases a pool VM again)`, known: true };
+		if (!mine) return { message: `VM ${vm} is in the host's shared pool: only the holder of a lease on it can reach it, and this machine holds none (${cliHint("acquire")} leases a pool VM; ${cliHint("leases")} lists yours)`, known: true, unleased: true };
+		if (mine.expires * 1000 < Date.now()) return { message: `your lease on VM ${vm} has expired, so it no longer lets you in (${cliHint("leases")} lists yours; ${cliHint("acquire")} leases a pool VM again)`, known: true, unleased: true };
 	}
 	return { message: `VM "${vm}" unreachable over ssh: ${said || (probe.code == null ? "timed out" : "connection failed")}`, known: false };
 }
@@ -619,11 +621,11 @@ function jobsHelper(vm, args, opts = {}) {
 	return sshRun(vm, `${JOBS_NODE} ${args.join(" ")}`, { ...opts, input: JOBS_SOURCE, closePipes: true });
 }
 const helperError = (/** @type {SshResult} */ r, /** @type {AbortSignal | undefined} */ signal) =>
-	new Error(
+	Object.assign(new Error(
 		signal?.aborted
 			? "aborted (the job itself was not stopped)"
 			: r.stderr.trim().replace(/^boxery jobs: /, "") || (r.code == null ? "timed out waiting for the VM" : `job operation failed (exit ${r.code})`),
-	);
+	), { gone: r.code === 3 }); // (3: the VM has no such job)
 /** Parsed JSON from the VM helper. @param {string} vm @param {string[]} args @param {SshRunOpts} opts @returns {Promise<any>} */
 async function jobsJson(vm, args, opts) {
 	const r = await jobsHelper(vm, args, opts);
@@ -703,6 +705,39 @@ export async function jobsTool(vm, { action, command, cwd, job, lines, stripAnsi
 		}
 		default:
 			throw new Error(`unknown jobs action: ${action} (start | list | logs | wait | kill)`);
+	}
+}
+
+/** A job's record from the VM helper. @typedef {{ id: string, state: "running" | "exited" | "lost", exit_code: number | null, killed: boolean, started_at: number, ended_at: number | null }} JobRecord */
+
+/** One job's record now. Throws if the VM or the job can't be reached (`gone`: it never will be). @param {string} vm @param {string} job @param {SignalOpts} [opts] @returns {Promise<JobRecord>} */
+export async function jobRecord(vm, job, { signal } = {}) {
+	assertName(vm);
+	if (typeof job !== "string" || !VALID_JOB.test(job)) throw new Error("invalid job ID (see vm_jobs {action:\"list\"})");
+	return jobsJson(vm, ["wait", job, "--timeout", "0", "--exit0"], { signal, timeoutMs: 60_000 });
+}
+
+/**
+ * Wait, however long it takes, for a job to end, and return its record. A dropped connection or a stopped VM
+ * is retried with a growing pause: the exit code is on the VM's disk, so nothing is missed meanwhile. Rejects
+ * when aborted, and when the job can't come back (error `gone`: no such job or VM, or the lease on it ended).
+ * held: false once the caller knows the VM is no longer the one it started on.
+ * @param {string} vm @param {string} job
+ * @param {SignalOpts & { held?: () => boolean, onRetry?: (e: Error) => void, retryMs?: number }} [opts] @returns {Promise<JobRecord>}
+ */
+export async function jobFinished(vm, job, { signal, held = () => true, onRetry = () => {}, retryMs = 2000 } = {}) {
+	for (let pause = retryMs; ; pause = Math.min(pause * 2, 60_000)) {
+		signal?.throwIfAborted();
+		if (!held()) throw Object.assign(new Error(`the lease on VM ${vm} ended, and its jobs with it`), { gone: true });
+		const t0 = Date.now();
+		try {
+			return await jobsJson(vm, ["wait", job, "--exit0"], { signal });
+		} catch (e) {
+			if (signal?.aborted || /** @type {{ gone?: boolean }} */ (e).gone) throw e;
+			onRetry(/** @type {Error} */ (e));
+		}
+		if (Date.now() - t0 > 60_000) pause = retryMs; // it was connected for a while: a new outage
+		await delay(pause, undefined, { signal });
 	}
 }
 

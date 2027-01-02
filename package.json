@@ -47,6 +47,7 @@
     "host/",
     "image/",
     "mcp/boxery-mcp.mjs",
+    "mcp/events.mjs",
     "mcp/desktop-view.html",
     "proxy/",
     "docs/*.md",
