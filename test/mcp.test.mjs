@@ -953,7 +953,7 @@ describe("stateless clients (2026-07-28)", () => {
 			const sub = (args) => refused({ name: "job.finished", arguments: args });
 			assert.deepEqual([(await refused({ name: "nope" })).code, (await refused({ name: "nope" })).data], [-32023, { kind: "event" }]);
 			assert.match((await sub({ vm: "fakevm", job: "job-none" })).message, /unknown job: job-none/);
-			assert.equal((await sub({ vm: "fakevm", job: "job-none" })).code, -32023);
+			assert.equal((await sub({ vm: "fakevm", job: "job-none" })).code, -32602);
 			for (const bad of [{ vm: "fakevm" }, { job: "job-none" }, { vm: "fakevm", job: "$(id)" }, { vm: "-x", job: "job-none" }, { vm: "fakevm", job: "job-none", host: "nope" }, { vm: "fakevm", job: "job-none", extra: 1 }])
 				assert.equal((await sub(bad)).code, -32602, JSON.stringify(bad));
 			assert.equal((await refused({ name: "job.finished", arguments: { vm: "fakevm", job: "job-none" }, cursor: "x" })).code, -32602);

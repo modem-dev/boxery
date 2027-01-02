@@ -20,6 +20,7 @@ const JOB_FINISHED = {
 	description:
 		"A background job (vm_jobs start) has ended. Subscribe after starting a job that takes more than a minute or two, then carry on or stop: you are told when it ends, so don't also call vm_jobs wait. " +
 		"Fires once per subscription, at once if the job has already ended; then stop the subscription. The event has the exit code, not the output: read that with vm_jobs logs. " +
+		"If the subscription ends without an event, the VM, its lease or the job is gone, or the VM stayed unreachable: look with vm_info {action:'list'} rather than subscribing again. " +
 		"A leased VM is kept until the job ends, so a job that never ends (a server) keeps it: don't subscribe to one.",
 	delivery: ["push"],
 	inputSchema: {
@@ -53,14 +54,17 @@ export const listEvents = () => ({ events: [JOB_FINISHED] });
 /** @param {number} code @param {string} message @param {object} [data] */
 const rpcError = (code, message, data) => Object.assign(new Error(message), { code, data });
 const invalid = (/** @type {string} */ message) => rpcError(-32602, message);
-const notFound = (/** @type {string} */ message, /** @type {string} */ kind) => rpcError(-32023, message, { kind });
+// NotFound (-32023) is for an unknown event only: clients take it as "this event type is gone" and show the agent
+// that instead of our message. A job, VM or lease that is gone ends a subscription with a code of our own.
+const noEvent = (/** @type {string} */ message) => rpcError(-32023, message, { kind: "event" });
+const jobGone = (/** @type {string} */ message) => rpcError(-32000, message, { kind: "job" });
 
 /** Whether a subscription still waits for a job on this VM (its lease is renewed meanwhile). @param {Iterable<Watch>} watches @param {{ name: string, host: HostProfile }} lease */
 export const watched = (watches, lease) => [...watches].some((w) => w.vm === lease.name && sameHost(w.host, lease.host));
 
 /** @param {any} params @param {ToolSession} session */
 function subscription(params, session) {
-	if (params?.name !== JOB_FINISHED.name) throw notFound(`no such event: ${params?.name} (events/list lists them)`, "event");
+	if (params?.name !== JOB_FINISHED.name) throw noEvent(`no such event: ${params?.name} (events/list lists them)`);
 	const { vm, job, host, ...rest } = params.arguments ?? {};
 	if (Object.keys(rest).length) throw invalid(`unknown argument: ${Object.keys(rest).join(", ")} (${JOB_FINISHED.name} takes vm, job and host)`);
 	const { cursor = null, maxAgeMs, heartbeatMs } = params;
@@ -106,7 +110,7 @@ export async function streamEvents({ session, id, params, send, signal, log }) {
 			session.watches.add(watch);
 			await core.withHost(host, async () => {
 				// A wrong job or VM is refused here, while the client still waits for an answer.
-				await core.jobRecord(vm, job, { signal }).catch((e) => { throw e.gone ? notFound(e.message, "job") : e; });
+				await core.jobRecord(vm, job, { signal }).catch((e) => { throw e.gone ? invalid(e.message) : e; });
 				begin();
 				const record = await core.jobFinished(vm, job, {
 					signal,
@@ -127,7 +131,7 @@ export async function streamEvents({ session, id, params, send, signal, log }) {
 		if (!heartbeat) throw e; // like a failed vm_jobs call: the agent is there and asked
 		// Later the agent may be unattended, and the error can quote the VM: log it, and send our own words.
 		log(`job.finished ${vm}/${job} ended: ${e.message}`);
-		const { code, message, data } = e.gone ? notFound(`${job} can't be found any more: VM ${vm}, the lease on it or the job is gone`, "job")
+		const { code, message, data } = e.gone ? jobGone(`${job} can't be found any more: VM ${vm}, the lease on it or the job is gone`)
 			: rpcError(-32603, e.unreachable ? `VM ${vm} couldn't be reached for a long time, so ${job} is no longer watched (vm_info shows the VM's state)` : `watching ${job} failed (the MCP server's log says why)`);
 		notify("terminated", { error: { code, message, ...(data ? { data } : {}) } });
 	} finally {

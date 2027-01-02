@@ -776,8 +776,9 @@ export async function jobFinished(vm, job, { signal, held = () => true, onRetry 
 			if (++failed >= tries) throw Object.assign(new Error(`gave up on ${job}: VM ${vm} can't be reached (${/** @type {Error} */ (e).message})`), { unreachable: true });
 			onRetry(/** @type {Error} */ (e));
 		}
-		if (Date.now() - t0 > 60_000) pause = retryMs; // it was connected for a while: a new outage
-		await delay(pause, undefined, { signal });
+		const took = Date.now() - t0;
+		if (took > 60_000) pause = retryMs; // it was connected for a while: a new outage
+		await delay(Math.max(retryMs, pause - took), undefined, { signal }); // (a VM that hangs costs each try most of a minute)
 	}
 }
 

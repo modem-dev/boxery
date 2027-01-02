@@ -171,7 +171,7 @@ test("a lease that ends terminates the subscription; an unreachable VM at the st
 	await s.until("active");
 	s.held.lease = null;
 	const t = await s.until("terminated");
-	assert.deepEqual([t.error.code, t.error.data], [-32023, { kind: "job" }]);
+	assert.deepEqual([t.error.code, t.error.data], [-32000, { kind: "job" }]);
 	assert.match(t.error.message, /lease on it or the job is gone/);
 	await s.done;
 	assert.equal(s.session.watches.size, 0);
