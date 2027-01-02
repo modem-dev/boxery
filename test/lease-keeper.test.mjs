@@ -1,6 +1,6 @@
 // core.LeaseKeeper against a stub host (in-process lease operations, core/leases.mjs): heartbeat renewal, activity gating, lost leases, release.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -68,6 +68,27 @@ test("a failed heartbeat forgets the lease and reports it lost", async () => {
 		await assert.rejects(k.renew("pool-1"), /holds no lease/);
 	} finally {
 		rmSync(failRenew);
+	}
+});
+
+test("a heartbeat that can't reach the host keeps the lease until it would have expired", async () => {
+	reset();
+	const ssh = path.join(home, "config"), config = readFileSync(ssh, "utf8");
+	const lost = [];
+	const k = new core.LeaseKeeper({ everyMs: () => 30, onLost: (l) => lost.push(l.name) });
+	const l = await k.acquire({ ttl: 600 });
+	const down = path.join(dir, "down"), tried = path.join(dir, "down.calls");
+	writeFileSync(down, `#!/bin/sh\necho x >> '${tried}'\necho "connection timed out" >&2\nexit 255\n`);
+	chmodSync(down, 0o755);
+	writeFileSync(ssh, config.replace(/^HOST_BIN=.*$/m, `HOST_BIN='${down}'`));
+	try {
+		await until(() => existsSync(tried) && readFileSync(tried, "utf8").length >= 4);
+		assert.deepEqual([k.find("pool-1"), lost], [l, []]);
+		l.expiresAt = Date.now();
+		await until(() => lost.length === 1);
+		assert.equal(k.list().length, 0);
+	} finally {
+		writeFileSync(ssh, config);
 	}
 });
 

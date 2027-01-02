@@ -41,7 +41,7 @@ const JOB_FINISHED = {
 			state: { type: "string", enum: ["exited", "lost"], description: "lost: it stopped without an exit code (the VM restarted, or its runner was killed)" },
 			exit_code: { type: ["integer", "null"] },
 			killed: { type: "boolean", description: "stopped by vm_jobs kill" },
-			started_at: { type: "number", description: "Unix seconds" },
+			started_at: { type: ["number", "null"], description: "Unix seconds" },
 			ended_at: { type: ["number", "null"], description: "Unix seconds; null if lost" },
 		},
 		required: ["host", "vm", "job", "state", "exit_code", "killed", "started_at", "ended_at"],
@@ -64,6 +64,7 @@ function subscription(params, session) {
 	const { vm, job, host, ...rest } = params.arguments ?? {};
 	if (Object.keys(rest).length) throw invalid(`unknown argument: ${Object.keys(rest).join(", ")} (${JOB_FINISHED.name} takes vm, job and host)`);
 	const { cursor = null, maxAgeMs, heartbeatMs } = params;
+	if (maxAgeMs != null && !(Number.isFinite(maxAgeMs) && maxAgeMs >= 0)) throw invalid("maxAgeMs must be a number of milliseconds");
 	if (![null, WAITING, SENT].includes(cursor)) throw invalid("unknown cursor: subscribe again without one");
 	try {
 		if (typeof job !== "string" || !core.VALID_JOB.test(job)) throw new Error("job must be an ID that vm_jobs start returned");
@@ -123,8 +124,11 @@ export async function streamEvents({ session, id, params, send, signal, log }) {
 		await new Promise((resolve) => (signal.aborted ? resolve(undefined) : signal.addEventListener("abort", resolve, { once: true })));
 	} catch (/** @type {any} */ e) {
 		if (signal.aborted) return;
-		if (!heartbeat) throw e;
-		const { code, message, data } = e.gone ? notFound(e.message, "job") : rpcError(-32603, e.message);
+		if (!heartbeat) throw e; // like a failed vm_jobs call: the agent is there and asked
+		// Later the agent may be unattended, and the error can quote the VM: log it, and send our own words.
+		log(`job.finished ${vm}/${job} ended: ${e.message}`);
+		const { code, message, data } = e.gone ? notFound(`${job} can't be found any more: VM ${vm}, the lease on it or the job is gone`, "job")
+			: rpcError(-32603, e.unreachable ? `VM ${vm} couldn't be reached for a long time, so ${job} is no longer watched (vm_info shows the VM's state)` : `watching ${job} failed (the MCP server's log says why)`);
 		notify("terminated", { error: { code, message, ...(data ? { data } : {}) } });
 	} finally {
 		clearInterval(heartbeat);
@@ -133,7 +137,8 @@ export async function streamEvents({ session, id, params, send, signal, log }) {
 	return { _meta };
 }
 
-/** Nothing a program in the VM wrote goes in the event (no command, no output): the client may act on it unattended.
+/** No free text from the VM goes in the event (no command, no output; the core checks the record): the client may
+ * act on it unattended. A job can still lie about its own exit code.
  * @param {HostProfile} host @param {string} vm @param {JobRecord} j @param {string} cursor */
 function occurrence(host, vm, j, cursor) {
 	const { id: job, state, exit_code, killed, started_at, ended_at } = j;

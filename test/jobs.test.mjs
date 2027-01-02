@@ -788,3 +788,18 @@ describe("background jobs", { skip }, () => {
 		}
 	});
 });
+
+test("a job that rewrites its own record can't change which job it is", { skip }, () => {
+	const h = mkdtempSync(path.join(tmpdir(), "boxery-jobid-"));
+	try {
+		const jobs = path.join(h, ".boxery/jobs");
+		mkdirSync(jobs, { recursive: true });
+		writeFileSync(path.join(jobs, "job-1.json"), JSON.stringify({ id: "something else", argv: ["x"], cwd: "/", started_at: 1, boot_id: null }));
+		writeFileSync(path.join(jobs, "job-1.exit"), "4 2\n");
+		const r = spawnSync(process.execPath, [...NODE_TS, "-", "wait", "job-1", "--exit0"], { input: HELPER, encoding: "utf8", env: { ...process.env, HOME: h } });
+		const { id, state, exit_code } = JSON.parse(r.stdout);
+		assert.deepEqual({ id, state, exit_code }, { id: "job-1", state: "exited", exit_code: 4 });
+	} finally {
+		rmSync(h, { recursive: true, force: true });
+	}
+});

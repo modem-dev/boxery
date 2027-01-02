@@ -708,32 +708,54 @@ export async function jobsTool(vm, { action, command, cwd, job, lines, stripAnsi
 	}
 }
 
-/** A job's record from the VM helper. @typedef {{ id: string, state: "running" | "exited" | "lost", exit_code: number | null, killed: boolean, started_at: number, ended_at: number | null }} JobRecord */
+/** A job's record from the VM helper. @typedef {{ id: string, state: "running" | "exited" | "lost", exit_code: number | null, killed: boolean, started_at: number | null, ended_at: number | null }} JobRecord */
+
+/**
+ * The helper's answer about `job`, checked: programs in the VM can write the files behind it, and callers
+ * pass the record on as facts. Nothing in the result is free text.
+ * @param {any} r @param {string} job @returns {JobRecord}
+ */
+function checkedRecord(r, job) {
+	if (!["running", "exited", "lost"].includes(r?.state)) throw new Error(`the VM sent an unreadable record for ${job}`);
+	const time = (/** @type {unknown} */ t) => (typeof t === "number" && t >= 0 && t < 1e11 ? t : null);
+	return { id: job, state: r.state, exit_code: Number.isSafeInteger(r.exit_code) ? r.exit_code : null, killed: r.killed === true, started_at: time(r.started_at), ended_at: time(r.ended_at) };
+}
 
 /** One job's record now. Throws if the VM or the job can't be reached (`gone`: it never will be). @param {string} vm @param {string} job @param {SignalOpts} [opts] @returns {Promise<JobRecord>} */
 export async function jobRecord(vm, job, { signal } = {}) {
 	assertName(vm);
 	if (typeof job !== "string" || !VALID_JOB.test(job)) throw new Error("invalid job ID (see vm_jobs {action:\"list\"})");
-	return jobsJson(vm, ["wait", job, "--timeout", "0", "--exit0"], { signal, timeoutMs: 60_000 });
+	return checkedRecord(await jobsJson(vm, ["wait", job, "--timeout", "0", "--exit0"], { signal, timeoutMs: 60_000 }), job);
 }
 
 /**
  * Wait, however long it takes, for a job to end, and return its record. A dropped connection or a stopped VM
  * is retried with a growing pause: the exit code is on the VM's disk, so nothing is missed meanwhile. Rejects
- * when aborted, and when the job can't come back (error `gone`: no such job or VM, or the lease on it ended).
+ * when aborted, when the job can't come back (error `gone`: no such job or VM, or the lease on it ended), and
+ * after `tries` failures in a row (error `unreachable`; about half an hour), so a dead VM's lease isn't kept
+ * for good. Tries are counted, not time: a laptop that slept for an hour still gets all of them.
  * held: false once the caller knows the VM is no longer the one it started on.
  * @param {string} vm @param {string} job
- * @param {SignalOpts & { held?: () => boolean, onRetry?: (e: Error) => void, retryMs?: number }} [opts] @returns {Promise<JobRecord>}
+ * @param {SignalOpts & { held?: () => boolean, onRetry?: (e: Error) => void, retryMs?: number, tries?: number }} [opts] @returns {Promise<JobRecord>}
  */
-export async function jobFinished(vm, job, { signal, held = () => true, onRetry = () => {}, retryMs = 2000 } = {}) {
+export async function jobFinished(vm, job, { signal, held = () => true, onRetry = () => {}, retryMs = 2000, tries = 32 } = {}) {
+	let failed = 0;
 	for (let pause = retryMs; ; pause = Math.min(pause * 2, 60_000)) {
 		signal?.throwIfAborted();
 		if (!held()) throw Object.assign(new Error(`the lease on VM ${vm} ended, and its jobs with it`), { gone: true });
 		const t0 = Date.now();
 		try {
-			return await jobsJson(vm, ["wait", job, "--exit0"], { signal });
+			if (failed) { // a quick answer shows the VM is back; the wait itself says nothing until the job ends
+				const now = await jobRecord(vm, job, { signal });
+				if (now.state !== "running") return now;
+				failed = 0;
+			}
+			const r = checkedRecord(await jobsJson(vm, ["wait", job, "--exit0"], { signal }), job);
+			if (r.state === "running") throw new Error(`the wait for ${job} ended early`);
+			return r;
 		} catch (e) {
 			if (signal?.aborted || /** @type {{ gone?: boolean }} */ (e).gone) throw e;
+			if (++failed >= tries) throw Object.assign(new Error(`gave up on ${job}: VM ${vm} can't be reached (${/** @type {Error} */ (e).message})`), { unreachable: true });
 			onRetry(/** @type {Error} */ (e));
 		}
 		if (Date.now() - t0 > 60_000) pause = retryMs; // it was connected for a while: a new outage
@@ -1517,10 +1539,11 @@ function assertSeconds(what, v, min, max) {
 
 /**
  * The pool leases one front-end session holds. Each is renewed at a third of its TTL while
- * alive(lease) says the session is still using it; otherwise it is left to expire on the host. A
- * failed renewal means the lease is gone (expired, reaped, host rebooted) and the VM may already
- * belong to someone else, so the lease is forgotten and onLost(lease, error) runs. Every lease
- * remembers the host it came from; renew/release run against that host.
+ * alive(lease) says the session is still using it; otherwise it is left to expire on the host. When the
+ * host refuses to renew it, it is gone (expired, reaped, host rebooted) and the VM may already belong to
+ * someone else, so the lease is forgotten and onLost(lease, error) runs. A heartbeat that can't reach the
+ * host is tried again until the lease would have expired. Every lease remembers the host it came from;
+ * renew/release run against that host.
  */
 export class LeaseKeeper {
 	/** @param {LeaseKeeperOpts} [opts] */
@@ -1568,6 +1591,9 @@ export class LeaseKeeper {
 		try {
 			await withHost(lease.host, () => this.#renew(lease, lease.ttl));
 		} catch (e) {
+			const { fromHost, exitCode } = /** @type {{ fromHost?: boolean, exitCode?: number }} */ (e);
+			const refused = fromHost && exitCode === 1; // (255: ssh couldn't connect)
+			if (!refused && Date.now() < lease.expiresAt) return;
 			if (this.#forget(lease)) this.onLost(lease, e);
 		}
 	}
