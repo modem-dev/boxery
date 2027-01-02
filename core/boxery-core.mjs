@@ -2,7 +2,7 @@
 // Plain ESM, Node >= 18, no dependencies. Talks to VMs over ssh using the selected host profile's
 // ssh_config (written by `boxery setup`), and to the VM host through the `boxery` controller CLI
 // (leases and grants: through the shared operations in leases.mjs and grants.mjs).
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
@@ -394,6 +394,9 @@ export function sshRun(vm, script, opts = {}) {
 		opts.signal?.addEventListener("abort", onAbort, { once: true });
 		if (opts.timeoutMs) timer = setTimeout(stop, opts.timeoutMs);
 		child.on("error", reject);
+		// A killed ssh that was still connecting leaves its ProxyCommand behind, which can hold the pipes for good
+		// (see vmProblem). The time is for a guest that cleans up after an abort.
+		child.on("exit", () => { if (stopped) setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); }, 10_000).unref(); });
 		child.on("close", (code) => {
 			if (timer) clearTimeout(timer);
 			opts.signal?.removeEventListener("abort", onAbort);
@@ -441,6 +444,14 @@ export const noSuchVm = (vm) => `no such vm: ${vm} on host ${currentHost().name}
  *  unleased: a pool VM this machine holds no live lease on, so it stays out of reach.
  *  @typedef {{ message: string, known: boolean, missing?: boolean, unleased?: boolean }} VmProblem */
 
+/** Stop what the ssh process `pid` started for its connection (ProxyCommand, KnownHostsCommand): its children in
+ *  its own process group. Without a usable ps nothing is stopped. @param {number | undefined} pid */
+function stopHelpers(pid) {
+	const rows = (spawnSync("ps", ["-A", "-o", "pid=,ppid=,pgid="], { encoding: "utf8", timeout: 5000 }).stdout ?? "").split("\n").map((l) => l.trim().split(/\s+/).map(Number));
+	const group = rows.find(([p]) => p === pid)?.[2];
+	for (const [p, parent, g] of rows) if (group && parent === pid && g === group) try { process.kill(p); } catch {} // (gone already)
+}
+
 /**
  * Why ssh to VM `vm` exited 255, or null when it can be reached after all. 255 is ssh's own failure but also a
  * remote command's exit status, and with ControlPersist (the profile's ssh_config) OpenSSH sends the
@@ -449,19 +460,26 @@ export const noSuchVm = (vm) => `no such vm: ${vm} on host ${currentHost().name}
  * host's VM list says what to do, else what that connection printed. Costs a connection and a host call (each
  * bounded to 20 s), so only failures call it; the fast path (connect, shared masters) is unchanged. env: ssh's
  * environment; signal: stop asking (resolves as unreachable).
- * @param {string} vm @param {{ env?: NodeJS.ProcessEnv, signal?: AbortSignal }} [opts] @returns {Promise<VmProblem | null>}
+ *
+ * A VM that is removed while ssh is connecting leaves the ProxyCommand waiting on a dead address for good. ssh
+ * doesn't take it along when it is killed, and it holds our stderr pipe open, so 'close' would never come.
+ * So: it is stopped first, and once ssh has exited its pipe is given a second, no more.
+ * @param {string} vm @param {{ env?: NodeJS.ProcessEnv, signal?: AbortSignal, timeoutMs?: number }} [opts] @returns {Promise<VmProblem | null>}
  */
-export async function vmProblem(vm, { env, signal } = {}) {
+export async function vmProblem(vm, { env, signal, timeoutMs = 20_000 } = {}) {
 	assertName(vm);
 	const probe = await new Promise((/** @type {(r: { code: number | null, stderr: string }) => void} */ resolve) => {
 		const child = spawn("ssh", ["-F", currentHost().sshConf, "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", `${vm}.boxery`, "true"],
 			{ stdio: ["ignore", "ignore", "pipe"], ...(env ? { env } : {}) });
 		let stderr = "";
 		child.stderr.on("data", (/** @type {Buffer} */ d) => { if (stderr.length < 16 * 1024) stderr += d.toString(); });
-		const stop = () => child.kill();
-		const timer = setTimeout(stop, 20_000);
+		const stop = () => { stopHelpers(child.pid); child.kill(); };
+		const timer = setTimeout(stop, timeoutMs);
+		/** @type {NodeJS.Timeout | undefined} */
+		let rest;
+		child.on("exit", () => { rest = setTimeout(() => child.stderr.destroy(), 1000); }); // ('close' then follows)
 		signal?.addEventListener("abort", stop, { once: true });
-		const done = (/** @type {{ code: number | null, stderr: string }} */ r) => { clearTimeout(timer); signal?.removeEventListener("abort", stop); resolve(r); };
+		const done = (/** @type {{ code: number | null, stderr: string }} */ r) => { clearTimeout(timer); clearTimeout(rest); signal?.removeEventListener("abort", stop); resolve(r); };
 		child.on("error", (e) => done({ code: null, stderr: e.message }));
 		child.on("close", (code) => done({ code, stderr }));
 	});
